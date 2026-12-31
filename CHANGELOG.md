@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.0-beta.2
+
+- **Fixed Instant OOB Panic in `smhGroom::UpdateBBox` (`rage_anim.rs:2756`):** `mod runtime`'s relay-page constant (`const MAX_SLOTS: usize = 64`) silently shadowed the outer `MAX_SLOTS = 2` paired actor-slot constant, causing `groom_update_bbox_detour` to iterate `0..64` over the 2-element `SLOTS` array on the first non-matching background NPC ped! Renamed both constants unambiguously (`MAX_ACTOR_SLOTS = 2`, `MAX_RELAY_SLOTS = 64`), extracted a tested `match_groom_slot` helper iterating `SLOTS.iter().enumerate()`, and replaced all raw `SLOTS[slot_idx]` accesses with bounds-safe `SLOTS.get(slot_idx)` plus masked ring indices (`& 3` / `& 1`).
+
 ## v0.2.0-beta.1
 
 Paired / 2-Person Virt-A-Mate scene playback beta:

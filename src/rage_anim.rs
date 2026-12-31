@@ -137,7 +137,6 @@ const SKEL_PART0_BONES_OFF: usize = 0x1D0;
 const SKEL_TOTAL_BONES_OFF: usize = 0x1D4;
 #[cfg(all(target_os = "windows", target_arch = "x86_64", not(test)))]
 const SKEL_ACTIVE_BONES_OFF: usize = 0x1D8;
-#[cfg(all(target_os = "windows", target_arch = "x86_64", not(test)))]
 const ENT_RIGHT_OFF: usize = 0x40;
 pub(crate) const TRANSFORM_V_SIZE: usize = 0x30;
 pub(crate) const INVALID_OFF: u16 = u16::MAX;
@@ -539,7 +538,7 @@ struct SyncCell<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for SyncCell<T> {}
 
 /// Maximum simultaneous animated ped slots (Slot 0 = Actor A, Slot 1 = Partner B).
-pub const MAX_SLOTS: usize = 2;
+pub const MAX_ACTOR_SLOTS: usize = 2;
 
 /// Immutable render-thread animation clip + live ped bind rig + smooth temporal pole filter
 /// evaluated directly at render FPS (60–120 FPS) inside `crExpressions::ProcessAll` /
@@ -612,7 +611,7 @@ impl ActorSlotState {
     }
 }
 
-static SLOTS: [ActorSlotState; MAX_SLOTS] = [ActorSlotState::new(), ActorSlotState::new()];
+static SLOTS: [ActorSlotState; MAX_ACTOR_SLOTS] = [ActorSlotState::new(), ActorSlotState::new()];
 
 /// Shared microsecond master clock synchronizing Slot 0 (Actor A) & Slot 1 (Partner B) with 0 drift!
 static PLAY_EPOCH_US: AtomicU64 = AtomicU64::new(0);
@@ -683,11 +682,48 @@ pub(crate) fn find_slot_by_skel(skel: usize) -> Option<usize> {
     if skel == 0 {
         return None;
     }
-    for s in 0..MAX_SLOTS {
-        if SLOTS[s].active.load(Ordering::Relaxed)
-            && SLOTS[s].target_skel.load(Ordering::Relaxed) == skel
+    for (s, st) in SLOTS.iter().enumerate() {
+        if st.active.load(Ordering::Relaxed)
+            && st.target_skel.load(Ordering::Relaxed) == skel
         {
             return Some(s);
+        }
+    }
+    None
+}
+
+/// Matches a `smhGroomInstance::UpdateBBox` skeleton against active actor slots (by direct
+/// `crSkeleton*` equality, `ped + ENT_RIGHT_OFF`, or shared `parent_mtx` pointer).
+/// Iterates `SLOTS.iter().enumerate()` directly so an out-of-bounds panic is impossible!
+#[inline]
+pub(crate) fn match_groom_slot<F>(
+    skel: usize,
+    skel_parent: usize,
+    mut read_parent_mtx: F,
+) -> Option<(usize, usize)>
+where
+    F: FnMut(usize) -> usize,
+{
+    if skel == 0 {
+        return None;
+    }
+    for (s, st) in SLOTS.iter().enumerate() {
+        if !st.active.load(Ordering::Relaxed) {
+            continue;
+        }
+        let ts = st.target_skel.load(Ordering::Relaxed);
+        if ts < 0x1_0000 || ts >= 0x0000_7FFF_FFFF_0000 {
+            continue;
+        }
+        let mut m = skel == ts;
+        if !m && skel_parent != 0 {
+            let ped = st.target_ped.load(Ordering::Relaxed);
+            let tskel_parent = read_parent_mtx(ts);
+            m = (ped != 0 && skel_parent == ped + ENT_RIGHT_OFF)
+                || (tskel_parent != 0 && skel_parent == tskel_parent);
+        }
+        if m {
+            return Some((s, ts));
         }
     }
     None
@@ -699,8 +735,8 @@ pub fn active_slots_count() -> u32 {
         return 0;
     }
     let mut n = 0u32;
-    for s in 0..MAX_SLOTS {
-        if SLOTS[s].active.load(Ordering::Relaxed) {
+    for st in &SLOTS {
+        if st.active.load(Ordering::Relaxed) {
             n += 1;
         }
     }
@@ -820,13 +856,10 @@ pub fn eval_render_timing(
 /// consume the exact bit-identical pose with zero time skew!
 #[inline]
 pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(SolvedPose, f32)> {
-    if slot_idx >= MAX_SLOTS {
-        return None;
-    }
-    let st = &SLOTS[slot_idx];
+    let st = SLOTS.get(slot_idx)?;
     let last_us = st.last_eval_us.load(Ordering::Acquire);
     if last_us != 0 && now_us.saturating_sub(last_us) < 500 {
-        let p_idx = st.plan_idx.load(Ordering::Acquire);
+        let p_idx = st.plan_idx.load(Ordering::Acquire) & 3;
         let plan = unsafe { &*st.plan_ring[p_idx].0.get() };
         if plan.active && plan.weight > 1e-3 {
             return Some((plan.pose, plan.weight));
@@ -861,8 +894,8 @@ pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(Sol
             LIVE_BLEND_DONE.store(true, Ordering::Release);
             PLAYING_ACTIVE.store(false, Ordering::Release);
             FACIAL_ACTIVE.store(false, Ordering::Release);
-            for s in 0..MAX_SLOTS {
-                SLOTS[s].active.store(false, Ordering::Release);
+            for st in &SLOTS {
+                st.active.store(false, Ordering::Release);
             }
         }
         return None;
@@ -926,7 +959,9 @@ fn arm_slot_clip(
     root_motion: RootMotionMode,
     facial: bool,
 ) -> bool {
-    let st = &SLOTS[slot_idx];
+    let Some(st) = SLOTS.get(slot_idx) else {
+        return false;
+    };
     let mut initial_temporal = LimbIkTemporalState::EMPTY;
     let initial_sample = clip.sample(0.0, Some(loop_anim));
     let initial_pose = solve_vam_frame_with_state(
@@ -1006,8 +1041,8 @@ pub fn start_render_playback(
 ) {
     PLAYING_ACTIVE.store(false, Ordering::Release);
     FACIAL_ACTIVE.store(false, Ordering::Release);
-    for s in 0..MAX_SLOTS {
-        SLOTS[s].active.store(false, Ordering::Release);
+    for st in &SLOTS {
+        st.active.store(false, Ordering::Release);
     }
     wait_in_flight_drain();
 
@@ -1048,8 +1083,8 @@ pub fn start_paired_render_playback(
 ) {
     PLAYING_ACTIVE.store(false, Ordering::Release);
     FACIAL_ACTIVE.store(false, Ordering::Release);
-    for s in 0..MAX_SLOTS {
-        SLOTS[s].active.store(false, Ordering::Release);
+    for st in &SLOTS {
+        st.active.store(false, Ordering::Release);
     }
     wait_in_flight_drain();
 
@@ -1081,8 +1116,8 @@ pub fn update_render_options(
     PLAY_LOOP.store(loop_anim, Ordering::Release);
     PLAY_ROOT_FULL.store(root_motion == RootMotionMode::Full, Ordering::Release);
     PLAY_FACIAL.store(facial, Ordering::Release);
-    for s in 0..MAX_SLOTS {
-        SLOTS[s].last_eval_us.store(0, Ordering::Release);
+    for st in &SLOTS {
+        st.last_eval_us.store(0, Ordering::Release);
     }
     if !facial {
         FACIAL_ACTIVE.store(false, Ordering::Release);
@@ -1092,12 +1127,11 @@ pub fn update_render_options(
 /// Refreshes a slot's bind rig if GTA VI rebuilt its `crSkeleton*` (e.g. outfit change).
 #[allow(dead_code)]
 pub fn update_slot_rig(slot_idx: usize, target_ped: usize, target_skel: usize, rig: PedBindRig) {
-    if slot_idx >= MAX_SLOTS {
+    let Some(st) = SLOTS.get(slot_idx) else {
         return;
-    }
+    };
     let was_active = PLAYING_ACTIVE.swap(false, Ordering::AcqRel);
     wait_in_flight_drain();
-    let st = &SLOTS[slot_idx];
     let idx = st.clip_idx.load(Ordering::Acquire) & 1;
     unsafe {
         if let Some(slot) = (*st.clip_ring[idx].0.get()).as_mut() {
@@ -1109,7 +1143,7 @@ pub fn update_slot_rig(slot_idx: usize, target_ped: usize, target_skel: usize, r
     st.target_skel.store(target_skel, Ordering::Release);
     st.last_eval_us.store(0, Ordering::Release);
     st.active.store(target_skel != 0, Ordering::Release);
-    PLAYING_ACTIVE.store(was_active && (SLOTS[0].active.load(Ordering::Relaxed) || SLOTS[1].active.load(Ordering::Relaxed)), Ordering::Release);
+    PLAYING_ACTIVE.store(was_active && SLOTS.iter().any(|s| s.active.load(Ordering::Relaxed)), Ordering::Release);
 }
 
 /// Backwards-compatible Slot 0 rig refresh.
@@ -1129,8 +1163,8 @@ pub fn begin_render_blend_out(now_us: u64) {
     let cur_w = smoothstep01((now_us.saturating_sub(bin_us) as f32) / (bdur_us as f32));
     BLEND_OUT_FROM_W_BITS.store(cur_w.to_bits(), Ordering::Release);
     BLEND_OUT_START_US.store(now_us.max(1), Ordering::Release);
-    for s in 0..MAX_SLOTS {
-        SLOTS[s].last_eval_us.store(0, Ordering::Release);
+    for st in &SLOTS {
+        st.last_eval_us.store(0, Ordering::Release);
     }
 }
 
@@ -1149,10 +1183,9 @@ pub fn is_blend_out_finished() -> bool {
 /// Publishes a single solved pose into Slot `slot_idx`'s lock-free 4-slot ring buffer (used by tests).
 #[allow(dead_code)]
 pub fn publish_slot_pose(slot_idx: usize, target_ped: usize, target_skel: usize, weight: f32, pose: &SolvedPose) {
-    if slot_idx >= MAX_SLOTS {
+    let Some(st) = SLOTS.get(slot_idx) else {
         return;
-    }
-    let st = &SLOTS[slot_idx];
+    };
     let next = (st.plan_idx.load(Ordering::Relaxed) + 1) & 3;
     let w = if weight.is_finite() { weight.clamp(0.0, 1.0) } else { 0.0 };
     let active = target_skel != 0 && w > 1e-3;
@@ -1170,7 +1203,7 @@ pub fn publish_slot_pose(slot_idx: usize, target_ped: usize, target_skel: usize,
     if active && pose.face_active {
         FACIAL_ACTIVE.store(true, Ordering::Release);
     }
-    let any_active = SLOTS[0].active.load(Ordering::Relaxed) || SLOTS[1].active.load(Ordering::Relaxed);
+    let any_active = SLOTS.iter().any(|s| s.active.load(Ordering::Relaxed));
     PLAYING_ACTIVE.store(any_active, Ordering::Release);
 }
 
@@ -1184,27 +1217,27 @@ pub fn publish_pose(target_ped: usize, target_skel: usize, weight: f32, pose: &S
 pub fn clear_pose() {
     PLAYING_ACTIVE.store(false, Ordering::Release);
     FACIAL_ACTIVE.store(false, Ordering::Release);
-    for s in 0..MAX_SLOTS {
-        SLOTS[s].active.store(false, Ordering::Release);
-        SLOTS[s].target_skel.store(0, Ordering::Release);
-        SLOTS[s].target_ped.store(0, Ordering::Release);
-        SLOTS[s].head_slot.store(-1, Ordering::Release);
-        SLOTS[s].reset_counters();
+    for st in &SLOTS {
+        st.active.store(false, Ordering::Release);
+        st.target_skel.store(0, Ordering::Release);
+        st.target_ped.store(0, Ordering::Release);
+        st.head_slot.store(-1, Ordering::Release);
+        st.reset_counters();
     }
     BLEND_OUT_START_US.store(0, Ordering::Release);
     LIVE_BLEND_DONE.store(false, Ordering::Release);
     arm_post_exit_groom_resets();
     wait_in_flight_drain();
-    for s in 0..MAX_SLOTS {
+    for st in &SLOTS {
         unsafe {
-            *SLOTS[s].clip_ring[0].0.get() = None;
-            *SLOTS[s].clip_ring[1].0.get() = None;
+            *st.clip_ring[0].0.get() = None;
+            *st.clip_ring[1].0.get() = None;
         }
-        let next = (SLOTS[s].plan_idx.load(Ordering::Relaxed) + 1) & 3;
+        let next = (st.plan_idx.load(Ordering::Relaxed) + 1) & 3;
         unsafe {
-            *SLOTS[s].plan_ring[next].0.get() = PosePlan::EMPTY;
+            *st.plan_ring[next].0.get() = PosePlan::EMPTY;
         }
-        SLOTS[s].plan_idx.store(next, Ordering::Release);
+        st.plan_idx.store(next, Ordering::Release);
     }
 }
 
@@ -1809,7 +1842,7 @@ mod runtime {
 
     const PAGE_LEN: usize = 0x1000;
     const SLOT_LEN: usize = 64;
-    const MAX_SLOTS: usize = PAGE_LEN / SLOT_LEN;
+    const MAX_RELAY_SLOTS: usize = PAGE_LEN / SLOT_LEN;
     const MEM_COMMIT_RESERVE: u32 = 0x3000;
     const PAGE_READWRITE: u32 = 0x04;
     const PAGE_EXECUTE_READ: u32 = 0x20;
@@ -1895,7 +1928,7 @@ mod runtime {
             page = allocated;
         }
         let slot_idx = RELAY_NEXT.fetch_add(1, Ordering::AcqRel);
-        if slot_idx >= MAX_SLOTS {
+        if slot_idx >= MAX_RELAY_SLOTS {
             return Err(String::from("relay page exhausted"));
         }
         Ok((page, page + slot_idx * SLOT_LEN))
@@ -2086,9 +2119,9 @@ mod runtime {
     /// `SkelPoseCache` covering ALL `part0` + `part1+` active bones (up to 2,048 bones).
     pub fn read_ped_bind_rig_for_slot(slot_idx: usize, skel: usize) -> PedBindRig {
         let mut rig = PedBindRig::default_humanoid();
-        if slot_idx >= MAX_SLOTS {
+        let Some(slot_state) = SLOTS.get(slot_idx) else {
             return rig;
-        }
+        };
         let Some(view) = (unsafe { SkeletonBufferView::from_skeleton(skel) }) else {
             return rig;
         };
@@ -2333,11 +2366,10 @@ mod runtime {
             } else {
                 -1
             };
-            let st = &SLOTS[slot_idx];
-            st.head_slot.store(head_i, Ordering::Release);
-            let next = (st.skel_cache_idx.load(Ordering::Relaxed) + 1) & 1;
-            unsafe { *st.skel_cache_ring[next].0.get() = cache; }
-            st.skel_cache_idx.store(next, Ordering::Release);
+            slot_state.head_slot.store(head_i, Ordering::Release);
+            let next = (slot_state.skel_cache_idx.load(Ordering::Relaxed) + 1) & 1;
+            unsafe { *slot_state.skel_cache_ring[next].0.get() = cache; }
+            slot_state.skel_cache_idx.store(next, Ordering::Release);
         }
         rig
     }
@@ -2506,15 +2538,18 @@ mod runtime {
         IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
         POSE_HITS.fetch_add(1, Ordering::Relaxed);
 
-        let st = &SLOTS[slot_idx];
+        let Some(st) = SLOTS.get(slot_idx) else {
+            orig(skel, frame_data, map);
+            return;
+        };
         let now_us = sys::now_us();
         let active_pose = eval_live_render_pose(slot_idx, now_us).or_else(|| {
-            let p_idx = st.plan_idx.load(Ordering::Acquire);
+            let p_idx = st.plan_idx.load(Ordering::Acquire) & 3;
             let plan = unsafe { &*st.plan_ring[p_idx].0.get() };
             (plan.active && plan.weight > 1e-3).then_some((plan.pose, plan.weight))
         });
 
-        let c_idx = st.skel_cache_idx.load(Ordering::Acquire);
+        let c_idx = st.skel_cache_idx.load(Ordering::Acquire) & 1;
         let cache = unsafe { &*st.skel_cache_ring[c_idx].0.get() };
         let mut missing_mask = 0u64;
 
@@ -2587,16 +2622,18 @@ mod runtime {
         let Some(slot_idx) = find_slot_by_skel(skel) else {
             return;
         };
-        let st = &SLOTS[slot_idx];
+        let Some(st) = SLOTS.get(slot_idx) else {
+            return;
+        };
         let missing = st.last_missing_mask.load(Ordering::Acquire);
         if missing == 0 {
             return;
         }
         IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
         UPD_HITS.fetch_add(1, Ordering::Relaxed);
-        let c_idx = st.skel_cache_idx.load(Ordering::Acquire);
+        let c_idx = st.skel_cache_idx.load(Ordering::Acquire) & 1;
         let cache = unsafe { &*st.skel_cache_ring[c_idx].0.get() };
-        let p_idx = st.plan_idx.load(Ordering::Acquire);
+        let p_idx = st.plan_idx.load(Ordering::Acquire) & 3;
         let plan = unsafe { &*st.plan_ring[p_idx].0.get() };
         if plan.active && plan.weight > 1e-3 {
             unsafe {
@@ -2628,9 +2665,11 @@ mod runtime {
             return orig(a1, frame_proxy, a3, a4, a5, a6, a7, a8);
         };
 
+        let Some(st) = SLOTS.get(slot_idx) else {
+            return orig(a1, frame_proxy, a3, a4, a5, a6, a7, a8);
+        };
         IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
         FACE_HITS.fetch_add(1, Ordering::Relaxed);
-        let st = &SLOTS[slot_idx];
         unsafe {
             let frame = core::ptr::read_unaligned((frame_proxy + PROXY_OFF_FRAME) as *const usize);
             if valid_ptr(frame) {
@@ -2640,7 +2679,7 @@ mod runtime {
                     if let Some(vd) = DESC_CACHE.lookup(desc) {
                         let now_us = sys::now_us();
                         let active_pose = eval_live_render_pose(slot_idx, now_us).or_else(|| {
-                            let p_idx = st.plan_idx.load(Ordering::Acquire);
+                            let p_idx = st.plan_idx.load(Ordering::Acquire) & 3;
                             let plan = &*st.plan_ring[p_idx].0.get();
                             (plan.active && plan.weight > 1e-3).then_some((plan.pose, plan.weight))
                         });
@@ -2672,10 +2711,11 @@ mod runtime {
     }
 
     unsafe fn read_head_obj_pos(slot_idx: usize, skel: usize) -> Option<[f32; 3]> {
-        if slot_idx >= MAX_SLOTS || !valid_ptr(skel) {
+        let st = SLOTS.get(slot_idx)?;
+        if !valid_ptr(skel) {
             return None;
         }
-        let hslot = SLOTS[slot_idx].head_slot.load(Ordering::Relaxed);
+        let hslot = st.head_slot.load(Ordering::Relaxed);
         if hslot < 0 {
             return None;
         }
@@ -2751,28 +2791,9 @@ mod runtime {
             return;
         }
         let skel_parent = unsafe { fast_rd::<usize>(skel + SKEL_PARENT_MTX_OFF) }.unwrap_or(0);
-        let mut matched_slot: Option<(usize, usize)> = None;
-        for s in 0..MAX_SLOTS {
-            if !SLOTS[s].active.load(Ordering::Relaxed) {
-                continue;
-            }
-            let ts = SLOTS[s].target_skel.load(Ordering::Relaxed);
-            if !valid_ptr(ts) {
-                continue;
-            }
-            let mut m = skel == ts;
-            if !m {
-                let ped = SLOTS[s].target_ped.load(Ordering::Relaxed);
-                let tskel_parent = unsafe { fast_rd::<usize>(ts + SKEL_PARENT_MTX_OFF) }.unwrap_or(0);
-                m = (ped != 0 && skel_parent == ped + ENT_RIGHT_OFF)
-                    || (tskel_parent != 0 && skel_parent == tskel_parent);
-            }
-            if m {
-                matched_slot = Some((s, ts));
-                break;
-            }
-        }
-        let Some((slot_idx, target_skel)) = matched_slot else {
+        let Some((slot_idx, target_skel)) = match_groom_slot(skel, skel_parent, |ts| {
+            unsafe { fast_rd::<usize>(ts + SKEL_PARENT_MTX_OFF) }.unwrap_or(0)
+        }) else {
             return;
         };
 
@@ -3691,5 +3712,63 @@ mod tests {
         assert_eq!(active_slots_count(), 0);
         assert_eq!(find_slot_by_skel(0xAAAA_1000), None);
         assert_eq!(find_slot_by_skel(0xBBBB_2000), None);
+    }
+
+    #[test]
+    fn groom_slot_matching_and_multi_groom_never_panic_on_third_peds() {
+        let _g = SLOT_TEST_LOCK.lock().unwrap();
+        clear_pose();
+
+        let pose = SolvedPose::default();
+        let ped_a = 0x26248_86C0usize;
+        let skel_a = 0x132E7_8860usize;
+        let ped_b = 0x26248_85C0usize;
+        let skel_b = 0x133F0_2BA0usize;
+        publish_slot_pose(0, ped_a, skel_a, 1.0, &pose);
+        publish_slot_pose(1, ped_b, skel_b, 1.0, &pose);
+
+        // Direct skeleton matches for both slots.
+        assert_eq!(match_groom_slot(skel_a, 0, |_| 0), Some((0, skel_a)));
+        assert_eq!(match_groom_slot(skel_b, 0, |_| 0), Some((1, skel_b)));
+        // Indirect match via ped entity matrix (`ped + ENT_RIGHT_OFF`) for hair/brow/beard sub-grooms.
+        assert_eq!(
+            match_groom_slot(0x9999_0001, ped_a + ENT_RIGHT_OFF, |_| 0),
+            Some((0, skel_a))
+        );
+        assert_eq!(
+            match_groom_slot(0x9999_0002, ped_b + ENT_RIGHT_OFF, |_| 0),
+            Some((1, skel_b))
+        );
+
+        // 3rd / 4th unrelated background NPC peds (exact trigger of v0.2.0-beta.1 OOB panic!) must
+        // cleanly return `None` without panicking!
+        for k in 0..16usize {
+            let third_skel = 0x40000_0000 + k * 0x1000;
+            let third_parent = 0x50000_0000 + k * 0x1000;
+            assert_eq!(match_groom_slot(third_skel, third_parent, |_| 0x70000_0000), None);
+        }
+
+        // Multiple grooms per ped (e.g. hair + brows + lashes + beard + body hair across 2 peds)
+        // must all track and reset cleanly without panicking even past MAX_GROOMS!
+        for g in 1..=(MAX_GROOMS + 8) {
+            track_active_groom(0x6000_0000 + g * 0x100);
+        }
+        assert!(is_active_groom(0x6000_0100));
+        assert!(is_active_groom(0x6000_0000 + MAX_GROOMS * 0x100));
+
+        // Out-of-bounds slot indices must fail gracefully with zero panic.
+        assert!(eval_live_render_pose(2, 1000).is_none());
+        assert!(eval_live_render_pose(64, 1000).is_none());
+        publish_slot_pose(2, ped_a, skel_a, 1.0, &pose);
+        update_slot_rig(2, ped_a, skel_a, PedBindRig::default_humanoid());
+        assert_eq!(active_slots_count(), 2);
+
+        clear_pose();
+        assert_eq!(active_slots_count(), 0);
+        // Drain test grooms from RESET_GROOMS so sibling tests start with a clean reset table.
+        for g in 1..=(MAX_GROOMS + 8) {
+            let _ = take_reset_groom(0x6000_0000 + g * 0x100);
+        }
+        assert!(!GROOM_RESET_PENDING.load(Ordering::Acquire));
     }
 }
