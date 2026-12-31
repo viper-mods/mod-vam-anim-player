@@ -2870,8 +2870,10 @@ mod tests {
                 let lucia_world_hip_z = rig_lucia.pelvis_z + pa.root_delta[2];
                 let jason_world_hip_z = ankle_dz + rig_jason.pelvis_z + pb.root_delta[2];
                 let gta_dz = lucia_world_hip_z - jason_world_hip_z;
-                let vam_dz_scaled = (sa.ctrls[VamCtrl::Hip as usize].pos_u[1]
-                    - sb.ctrls[VamCtrl::Hip as usize].pos_u[1])
+                let heel_a = crate::ik_solver::compute_clip_heel_lift_m(cl);
+                let heel_b = crate::ik_solver::compute_clip_heel_lift_m(&p.clip);
+                let vam_dz_scaled = ((sa.ctrls[VamCtrl::Hip as usize].pos_u[1] - heel_a)
+                    - (sb.ctrls[VamCtrl::Hip as usize].pos_u[1] - heel_b))
                     * paired_sz;
                 let vert_err = (gta_dz - vam_dz_scaled).abs();
                 assert!(

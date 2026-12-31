@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.2.0-beta.8
+
+- **Automatic Standing High-Heel Lift Compensation (`ik_solver.rs`, `lib.rs`):**
+  - Detects excess standing heel height baked into a VaM clip at `t=0` (`compute_clip_heel_lift_m`: e.g. `012 Cyber Striptease` Segment 1 `hip - minFoot = 1.016 m` in 4.1 cm platform boots vs barefoot `0.973..0.976 m` in Segment 2/3) and cleanly removes it so barefoot GTA VI peds sit **-4.1 cm lower** during Segment 1 cowgirl/grinding while preserving Segment 3's exact oral alignment (`-0.1 cm`) and seated partner height (`0.0 cm`).
+  - Widened live paired contact-mode hysteresis (`Oral enter=0.45m/exit=0.62m`, `Vaginal enter=0.43m/exit=0.58m`) with heel-compensated female heights so cowgirl bounces and oral head-bobbing stay rock-solid locked in `mode=3`/`mode=2` with zero flicker.
+- **True Body-Proportion-Aware 10-Capsule Hand, Palm & Forearm Clearance — Live `Model Replacement` Mesh-Fitted (`ik_solver.rs`, `rage_anim.rs`, `lib.rs`, `.ui.html`):**
+  - Queries `viper-model-replacement::mr_get_body_surface(ped_addr)` ONCE on Play / wardrobe rebind (seqlock-validated, zero hot-path overhead!) to fit exact live **breast, belly/abdomen, glute/butt, ribcage, pelvis/hip, and thigh** surface radii & centers directly from the ped's real VaM/CBBE body mesh!
+  - Upgraded from 7 to **10 posed capsules** (adding **Belly/Abdomen** and **Left/Right Glutes/Butt**!) with **zero-trap per-capsule outward normals** (anterior+outward on breasts/belly, **posterior+outward on glutes** so hands on the butt NEVER get pulled forward into the pelvis!) and 4-pass Gauss-Seidel projection across wrist targets, mid-forearms, and palm centers (`0` elbow snaps `>40°` across all 40,536 real mocap frames!).
+  - Added live **`Hand Clearance Margin`** (`+0.0 cm .. +5.0 cm`, default `+1.5 cm`) in the in-game menu and launcher HTML UI.
+
 ## v0.2.0-beta.7
 
 - **Dynamic Live Paired Contact-Mode Detection & Oral Face Yield (`lib.rs`, `ik_solver.rs`, `rage_anim.rs`):**

@@ -211,6 +211,320 @@ pub struct PedBindRig {
     /// bind positions (`SKEL_*_Hand -> SKEL_*_Finger21 -> SKEL_*_Finger23`, `[0]=Left, [1]=Right`).
     pub hand_f0: [[f32; 3]; 2],
     pub hand_palm_n0: [[f32; 3]; 2],
+    /// Live body-surface collider profile (automatically fitted from `Model Replacement`'s
+    /// `mr_get_body_surface` VaM/CBBE mesh vertices when present, or shoulder-width scaled
+    /// anatomical defaults on vanilla peds).
+    pub body_surface: BodySurfaceProfile,
+}
+
+/// Per-vertex anatomical region flags matching `viper_model_replacement::soft_surface` ABI v1.
+pub const MR_REGION_BREAST_L: u8 = 1 << 4;
+pub const MR_REGION_BREAST_R: u8 = 1 << 5;
+pub const MR_REGION_GLUTE_L: u8 = 1 << 6;
+pub const MR_REGION_GLUTE_R: u8 = 1 << 7;
+
+/// Per-ped anatomical body-surface capsule parameters in `rig.bind_pos` space
+/// (`+X` Right, `+Y` Front, `+Z` Up), used to build live 10-capsule self-body colliders
+/// (ribcage, belly, L/R breasts, pelvis/hips, L/R glutes/butt, head, L/R thighs).
+#[derive(Clone, Copy, Debug)]
+pub struct BodySurfaceProfile {
+    pub ribcage_r: f32,
+    pub belly_off: [f32; 3], // offset from B_SPINE1
+    pub belly_r: f32,
+    pub l_breast_off: [f32; 3], // offset from B_SPINE4
+    pub l_breast_r: f32,
+    pub r_breast_off: [f32; 3], // offset from B_SPINE4
+    pub r_breast_r: f32,
+    pub pelvis_half_w: f32,
+    pub pelvis_r: f32,
+    pub l_glute_off: [f32; 3], // offset from B_PELVIS
+    pub l_glute_r: f32,
+    pub r_glute_off: [f32; 3], // offset from B_PELVIS
+    pub r_glute_r: f32,
+    pub l_thigh_r: f32,
+    pub r_thigh_r: f32,
+    pub from_live_mesh: bool,
+}
+
+impl BodySurfaceProfile {
+    /// Shoulder-width scaled anatomical default profile (covers ribcage, belly, breasts,
+    /// pelvis/hips, glutes/butt, and thighs even when `Model Replacement` is not installed).
+    pub fn default_for_rig(rig: &PedBindRig) -> Self {
+        let shoulder_w = v_len(v_sub(rig.bind_pos[B_R_UPPER_ARM], rig.bind_pos[B_L_UPPER_ARM]));
+        let w = if shoulder_w.is_finite() && shoulder_w > 0.15 {
+            (shoulder_w / 0.34).clamp(0.85, 1.35)
+        } else {
+            1.0
+        };
+        Self {
+            ribcage_r: 0.114 * w,
+            belly_off: [0.0, 0.035 * w, 0.025],
+            belly_r: 0.112 * w,
+            l_breast_off: [-0.075 * w, 0.098 * w, 0.008],
+            l_breast_r: 0.096 * w,
+            r_breast_off: [0.075 * w, 0.098 * w, 0.008],
+            r_breast_r: 0.096 * w,
+            pelvis_half_w: 0.068 * w,
+            pelvis_r: 0.116 * w,
+            l_glute_off: [-0.072 * w, -0.076 * w, -0.045],
+            l_glute_r: 0.108 * w,
+            r_glute_off: [0.072 * w, -0.076 * w, -0.045],
+            r_glute_r: 0.108 * w,
+            l_thigh_r: 0.084 * w,
+            r_thigh_r: 0.084 * w,
+            from_live_mesh: false,
+        }
+    }
+}
+
+/// Fits an exact [`BodySurfaceProfile`] from a ped's live bind-space mesh vertices
+/// (`verts_ped_obj`, already rotated into `rig.bind_pos` space: `+X` Right, `+Y` Front, `+Z` Up)
+/// and `Model Replacement` `region_mask` flags (`MR_REGION_BREAST_*` / `MR_REGION_GLUTE_*`).
+/// Automatically adapts breast, belly, glute/butt, hip, and thigh collider radii to ANY VaM/CBBE
+/// body preset (lean to ultra-curvy) with zero manual configuration!
+pub fn fit_body_surface_profile_from_vertices(
+    rig: &PedBindRig,
+    verts_ped_obj: &[[f32; 3]],
+    masks: &[u8],
+) -> Option<BodySurfaceProfile> {
+    if verts_ped_obj.len() < 64 {
+        return None;
+    }
+    let mut prof = BodySurfaceProfile::default_for_rig(rig);
+    let spine1 = rig.bind_pos[B_SPINE1];
+    let spine4 = rig.bind_pos[B_SPINE4];
+    let pelvis = rig.bind_pos[B_PELVIS];
+    let l_thigh = rig.bind_pos[B_L_THIGH];
+    let l_calf = rig.bind_pos[B_L_CALF];
+    let r_thigh = rig.bind_pos[B_R_THIGH];
+    let r_calf = rig.bind_pos[B_R_CALF];
+
+    // Helper: fit a dome sphere (breast or glute) from region vertices, anchored to the true
+    // anterior/posterior apex so curvy peaks never poke outside the sphere!
+    let fit_dome = |flag: u8,
+                    anchor: [f32; 3],
+                    front_sign: f32, // +1 for breasts (+Y), -1 for glutes (-Y)
+                    default_off: [f32; 3],
+                    default_r: f32,
+                    r_min: f32,
+                    r_max: f32|
+     -> ([f32; 3], f32, bool) {
+        let mut sx = 0.0f32;
+        let mut sy = 0.0f32;
+        let mut sz = 0.0f32;
+        let mut cnt = 0u32;
+        let mut apex_y = f32::NEG_INFINITY;
+        for (i, &v) in verts_ped_obj.iter().enumerate() {
+            let m = masks.get(i).copied().unwrap_or(0);
+            if (m & flag) == 0 || !v_is_finite(v) {
+                continue;
+            }
+            sx += v[0];
+            sy += v[1];
+            sz += v[2];
+            cnt += 1;
+            let py = v[1] * front_sign;
+            if py > apex_y {
+                apex_y = py;
+            }
+        }
+        if cnt < 12 || !apex_y.is_finite() {
+            return (default_off, default_r, false);
+        }
+        let inv = 1.0 / (cnt as f32);
+        let mean = [sx * inv, sy * inv, sz * inv];
+        // Compute RMS + max radial extent from mean (biased toward 95th percentile via mean + 1.4*std)
+        let mut sum_d = 0.0f32;
+        let mut sum_d2 = 0.0f32;
+        let mut max_d = 0.0f32;
+        for (i, &v) in verts_ped_obj.iter().enumerate() {
+            let m = masks.get(i).copied().unwrap_or(0);
+            if (m & flag) == 0 || !v_is_finite(v) {
+                continue;
+            }
+            let d = v_len(v_sub(v, mean));
+            sum_d += d;
+            sum_d2 += d * d;
+            if d > max_d {
+                max_d = d;
+            }
+        }
+        let mean_d = sum_d * inv;
+        let var_d = (sum_d2 * inv - mean_d * mean_d).max(0.0);
+        let p95_r = (mean_d + 1.35 * sqrt_f32(var_d)).min(max_d);
+        // Place center slightly inside the dome (`apex - r*0.88`) so the outer hemisphere hugs the
+        // true skin peak while overlapping smoothly into the torso/pelvis!
+        let r = p95_r.clamp(r_min, r_max);
+        let center_y = (apex_y - r * 0.88) * front_sign;
+        let off = [
+            (mean[0] - anchor[0]).clamp(-0.18, 0.18),
+            (center_y - anchor[1]).clamp(-0.18, 0.20),
+            (mean[2] - anchor[2]).clamp(-0.18, 0.16),
+        ];
+        (off, r, true)
+    };
+
+    let (lb_off, lb_r, lb_ok) = fit_dome(
+        MR_REGION_BREAST_L,
+        spine4,
+        1.0,
+        prof.l_breast_off,
+        prof.l_breast_r,
+        0.075,
+        0.160,
+    );
+    let (rb_off, rb_r, rb_ok) = fit_dome(
+        MR_REGION_BREAST_R,
+        spine4,
+        1.0,
+        prof.r_breast_off,
+        prof.r_breast_r,
+        0.075,
+        0.160,
+    );
+    let (lg_off, lg_r, lg_ok) = fit_dome(
+        MR_REGION_GLUTE_L,
+        pelvis,
+        -1.0,
+        prof.l_glute_off,
+        prof.l_glute_r,
+        0.085,
+        0.165,
+    );
+    let (rg_off, rg_r, rg_ok) = fit_dome(
+        MR_REGION_GLUTE_R,
+        pelvis,
+        -1.0,
+        prof.r_glute_off,
+        prof.r_glute_r,
+        0.085,
+        0.165,
+    );
+
+    if lb_ok {
+        prof.l_breast_off = lb_off;
+        prof.l_breast_r = lb_r;
+    }
+    if rb_ok {
+        prof.r_breast_off = rb_off;
+        prof.r_breast_r = rb_r;
+    }
+    if lg_ok {
+        prof.l_glute_off = lg_off;
+        prof.l_glute_r = lg_r;
+    }
+    if rg_ok {
+        prof.r_glute_off = rg_off;
+        prof.r_glute_r = rg_r;
+    }
+
+    // Fit Belly / Abdomen anterior protrusion, Ribcage width, Pelvis/Hip width, and Thigh radii
+    // directly from unmasked torso/pelvis/thigh surface geometry!
+    let mut belly_max_y = f32::NEG_INFINITY;
+    let mut belly_sum_z = 0.0f32;
+    let mut belly_cnt = 0u32;
+    let mut rib_max_r = 0.0f32;
+    let mut pel_max_x = 0.0f32;
+    let mut l_th_sum = 0.0f32;
+    let mut l_th_cnt = 0u32;
+    let mut r_th_sum = 0.0f32;
+    let mut r_th_cnt = 0u32;
+
+    let z_belly_lo = pelvis[2] + 0.03;
+    let z_belly_hi = spine4[2] - 0.04;
+    let z_rib_lo = spine1[2] + 0.04;
+    let z_rib_hi = rig.bind_pos[B_SPINE5][2];
+    let z_th_lo = l_calf[2].min(r_calf[2]) + 0.10;
+    let z_th_hi = l_thigh[2].max(r_thigh[2]) - 0.06;
+
+    for (i, &v) in verts_ped_obj.iter().enumerate() {
+        if !v_is_finite(v) {
+            continue;
+        }
+        let m = masks.get(i).copied().unwrap_or(0);
+        let z = v[2];
+
+        // Belly: anterior non-breast vertices between pelvis and lower chest
+        if z >= z_belly_lo
+            && z <= z_belly_hi
+            && abs_f32(v[0] - spine1[0]) <= 0.14
+            && v[1] > spine1[1] + 0.03
+            && (m & (MR_REGION_BREAST_L | MR_REGION_BREAST_R)) == 0
+        {
+            if v[1] > belly_max_y {
+                belly_max_y = v[1];
+            }
+            belly_sum_z += z;
+            belly_cnt += 1;
+        }
+
+        // Ribcage lateral radius (excluding arms beyond 0.22m and breasts)
+        if z >= z_rib_lo
+            && z <= z_rib_hi
+            && (m & (MR_REGION_BREAST_L | MR_REGION_BREAST_R)) == 0
+        {
+            let dx = v[0] - spine4[0];
+            let dy = v[1] - spine4[1];
+            let rr = sqrt_f32(dx * dx + dy * dy);
+            if rr < 0.20 && rr > rib_max_r {
+                rib_max_r = rr;
+            }
+        }
+
+        // Pelvis/hips lateral extent
+        if abs_f32(z - pelvis[2]) <= 0.08 {
+            let ax = abs_f32(v[0] - pelvis[0]);
+            if ax < 0.26 && ax > pel_max_x {
+                pel_max_x = ax;
+            }
+        }
+
+        // Thigh radial thickness around L/R thigh bone axes
+        if z >= z_th_lo && z <= z_th_hi {
+            if v[0] < pelvis[0] - 0.01 {
+                let q = closest_point_on_seg(v, l_thigh, l_calf);
+                let d = v_len(v_sub(v, q));
+                if d > 0.04 && d < 0.16 {
+                    l_th_sum += d;
+                    l_th_cnt += 1;
+                }
+            } else if v[0] > pelvis[0] + 0.01 {
+                let q = closest_point_on_seg(v, r_thigh, r_calf);
+                let d = v_len(v_sub(v, q));
+                if d > 0.04 && d < 0.16 {
+                    r_th_sum += d;
+                    r_th_cnt += 1;
+                }
+            }
+        }
+    }
+
+    if belly_cnt >= 16 && belly_max_y.is_finite() {
+        let belly_z = belly_sum_z / (belly_cnt as f32);
+        let br = (belly_max_y - spine1[1]).clamp(0.095, 0.165);
+        prof.belly_r = br;
+        prof.belly_off = [
+            0.0,
+            ((belly_max_y - br * 0.72) - spine1[1]).clamp(0.0, 0.10),
+            (belly_z - spine1[2]).clamp(-0.06, 0.10),
+        ];
+    }
+    if rib_max_r > 0.08 {
+        prof.ribcage_r = (rib_max_r * 0.94).clamp(0.10, 0.165);
+    }
+    if pel_max_x > 0.12 {
+        prof.pelvis_r = (pel_max_x * 0.62).clamp(0.10, 0.155);
+        prof.pelvis_half_w = (pel_max_x - prof.pelvis_r).clamp(0.04, 0.11);
+    }
+    if l_th_cnt >= 16 {
+        prof.l_thigh_r = ((l_th_sum / l_th_cnt as f32) * 1.12).clamp(0.072, 0.135);
+    }
+    if r_th_cnt >= 16 {
+        prof.r_thigh_r = ((r_th_sum / r_th_cnt as f32) * 1.12).clamp(0.072, 0.135);
+    }
+
+    prof.from_live_mesh = lb_ok || rb_ok || lg_ok || rg_ok || belly_cnt >= 16;
+    prof.from_live_mesh.then_some(prof)
 }
 
 impl PedBindRig {
@@ -236,6 +550,24 @@ impl PedBindRig {
             r_calf: 0.43,
             hand_f0: [[-0.7071, 0.0, -0.7071], [0.7071, 0.0, -0.7071]],
             hand_palm_n0: [[0.7071, 0.0, -0.7071], [-0.7071, 0.0, -0.7071]],
+            body_surface: BodySurfaceProfile {
+                ribcage_r: 0.114,
+                belly_off: [0.0, 0.035, 0.025],
+                belly_r: 0.112,
+                l_breast_off: [-0.075, 0.098, 0.008],
+                l_breast_r: 0.096,
+                r_breast_off: [0.075, 0.098, 0.008],
+                r_breast_r: 0.096,
+                pelvis_half_w: 0.068,
+                pelvis_r: 0.116,
+                l_glute_off: [-0.072, -0.076, -0.045],
+                l_glute_r: 0.108,
+                r_glute_off: [0.072, -0.076, -0.045],
+                r_glute_r: 0.108,
+                l_thigh_r: 0.084,
+                r_thigh_r: 0.084,
+                from_live_mesh: false,
+            },
         };
         rig.bind_pos[B_ROOT] = [0.0, 0.0, 0.0];
         rig.bind_pos[B_PELVIS] = [0.0, 0.0, 0.96];
@@ -424,6 +756,10 @@ impl PedBindRig {
             };
             self.hand_f0[hand] = f0;
             self.hand_palm_n0[hand] = palm_n0;
+        }
+
+        if !self.body_surface.from_live_mesh {
+            self.body_surface = BodySurfaceProfile::default_for_rig(self);
         }
     }
 
@@ -820,107 +1156,188 @@ pub fn compute_paired_scale_z(rig_a: &PedBindRig, rig_b: &PedBindRig) -> f32 {
     (max_span / 0.96).clamp(0.92, 1.15)
 }
 
-/// One posed body self-collision capsule (`segment [a, b]` with `radius`) used for
-/// body-proportion-aware hand & forearm surface clearance so animations authored for leaner VaM
-/// bodies never clip wrists/forearms through curvier GTA VI / VaM breasts, chest, hips, thighs,
-/// or head!
+/// Detects excess standing high-heel lift baked into a VaM clip (e.g. `012 Cyber Striptease`
+/// Segment 1 where `Girl` starts standing in 4.1 cm platform boots: `hip_z - min_foot_z = 1.016 m`
+/// vs barefoot `0.973..0.976 m` in Segment 2/3!). Subtracting this excess lift keeps barefoot
+/// GTA VI peds at true anatomical height during Segment 1 cowgirl (`-4.1 cm` onto Jason's shaft!)
+/// while leaving barefoot Segment 2/3 (`0.0..0.1 cm`) and seated/kneeling clips (`0.0 cm`) intact!
+pub fn compute_clip_heel_lift_m(clip: &VamaClip) -> f32 {
+    if clip.frames.is_empty() {
+        return 0.0;
+    }
+    let sf0 = clip.sample(0.0, Some(false));
+    let hip = sf0.ctrls[VamCtrl::Hip as usize];
+    let lf = sf0.ctrls[VamCtrl::LFoot as usize];
+    let rf = sf0.ctrls[VamCtrl::RFoot as usize];
+    if !hip.present || !lf.present || !rf.present {
+        return 0.0;
+    }
+    let hip_z = unity_pos_to_rage(hip.pos_u)[2];
+    let lf_z = unity_pos_to_rage(lf.pos_u)[2];
+    let rf_z = unity_pos_to_rage(rf.pos_u)[2];
+    if !hip_z.is_finite() || !lf_z.is_finite() || !rf_z.is_finite() {
+        return 0.0;
+    }
+    let min_foot_t0 = lf_z.min(rf_z);
+    // Require feet near floor at t=0 (rules out seated/jumping starts) and upright standing span.
+    if min_foot_t0 - clip.min_foot_z > 0.12 {
+        return 0.0;
+    }
+    let standing_span = hip_z - min_foot_t0;
+    if standing_span <= 0.980 {
+        return 0.0;
+    }
+    (standing_span - 0.975).clamp(0.0, 0.065)
+}
+
+/// One posed body self-collision capsule (`segment [a, b]`, `radius`, and anatomical outward bias
+/// `out_bias`) used for zero-trap body-proportion-aware hand, palm & forearm surface clearance!
 #[derive(Clone, Copy, Debug)]
 pub struct SelfBodyCapsule {
     pub a: [f32; 3],
     pub b: [f32; 3],
     pub radius: f32,
+    /// Unit outward normal bias in ped space so points deep inside a capsule ALWAYS exit cleanly
+    /// toward the exterior skin surface (anterior+outward on breasts/belly, POSTERIOR+outward on
+    /// glutes/butt — NEVER trapping hands inside the pelvis or ribcage!).
+    pub out_bias: [f32; 3],
 }
 
-/// 7-capsule live posed body collider set:
-/// `[0]` ribcage/torso, `[1]` left breast, `[2]` right breast, `[3]` pelvis/hips,
-/// `[4]` head, `[5]` left thigh, `[6]` right thigh.
-pub type SelfBodyColliders = [SelfBodyCapsule; 7];
+/// 10-capsule live posed body collider set:
+/// `[0]` ribcage/chest, `[1]` belly/abdomen, `[2]` left breast, `[3]` right breast,
+/// `[4]` pelvis/hips, `[5]` left glute/butt, `[6]` right glute/butt, `[7]` head,
+/// `[8]` left thigh, `[9]` right thigh.
+pub type SelfBodyColliders = [SelfBodyCapsule; 10];
 
-/// Builds live 7-capsule self-body colliders directly from the posed skeleton (`posed_pos` + `wd`),
-/// scaled automatically by the ped's live `crSkeletonData` shoulder/body proportions (`torso_w`).
+/// Builds live 10-capsule self-body colliders directly from the posed skeleton (`posed_pos` + `wd`)
+/// and `rig.body_surface` (fitted live from `Model Replacement`'s VaM/CBBE body mesh when active,
+/// or shoulder-width scaled anatomical defaults on vanilla peds).
 pub fn build_self_body_colliders(
     rig: &PedBindRig,
     posed_pos: &[[f32; 3]; NUM_BODY_BONES],
     wd: &[Quat; NUM_CANON_BONES],
 ) -> SelfBodyColliders {
-    let shoulder_w = v_len(v_sub(rig.bind_pos[B_R_UPPER_ARM], rig.bind_pos[B_L_UPPER_ARM]));
-    let torso_w = if shoulder_w.is_finite() && shoulder_w > 0.15 {
-        (shoulder_w / 0.34).clamp(0.85, 1.35)
-    } else {
-        1.0
-    };
+    let bp = &rig.body_surface;
     let delta_chest = wd[B_SPINE5];
+    let delta_belly = wd[B_SPINE1];
     let hip_rot = wd[B_PELVIS];
     let delta_head = wd[B_HEAD];
 
+    let chest_fwd = v_norm(delta_chest.rotate([0.0, 1.0, 0.0])).unwrap_or([0.0, 1.0, 0.0]);
+    let chest_left = v_norm(delta_chest.rotate([-1.0, 0.0, 0.0])).unwrap_or([-1.0, 0.0, 0.0]);
+    let chest_right = v_scale(chest_left, -1.0);
+    let belly_fwd = v_norm(delta_belly.rotate([0.0, 1.0, 0.0])).unwrap_or(chest_fwd);
+    let hip_fwd = v_norm(hip_rot.rotate([0.0, 1.0, 0.0])).unwrap_or([0.0, 1.0, 0.0]);
+    let hip_back = v_scale(hip_fwd, -1.0);
+    let hip_left = v_norm(hip_rot.rotate([-1.0, 0.0, 0.0])).unwrap_or([-1.0, 0.0, 0.0]);
+    let hip_right = v_scale(hip_left, -1.0);
+    let head_out = v_norm(delta_head.rotate([0.0, 0.65, 0.76])).unwrap_or([0.0, 0.65, 0.76]);
+
     let chest_ref = posed_pos[B_SPINE4];
-    let l_breast = v_add(
-        chest_ref,
-        delta_chest.rotate([-0.072 * torso_w, 0.092 * torso_w, 0.010]),
-    );
-    let r_breast = v_add(
-        chest_ref,
-        delta_chest.rotate([0.072 * torso_w, 0.092 * torso_w, 0.010]),
+    let l_breast = v_add(chest_ref, delta_chest.rotate(bp.l_breast_off));
+    let r_breast = v_add(chest_ref, delta_chest.rotate(bp.r_breast_off));
+
+    let belly_a = v_add(posed_pos[B_SPINE1], delta_belly.rotate(bp.belly_off));
+    let belly_b = v_add(
+        posed_pos[B_SPINE2],
+        delta_belly.rotate([bp.belly_off[0], bp.belly_off[1], 0.0]),
     );
 
     let pel_c = posed_pos[B_PELVIS];
-    let pel_l = v_add(pel_c, hip_rot.rotate([-0.062 * torso_w, 0.0, -0.020]));
-    let pel_r = v_add(pel_c, hip_rot.rotate([0.062 * torso_w, 0.0, -0.020]));
+    let pel_l = v_add(pel_c, hip_rot.rotate([-bp.pelvis_half_w, 0.0, -0.020]));
+    let pel_r = v_add(pel_c, hip_rot.rotate([bp.pelvis_half_w, 0.0, -0.020]));
+    let l_glute = v_add(pel_c, hip_rot.rotate(bp.l_glute_off));
+    let r_glute = v_add(pel_c, hip_rot.rotate(bp.r_glute_off));
 
     let head_c = v_add(posed_pos[B_HEAD], delta_head.rotate([0.0, 0.015, 0.065]));
 
     let l_th_a = v_add(
         posed_pos[B_L_THIGH],
-        v_scale(v_sub(posed_pos[B_L_CALF], posed_pos[B_L_THIGH]), 0.15),
+        v_scale(v_sub(posed_pos[B_L_CALF], posed_pos[B_L_THIGH]), 0.14),
     );
     let l_th_b = v_add(
         posed_pos[B_L_THIGH],
-        v_scale(v_sub(posed_pos[B_L_CALF], posed_pos[B_L_THIGH]), 0.85),
+        v_scale(v_sub(posed_pos[B_L_CALF], posed_pos[B_L_THIGH]), 0.86),
     );
     let r_th_a = v_add(
         posed_pos[B_R_THIGH],
-        v_scale(v_sub(posed_pos[B_R_CALF], posed_pos[B_R_THIGH]), 0.15),
+        v_scale(v_sub(posed_pos[B_R_CALF], posed_pos[B_R_THIGH]), 0.14),
     );
     let r_th_b = v_add(
         posed_pos[B_R_THIGH],
-        v_scale(v_sub(posed_pos[B_R_CALF], posed_pos[B_R_THIGH]), 0.85),
+        v_scale(v_sub(posed_pos[B_R_CALF], posed_pos[B_R_THIGH]), 0.86),
     );
 
     [
+        // [0] Ribcage / Chest
         SelfBodyCapsule {
-            a: posed_pos[B_SPINE1],
+            a: posed_pos[B_SPINE2],
             b: posed_pos[B_SPINE5],
-            radius: 0.112 * torso_w,
+            radius: bp.ribcage_r,
+            out_bias: chest_fwd,
         },
+        // [1] Belly / Abdomen
+        SelfBodyCapsule {
+            a: belly_a,
+            b: belly_b,
+            radius: bp.belly_r,
+            out_bias: belly_fwd,
+        },
+        // [2] Left Breast (anterior + left outward)
         SelfBodyCapsule {
             a: l_breast,
             b: l_breast,
-            radius: 0.088 * torso_w,
+            radius: bp.l_breast_r,
+            out_bias: v_norm(v_add(chest_fwd, v_scale(chest_left, 0.55))).unwrap_or(chest_fwd),
         },
+        // [3] Right Breast (anterior + right outward)
         SelfBodyCapsule {
             a: r_breast,
             b: r_breast,
-            radius: 0.088 * torso_w,
+            radius: bp.r_breast_r,
+            out_bias: v_norm(v_add(chest_fwd, v_scale(chest_right, 0.55))).unwrap_or(chest_fwd),
         },
+        // [4] Pelvis / Hips
         SelfBodyCapsule {
             a: pel_l,
             b: pel_r,
-            radius: 0.115 * torso_w,
+            radius: bp.pelvis_r,
+            out_bias: hip_fwd,
         },
+        // [5] Left Glute / Butt (POSTERIOR + left outward — NEVER traps hands into pelvis!)
+        SelfBodyCapsule {
+            a: l_glute,
+            b: l_glute,
+            radius: bp.l_glute_r,
+            out_bias: v_norm(v_add(hip_back, v_scale(hip_left, 0.48))).unwrap_or(hip_back),
+        },
+        // [6] Right Glute / Butt (POSTERIOR + right outward)
+        SelfBodyCapsule {
+            a: r_glute,
+            b: r_glute,
+            radius: bp.r_glute_r,
+            out_bias: v_norm(v_add(hip_back, v_scale(hip_right, 0.48))).unwrap_or(hip_back),
+        },
+        // [7] Head
         SelfBodyCapsule {
             a: head_c,
             b: head_c,
-            radius: 0.105,
+            radius: 0.106,
+            out_bias: head_out,
         },
+        // [8] Left Thigh (outer left + slight anterior)
         SelfBodyCapsule {
             a: l_th_a,
             b: l_th_b,
-            radius: 0.078 * torso_w,
+            radius: bp.l_thigh_r,
+            out_bias: v_norm(v_add(hip_left, v_scale(hip_fwd, 0.35))).unwrap_or(hip_left),
         },
+        // [9] Right Thigh (outer right + slight anterior)
         SelfBodyCapsule {
             a: r_th_a,
             b: r_th_b,
-            radius: 0.078 * torso_w,
+            radius: bp.r_thigh_r,
+            out_bias: v_norm(v_add(hip_right, v_scale(hip_fwd, 0.35))).unwrap_or(hip_right),
         },
     ]
 }
@@ -937,23 +1354,24 @@ fn closest_point_on_seg(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     v_add(a, v_scale(ab, t))
 }
 
-/// Computes a C¹-smooth outward displacement pushing `p` clear of `capsules` by `margin` meters.
-/// Uses a quadratic `C¹` soft barrier over `buf = 0.025 m` plus a continuous `anterior_bias`
-/// vector so hands passing straight through a breast/chest capsule centerline NEVER hit an
-/// antipodal normal flip (`0` snaps across all 40,536 real mocap frames!) and always glide
-/// cleanly out the front/outside surface.
+/// Computes a zero-trap, `C¹`-smooth outward projection pushing `p` cleanly clear of all
+/// overlapping `capsules` by `margin` meters using 4-pass Gauss-Seidel sequential projection:
+/// - Each capsule uses its own anatomical `cap.out_bias` (anterior on breasts/belly/chest,
+///   **posterior on glutes/butt**, outward on hips/thighs) blended gently with `approach_bias`
+///   only when congruent (`dot > -0.2`) so hands on the butt NEVER get pulled forward into the
+///   pelvis and hands crossing a breast centerline NEVER hit an antipodal normal flip!
 pub fn push_point_outside_capsules(
     p: [f32; 3],
     capsules: &[SelfBodyCapsule],
     margin: f32,
-    anterior_bias: [f32; 3],
+    approach_bias: [f32; 3],
     max_push: f32,
 ) -> [f32; 3] {
     const BUF: f32 = 0.025;
     let mut cur = p;
-    for _iter in 0..2 {
-        let mut total_disp = [0.0f32; 3];
-        for (ci, cap) in capsules.iter().enumerate() {
+    for _iter in 0..4 {
+        let mut iter_moved = 0.0f32;
+        for cap in capsules {
             let q = closest_point_on_seg(cur, cap.a, cap.b);
             let d = v_sub(cur, q);
             let dist = v_len(d);
@@ -967,21 +1385,20 @@ pub fn push_point_outside_capsules(
                 let u = (r_eff + BUF - dist) / (2.0 * BUF);
                 u * u * BUF
             };
-            // On chest/breast capsules (0..3), blend a continuous outward bias into `d` BEFORE
-            // normalizing so passing near the capsule center never flips the push normal 180 deg!
-            let biased = if ci < 3 {
-                v_add(d, v_scale(anterior_bias, 0.045))
-            } else {
-                v_add(d, v_scale(anterior_bias, 0.015))
-            };
-            let n = v_norm(biased).unwrap_or(anterior_bias);
-            total_disp = v_add(total_disp, v_scale(n, push_mag));
+            // Combine capsule's own exterior bias with congruent approach_bias so points deep
+            // inside breasts/belly exit forward+outward and points inside glutes exit backward+outward!
+            let app_w = if v_dot(approach_bias, cap.out_bias) > -0.15 { 0.30 } else { 0.0 };
+            let ext_dir = v_norm(v_add(cap.out_bias, v_scale(approach_bias, app_w)))
+                .unwrap_or(cap.out_bias);
+            // Smoothly bias near the capsule centerline (`0.055 m` cushion) to prevent 180° flips.
+            let biased = v_add(d, v_scale(ext_dir, 0.055));
+            let n = v_norm(biased).unwrap_or(ext_dir);
+            cur = v_add(cur, v_scale(n, push_mag));
+            iter_moved += push_mag;
         }
-        let mag = v_len(total_disp);
-        if mag < 1e-5 {
+        if iter_moved < 1e-4 {
             break;
         }
-        cur = v_add(cur, total_disp);
     }
     let net = v_sub(cur, p);
     let net_len = v_len(net);
@@ -1001,7 +1418,19 @@ pub fn solve_vam_frame(
     root_motion: RootMotionMode,
     enable_facial: bool,
 ) -> SolvedPose {
-    solve_vam_frame_opts(clip, frame, rig, root_motion, enable_facial, None, 0.0, None, true, false)
+    solve_vam_frame_opts(
+        clip,
+        frame,
+        rig,
+        root_motion,
+        enable_facial,
+        None,
+        0.0,
+        None,
+        true,
+        0.015,
+        false,
+    )
 }
 
 /// Solves a full-body GTA VI pose (`SolvedPose`) with optional temporal pole-plane smoothing
@@ -1027,6 +1456,7 @@ pub fn solve_vam_frame_with_state(
         clip_time_sec,
         None,
         true,
+        0.015,
         false,
     )
 }
@@ -1056,13 +1486,15 @@ pub fn solve_vam_frame_full(
         clip_time_sec,
         paired_scale_z,
         true,
+        0.015,
         false,
     )
 }
 
-/// Extended full-featured solver with body-proportion-aware hand/forearm surface clearance
-/// (`hand_clearance`) and live oral-face DOF yield (`suppress_oral_face_dofs` so VaM's closed
-/// striptease mouth track never fights `spicy_manager`'s wide-open `FaceEngine` oral wraparound!).
+/// Extended full-featured solver with live-mesh body-proportion-aware 10-capsule hand/palm/forearm
+/// surface clearance (`hand_clearance` + `hand_margin_m`), standing high-heel lift compensation,
+/// and live oral-face DOF yield (`suppress_oral_face_dofs` so VaM's closed striptease mouth track
+/// never fights `spicy_manager`'s wide-open `FaceEngine` oral wraparound!).
 pub fn solve_vam_frame_opts(
     clip: &VamaClip,
     frame: &SampledVamFrame,
@@ -1073,6 +1505,7 @@ pub fn solve_vam_frame_opts(
     clip_time_sec: f32,
     paired_scale_z: Option<f32>,
     hand_clearance: bool,
+    hand_margin_m: f32,
     suppress_oral_face_dofs: bool,
 ) -> SolvedPose {
     let dt_sec = if let Some(st) = temporal.as_deref_mut() {
@@ -1081,6 +1514,12 @@ pub fn solve_vam_frame_opts(
         1.0 / 30.0
     };
     let mut out = SolvedPose::default();
+    let heel_lift_m = compute_clip_heel_lift_m(clip);
+    let extra_margin = if hand_margin_m.is_finite() {
+        hand_margin_m.clamp(-0.02, 0.08)
+    } else {
+        0.015
+    };
 
     // Un-yaw rotation aligning frame-0 VaM facing direction onto GTA VI +Y forward.
     let q_unyaw = Quat::from_rot_z(-clip.anchor_yaw_rad);
@@ -1092,8 +1531,8 @@ pub fn solve_vam_frame_opts(
         .unwrap_or_else(|| (rig.hip_above_ankle / vam_hip_above_foot).clamp(0.70, 1.35));
 
     // Helper: convert a VaM controller into anchored RAGE 9 Z-up coordinates in the ped's
-    // live skeleton Z frame (so `p_raw.z == clip.min_foot_z` lands at `rig.ankle_z` and
-    // standing hip lands right at `rig.pelvis_z`!).
+    // live skeleton Z frame (stripping any standing high-heel lift so barefoot peds land cleanly
+    // at true anatomical height in Segment 1 cowgirl while preserving barefoot Segment 3!).
     let ctrl_r = |c: VamCtrl| -> Option<([f32; 3], Quat)> {
         let sc = frame.ctrls[c as usize];
         if !sc.present || !v_is_finite(sc.pos_u) || !sc.rot_u.is_finite() {
@@ -1104,7 +1543,7 @@ pub fn solve_vam_frame_opts(
         let p_rel = [
             p_raw[0] - clip.anchor_hip_r[0],
             p_raw[1] - clip.anchor_hip_r[1],
-            (p_raw[2] - clip.min_foot_z) * scale_z + rig.ankle_z,
+            (p_raw[2] - clip.min_foot_z - heel_lift_m) * scale_z + rig.ankle_z,
         ];
         let p_rot = q_unyaw.rotate([p_rel[0], p_rel[1], 0.0]);
         let pos = [p_rot[0], p_rot[1], p_rel[2]];
@@ -1350,13 +1789,18 @@ pub fn solve_vam_frame_opts(
             let arm_scale = ((l1 + l2) / VAM_REF_ARM_LEN).clamp(0.75, 1.35);
             let hand_rel_chest = v_sub(adj(hand_pos_raw), vam_chest_pos);
             let raw_hand_target = v_add(chest_origin, v_scale(hand_rel_chest, arm_scale));
+            // Approach direction from the arm's shoulder side so lateral/anterior/posterior hands
+            // resolve cleanly toward their natural exterior!
+            let side_out = v_norm(delta_chest.rotate([side_sign, 0.0, 0.0]))
+                .unwrap_or([side_sign, 0.0, 0.0]);
             let chest_side_out = v_norm(v_add(
-                chest_fwd_out,
-                delta_chest.rotate([side_sign * 0.45, 0.0, 0.0]),
+                v_scale(chest_fwd_out, 0.55),
+                v_scale(side_out, 0.85),
             ))
-            .unwrap_or(chest_fwd_out);
+            .unwrap_or(side_out);
+            let wrist_margin = (0.028 + extra_margin).max(0.010);
             let hand_target = if let Some(ref caps) = self_caps {
-                push_point_outside_capsules(raw_hand_target, caps, 0.032, chest_side_out, 0.14)
+                push_point_outside_capsules(raw_hand_target, caps, wrist_margin, chest_side_out, 0.22)
             } else {
                 raw_hand_target
             };
@@ -1446,17 +1890,26 @@ pub fn solve_vam_frame_opts(
             let (mut elbow_pos, mut hand_solved, mut plane_n) =
                 solve_two_bone_ik(shoulder_pos, safe_hand_target, pole_hint, l1, l2);
 
-            // Forearm-chord chest/breast clearance: catches cases where the wrist sits cleanly in
-            // front of the sternum while the mid-forearm slices through the breast/upper chest!
-            // Guards against collinearity with `elbow_pole_dir` (`dot(pn2, plane_n) >= 0.96`) so
-            // the forearm push NEVER induces a limb-plane snap!
+            // Forearm-chord + palm-center 10-capsule clearance: keeps mid-forearms AND palms/hands
+            // clear of breasts, belly, glutes/butt, hips, and thighs! Guarded by
+            // `dot(pn2, plane_n) >= 0.96` so clearance re-solves NEVER snap the elbow plane!
             if let Some(ref caps) = self_caps {
                 let mid_forearm = v_scale(v_add(elbow_pos, hand_solved), 0.5);
+                let farm_margin = (0.026 + extra_margin).max(0.010);
                 let pushed_mid =
-                    push_point_outside_capsules(mid_forearm, &caps[0..3], 0.034, chest_side_out, 0.09);
+                    push_point_outside_capsules(mid_forearm, caps, farm_margin, chest_side_out, 0.12);
                 let mid_disp = v_sub(pushed_mid, mid_forearm);
-                if v_len(mid_disp) > 1e-4 {
-                    let cand_target = v_add(safe_hand_target, v_scale(mid_disp, 0.65));
+
+                let farm_dir = v_norm(v_sub(hand_solved, elbow_pos)).unwrap_or(chest_side_out);
+                let palm_center = v_add(hand_solved, v_scale(farm_dir, 0.065));
+                let palm_margin = (0.024 + extra_margin).max(0.008);
+                let pushed_palm =
+                    push_point_outside_capsules(palm_center, caps, palm_margin, chest_side_out, 0.14);
+                let palm_disp = v_sub(pushed_palm, palm_center);
+
+                let combined_disp = v_add(v_scale(mid_disp, 0.55), v_scale(palm_disp, 0.70));
+                if v_len(combined_disp) > 1e-4 {
+                    let cand_target = v_add(safe_hand_target, combined_disp);
                     if v_len(v_sub(cand_target, shoulder_pos)) >= 0.14 {
                         let (ep2, hs2, pn2) =
                             solve_two_bone_ik(shoulder_pos, cand_target, pole_hint, l1, l2);
@@ -2241,36 +2694,61 @@ mod tests {
         let wd = [Quat::IDENTITY; NUM_CANON_BONES];
         let caps = build_self_body_colliders(&rig, &posed, &wd);
 
-        // Place wrist deep inside the right breast sphere (exact failure mode from screenshot!)
-        let breast_c = caps[2].a;
+        // Place wrist deep inside the right breast sphere (`caps[3]`)
+        let breast_c = caps[3].a;
         let inside = [breast_c[0], breast_c[1] + 0.01, breast_c[2]];
-        let pushed = push_point_outside_capsules(inside, &caps, 0.032, [0.0, 1.0, 0.0], 0.16);
+        let pushed = push_point_outside_capsules(inside, &caps, 0.032, [0.0, 1.0, 0.0], 0.22);
         let dist_after = v_len(v_sub(pushed, breast_c));
         assert!(
-            dist_after >= caps[2].radius + 0.030,
+            dist_after >= caps[3].radius + 0.030,
             "wrist must clear right breast capsule: dist={dist_after:.4}m < {:.4}m",
-            caps[2].radius + 0.030
+            caps[3].radius + 0.030
         );
         // Must push forward (+Y) outside the chest, NEVER backward into the ribcage!
         assert!(pushed[1] > breast_c[1], "push must move outward (+Y), got {pushed:?}");
 
+        // Place wrist deep inside the right glute/butt sphere (`caps[6]`) WITH anterior approach
+        // bias: MUST still exit STRICTLY POSTERIOR (-Y) out of the butt, NEVER trapped forward!
+        let glute_c = caps[6].a;
+        let inside_butt = [glute_c[0], glute_c[1] - 0.005, glute_c[2]];
+        let pushed_butt = push_point_outside_capsules(inside_butt, &caps, 0.032, [0.0, 1.0, 0.0], 0.22);
+        let dist_butt = v_len(v_sub(pushed_butt, glute_c));
+        assert!(
+            dist_butt >= caps[6].radius + 0.030,
+            "wrist must clear right glute capsule: dist={dist_butt:.4}m < {:.4}m",
+            caps[6].radius + 0.030
+        );
+        assert!(
+            pushed_butt[1] < glute_c[1] - 0.05,
+            "glute push MUST exit strictly posterior (-Y), NEVER forward into pelvis! got {pushed_butt:?} vs glute_c={glute_c:?}"
+        );
+
+        // Place wrist deep inside the belly capsule (`caps[1]`): MUST exit forward (+Y)!
+        let belly_c = caps[1].a;
+        let inside_belly = [belly_c[0], belly_c[1] + 0.01, belly_c[2]];
+        let pushed_belly = push_point_outside_capsules(inside_belly, &caps, 0.032, [0.0, 1.0, 0.0], 0.22);
+        assert!(
+            pushed_belly[1] > belly_c[1] + caps[1].radius,
+            "belly push must clear anterior surface (+Y): got {pushed_belly:?}"
+        );
+
         // C1 smoothness check: sweeping hand in 2 mm steps across the breast boundary produces
         // bounded step deltas with ZERO sudden jump!
         let mut prev = push_point_outside_capsules(
-            [breast_c[0], breast_c[1] + 0.20, breast_c[2]],
+            [breast_c[0], breast_c[1] + 0.22, breast_c[2]],
             &caps,
             0.032,
             [0.0, 1.0, 0.0],
-            0.16,
+            0.22,
         );
         for k in 1..=80 {
-            let y = breast_c[1] + 0.20 - (k as f32) * 0.002;
+            let y = breast_c[1] + 0.22 - (k as f32) * 0.002;
             let cur = push_point_outside_capsules(
                 [breast_c[0], y, breast_c[2]],
                 &caps,
                 0.032,
                 [0.0, 1.0, 0.0],
-                0.16,
+                0.22,
             );
             let step_mm = v_len(v_sub(cur, prev)) * 1000.0;
             assert!(
@@ -2279,6 +2757,90 @@ mod tests {
             );
             prev = cur;
         }
+    }
+
+    #[test]
+    fn live_vam_mesh_body_surface_fitting_adapts_breast_belly_glute_radii() {
+        let rig = gta6_waist_origin_rig();
+        let s4 = rig.bind_pos[B_SPINE4];
+        let s1 = rig.bind_pos[B_SPINE1];
+        let pel = rig.bind_pos[B_PELVIS];
+
+        // Synthesize a curvy VaM/CBBE body mesh cloud (large breasts r≈0.13m, full glutes r≈0.14m,
+        // belly bulge +0.14m forward) in `rig.bind_pos` space (`+X` Right, `+Y` Front, `+Z` Up).
+        let mut verts = alloc::vec::Vec::new();
+        let mut masks = alloc::vec::Vec::new();
+        let add_sphere = |verts: &mut alloc::vec::Vec<[f32; 3]>,
+                          masks: &mut alloc::vec::Vec<u8>,
+                          c: [f32; 3],
+                          r: f32,
+                          flag: u8| {
+            for ai in 0..8 {
+                let az = (ai as f32) * (core::f32::consts::TAU / 8.0);
+                for ei in -2..=2 {
+                    let el = (ei as f32) * 0.45;
+                    let (sa, ca) = (az.sin(), az.cos());
+                    let (se, ce) = (el.sin(), el.cos());
+                    verts.push([c[0] + r * ce * ca, c[1] + r * ce * sa, c[2] + r * se]);
+                    masks.push(flag);
+                }
+            }
+        };
+        add_sphere(&mut verts, &mut masks, [s4[0] - 0.085, s4[1] + 0.125, s4[2] + 0.01], 0.125, MR_REGION_BREAST_L);
+        add_sphere(&mut verts, &mut masks, [s4[0] + 0.085, s4[1] + 0.125, s4[2] + 0.01], 0.125, MR_REGION_BREAST_R);
+        add_sphere(&mut verts, &mut masks, [pel[0] - 0.085, pel[1] - 0.105, pel[2] - 0.05], 0.135, MR_REGION_GLUTE_L);
+        add_sphere(&mut verts, &mut masks, [pel[0] + 0.085, pel[1] - 0.105, pel[2] - 0.05], 0.135, MR_REGION_GLUTE_R);
+        for k in 0..24 {
+            let x = -0.10 + (k as f32) * (0.20 / 23.0);
+            verts.push([s1[0] + x, s1[1] + 0.140, s1[2] + 0.03]);
+            masks.push(0);
+        }
+
+        let prof = fit_body_surface_profile_from_vertices(&rig, &verts, &masks)
+            .expect("curvy VaM mesh must fit BodySurfaceProfile");
+        assert!(prof.from_live_mesh);
+        assert!(prof.l_breast_r >= 0.110 && prof.r_breast_r >= 0.110, "breast_r={:.3}/{:.3}", prof.l_breast_r, prof.r_breast_r);
+        assert!(prof.l_glute_r >= 0.120 && prof.r_glute_r >= 0.120, "glute_r={:.3}/{:.3}", prof.l_glute_r, prof.r_glute_r);
+        assert!(prof.belly_r >= 0.130, "belly_r={:.3}", prof.belly_r);
+        assert!(prof.l_glute_off[1] < -0.05 && prof.r_glute_off[1] < -0.05, "glutes must sit posterior (-Y)");
+    }
+
+    #[test]
+    fn segment1_heel_lift_lowers_cowgirl_4cm_while_preserving_segment3_exact() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../inbox/bobinson-vam-anims/cyber-striptease/Saves/scene/CuddleMocap/012 Cyber Striptease.json.gz"
+        );
+        if !std::path::Path::new(path).exists() {
+            return;
+        }
+        let gz = std::fs::read(path).expect("read 012 gz");
+        let raw = miniz_oxide::inflate::decompress_to_vec(&gz[10..gz.len() - 8])
+            .or_else(|_| {
+                let mut i = 10usize;
+                if (gz[3] & 0x08) != 0 {
+                    while i < gz.len() && gz[i] != 0 { i += 1; }
+                    i += 1;
+                }
+                miniz_oxide::inflate::decompress_to_vec(&gz[i..gz.len() - 8])
+            })
+            .expect("gunzip 012");
+        let arch = parse_vam_scene_json(&raw, "012 Cyber Striptease", 0, 0).expect("parse 012");
+        let seg1 = &arch.clips[0];
+        let seg2 = &arch.clips[1];
+        let seg3 = &arch.clips[2];
+
+        let hl1 = compute_clip_heel_lift_m(seg1);
+        let hl2 = compute_clip_heel_lift_m(seg2);
+        let hl3 = compute_clip_heel_lift_m(seg3);
+        let hl_dude = compute_clip_heel_lift_m(&seg1.partner.as_ref().unwrap().clip);
+        assert!(
+            hl1 > 0.035 && hl1 < 0.050,
+            "Segment 1 high-heel lift must be ~4.1 cm, got {hl1:.4}m"
+        );
+        assert!(hl2 < 0.005, "Segment 2 barefoot lift must be ~0, got {hl2:.4}m");
+        assert!(hl3 < 0.005, "Segment 3 barefoot lift must be ~0 (preserve exact oral alignment!), got {hl3:.4}m");
+        assert!(hl_dude < 1e-4, "Seated partner must have 0 heel lift, got {hl_dude:.4}m");
     }
 
     #[test]
@@ -2308,8 +2870,8 @@ mod tests {
             partner: None,
         };
         let sf = clip.sample(0.0, Some(true));
-        let p_norm = solve_vam_frame_opts(&clip, &sf, &rig, RootMotionMode::InPlace, true, None, 0.0, None, true, false);
-        let p_oral = solve_vam_frame_opts(&clip, &sf, &rig, RootMotionMode::InPlace, true, None, 0.0, None, true, true);
+        let p_norm = solve_vam_frame_opts(&clip, &sf, &rig, RootMotionMode::InPlace, true, None, 0.0, None, true, 0.015, false);
+        let p_oral = solve_vam_frame_opts(&clip, &sf, &rig, RootMotionMode::InPlace, true, None, 0.0, None, true, 0.015, true);
         assert!(p_norm.face_active && p_oral.face_active);
         assert_ne!(p_norm.face_writes[0].id, 0);
         assert_eq!(p_oral.face_writes[0].id, 0, "jaw must yield during live oral");

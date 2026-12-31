@@ -916,6 +916,8 @@ static PLAY_ROOT_FULL: AtomicBool = AtomicBool::new(false);
 static PLAY_FACIAL: AtomicBool = AtomicBool::new(true);
 /// Body-proportion-aware self-collision capsule push-out for hands & forearms (`default = true`).
 static PLAY_HAND_CLEARANCE: AtomicBool = AtomicBool::new(true);
+/// Extra hand/forearm surface clearance margin in millimeters (`default = 15 mm = +1.5 cm`).
+static PLAY_HAND_MARGIN_MM: AtomicI32 = AtomicI32::new(15);
 /// Suppresses VaM jaw/lip FaceEngine writes while live Paired Oral contact is active so VaM's
 /// closed striptease face track never fights Spicy Manager's wide-open oral wraparound!
 static PLAY_SUPPRESS_ORAL_FACE: AtomicBool = AtomicBool::new(false);
@@ -1229,6 +1231,7 @@ pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(Sol
         if bits == 0 { None } else { Some(f32::from_bits(bits)) }
     };
     let hand_clearance = PLAY_HAND_CLEARANCE.load(Ordering::Relaxed);
+    let hand_margin_m = (PLAY_HAND_MARGIN_MM.load(Ordering::Relaxed) as f32) * 0.001;
     let suppress_oral_face = PLAY_SUPPRESS_ORAL_FACE.load(Ordering::Relaxed);
 
     let sampled = slot.clip.sample(clip_time, Some(loop_anim));
@@ -1248,6 +1251,7 @@ pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(Sol
             clip_time,
             paired_scale_z,
             hand_clearance,
+            hand_margin_m,
             suppress_oral_face,
         );
         st.temporal_busy.store(false, Ordering::Release);
@@ -1263,6 +1267,7 @@ pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(Sol
             clip_time,
             paired_scale_z,
             hand_clearance,
+            hand_margin_m,
             suppress_oral_face,
         )
     };
@@ -1308,6 +1313,7 @@ fn arm_slot_clip(
         return false;
     };
     let hand_clearance = PLAY_HAND_CLEARANCE.load(Ordering::Relaxed);
+    let hand_margin_m = (PLAY_HAND_MARGIN_MM.load(Ordering::Relaxed) as f32) * 0.001;
     let mut initial_temporal = LimbIkTemporalState::EMPTY;
     let initial_sample = clip.sample(0.0, Some(loop_anim));
     let initial_pose = solve_vam_frame_opts(
@@ -1320,6 +1326,7 @@ fn arm_slot_clip(
         0.0,
         paired_scale_z,
         hand_clearance,
+        hand_margin_m,
         false,
     );
 
@@ -1492,6 +1499,18 @@ pub fn set_hand_clearance(enabled: bool) {
     }
 }
 
+/// Sets extra hand/forearm surface clearance margin in millimeters (`-20..=80 mm`).
+#[allow(dead_code)]
+pub fn set_hand_margin_mm(mm: i32) {
+    let clamped = mm.clamp(-20, 80);
+    let prev = PLAY_HAND_MARGIN_MM.swap(clamped, Ordering::AcqRel);
+    if prev != clamped {
+        for st in &SLOTS {
+            st.last_eval_us.store(0, Ordering::Release);
+        }
+    }
+}
+
 /// Yields VaM jaw & lip FaceEngine DOFs to Spicy Manager's wide-open oral wraparound while
 /// live Paired Oral contact is active (`mode == 2`), keeping VaM eyelids/brows/cheeks active.
 #[allow(dead_code)]
@@ -1525,7 +1544,6 @@ pub fn update_render_options(
     PLAY_LOOP.store(loop_anim, Ordering::Release);
     PLAY_ROOT_FULL.store(root_motion == RootMotionMode::Full, Ordering::Release);
     PLAY_FACIAL.store(facial, Ordering::Release);
-    PLAY_SUPPRESS_ORAL_FACE.store(false, Ordering::Release);
     for st in &SLOTS {
         st.last_eval_us.store(0, Ordering::Release);
     }
@@ -3272,6 +3290,154 @@ mod runtime {
         Some((rig, cache, root_obj))
     }
 
+    /// ABI v1 descriptor matching `viper_model_replacement::soft_surface::MrBodyPartDesc`.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MrBodyPartDesc {
+        comp_idx: u32,
+        vert_count: u32,
+        tri_index_count: u32,
+        is_discrete: u8,
+        axes: [u8; 3],
+        vb_sga: usize,
+        vb_cpu: usize,
+        vb_bytes_len: usize,
+        geom_addr: usize,
+        pos_off: usize,
+        nrm_off: usize,
+        vb_lo: [f32; 3],
+        vb_scale: [f32; 3],
+        pos_bind_ptr: *const [f32; 3],
+        nrm_bind_ptr: *const [f32; 3],
+        region_mask_ptr: *const u8,
+        tri_indices_ptr: *const u32,
+    }
+
+    /// ABI v1 seqlock descriptor matching `viper_model_replacement::soft_surface::MrBodySurfaceDesc`.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MrBodySurfaceDesc {
+        generation: u32,
+        abi_ver: u32,
+        part_count: u32,
+        _pad0: u32,
+        ped_addr: usize,
+        parts: [MrBodyPartDesc; 4],
+    }
+
+    /// Queries `viper-model-replacement::mr_get_body_surface(ped_addr)` ONCE at Play / Rebind
+    /// (zero hot-path cost!) and fits `rig.body_surface` directly to that ped's live VaM/CBBE
+    /// mesh vertices (exact breast, belly, glute/butt, hip, and thigh surface radii!).
+    pub fn attach_live_body_surface(
+        g: &viper::Game<'_>,
+        slot_idx: usize,
+        ped_addr: usize,
+        rig: &mut PedBindRig,
+        root_obj: RawTransformV,
+    ) {
+        if ped_addr < 0x1_0000 {
+            return;
+        }
+        let args = viper::Args::new().with(ped_addr as i64);
+        let Ok(res) = g
+            .call_export("viper-model-replacement", "mr_get_body_surface", &args)
+            .or_else(|_| g.call_export("viper_model_replacement", "mr_get_body_surface", &args))
+        else {
+            return;
+        };
+        let abi = res.int(0).unwrap_or(0) as u32;
+        let desc_ptr = res.int(1).unwrap_or(0) as usize;
+        if abi != 1 || !valid_ptr(desc_ptr) {
+            return;
+        }
+
+        // Read seqlock-guarded descriptor cleanly (3 attempts, verifying even generation before & after).
+        let mut snap: Option<(u32, MrBodySurfaceDesc)> = None;
+        for _ in 0..3 {
+            let Some(g1) = (unsafe { try_rd::<u32>(desc_ptr) }) else {
+                return;
+            };
+            if (g1 & 1) != 0 {
+                continue;
+            }
+            core::sync::atomic::fence(Ordering::Acquire);
+            let Some(copy) = (unsafe { try_rd::<MrBodySurfaceDesc>(desc_ptr) }) else {
+                return;
+            };
+            core::sync::atomic::fence(Ordering::Acquire);
+            let Some(g2) = (unsafe { try_rd::<u32>(desc_ptr) }) else {
+                return;
+            };
+            if g1 == g2 && copy.abi_ver == 1 && copy.ped_addr == ped_addr {
+                snap = Some((g1, copy));
+                break;
+            }
+        }
+        let Some((gen0, desc)) = snap else {
+            return;
+        };
+        let part_count = (desc.part_count as usize).min(4);
+        if part_count == 0 {
+            return;
+        }
+
+        let root_inv = Quat::from_array(root_obj.rot).normalized().conj();
+        let mut verts: Vec<[f32; 3]> = Vec::new();
+        let mut masks: Vec<u8> = Vec::new();
+        const MAX_TOTAL_VERTS: usize = 32_768;
+
+        for pi in 0..part_count {
+            let part = desc.parts[pi];
+            let vc = (part.vert_count as usize).min(MAX_TOTAL_VERTS.saturating_sub(verts.len()));
+            let p_base = part.pos_bind_ptr as usize;
+            let m_base = part.region_mask_ptr as usize;
+            if vc == 0 || !valid_ptr(p_base) {
+                continue;
+            }
+            // Subsample if huge mesh so fitting takes <0.1 ms even on 40k-vert custom packs.
+            let step = if vc > 8192 { vc / 4096 } else { 1 };
+            let mut vi = 0usize;
+            while vi < vc {
+                let Some(p) = (unsafe { try_rd::<[f32; 3]>(p_base + vi * 12) }) else {
+                    break;
+                };
+                let m = if valid_ptr(m_base) {
+                    unsafe { try_rd::<u8>(m_base + vi) }.unwrap_or(0)
+                } else {
+                    0
+                };
+                if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                    verts.push(root_inv.rotate(p));
+                    masks.push(m);
+                }
+                vi += step;
+            }
+        }
+
+        // Verify seqlock didn't advance while copying vertex arrays!
+        core::sync::atomic::fence(Ordering::Acquire);
+        let gen_after = unsafe { try_rd::<u32>(desc_ptr) }.unwrap_or(gen0.wrapping_add(1));
+        if gen_after != gen0 || verts.len() < 64 {
+            return;
+        }
+
+        if let Some(prof) =
+            crate::ik_solver::fit_body_surface_profile_from_vertices(rig, &verts, &masks)
+        {
+            rig.body_surface = prof;
+            viper::log!(
+                "vam-anim: fitted live VaM body colliders slot={slot_idx} (verts={} breast_r={:.3}/{:.3}m glute_r={:.3}/{:.3}m belly_r={:.3}m thigh_r={:.3}m)",
+                verts.len(),
+                prof.l_breast_r,
+                prof.r_breast_r,
+                prof.l_glute_r,
+                prof.r_glute_r,
+                prof.belly_r,
+                prof.l_thigh_r,
+            );
+        }
+    }
+
     /// Reads live `crSkeletonData` bind pose from `skel` and commits it into `SLOTS[slot_idx]`
     /// (safe ONLY before playback starts or while paused!).
     #[allow(dead_code)]
@@ -4161,6 +4327,14 @@ mod runtime {
     ) -> Option<(PedBindRig, SkelPoseCache, RawTransformV)> {
         None
     }
+    pub fn attach_live_body_surface(
+        _g: &viper::Game<'_>,
+        _slot_idx: usize,
+        _ped_addr: usize,
+        _rig: &mut PedBindRig,
+        _root_obj: RawTransformV,
+    ) {
+    }
     #[allow(dead_code)]
     pub fn read_ped_bind_rig_for_slot(_slot_idx: usize, _skel: usize) -> PedBindRig {
         PedBindRig::default_humanoid()
@@ -4180,8 +4354,8 @@ mod runtime {
 
 #[cfg(not(test))]
 pub use runtime::{
-    install_hooks, ped_skel_ptr, read_live_skel_fingerprint, try_read_ped_bind_rig,
-    uninstall_hooks, validate_pending_desc,
+    attach_live_body_surface, install_hooks, ped_skel_ptr, read_live_skel_fingerprint,
+    try_read_ped_bind_rig, uninstall_hooks, validate_pending_desc,
 };
 
 #[cfg(test)]

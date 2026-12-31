@@ -79,6 +79,8 @@ const SPACING_PRESETS: &[f32] = &[-0.20, -0.15, -0.10, -0.05, 0.00, 0.05, 0.10, 
 const DEFAULT_SPACING_IDX: usize = 4; // 0.00 m
 const HEIGHT_PRESETS: &[f32] = &[-0.16, -0.12, -0.08, -0.04, -0.02, 0.00, 0.02, 0.04, 0.06, 0.08, 0.12, 0.16];
 const DEFAULT_HEIGHT_IDX: usize = 5; // 0.00 m
+const HAND_MARGIN_PRESETS_MM: &[i32] = &[0, 10, 15, 25, 35, 50];
+const DEFAULT_HAND_MARGIN_IDX: usize = 2; // +1.5 cm
 
 // Persistent store keys
 const K_PLAYBACK_MODE: &str = "vam_anim.playback_mode";
@@ -93,6 +95,7 @@ const K_SPEED_IDX: &str = "vam_anim.speed_idx";
 const K_ROOT_MOTION: &str = "vam_anim.root_motion";
 const K_FACIAL: &str = "vam_anim.facial";
 const K_HAND_CLEARANCE: &str = "vam_anim.hand_clearance";
+const K_HAND_MARGIN_IDX: &str = "vam_anim.hand_margin_idx";
 const K_CANCEL_MOVE: &str = "vam_anim.cancel_move";
 
 // Menu page IDs
@@ -114,9 +117,10 @@ const ROW_SPEED: usize = 9;
 const ROW_ROOT_MOTION: usize = 10;
 const ROW_FACIAL: usize = 11;
 const ROW_HAND_CLEARANCE: usize = 12;
-const ROW_CANCEL_MOVE: usize = 13;
-const ROW_RESCAN: usize = 14;
-const ROW_DIAGNOSTICS: usize = 15;
+const ROW_HAND_MARGIN: usize = 13;
+const ROW_CANCEL_MOVE: usize = 14;
+const ROW_RESCAN: usize = 15;
+const ROW_DIAGNOSTICS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackMode {
@@ -574,10 +578,10 @@ pub fn classify_live_paired_contact(
     let d_head = female_head_r.map(|h| dist3(h, male_groin)).unwrap_or(f32::MAX);
     let d_hip = dist3(female_hip_r, male_pel);
 
-    let oral_thresh = if prev_mode == 2 { 0.52 } else { 0.42 };
-    let vag_thresh = if prev_mode == 3 { 0.48 } else { 0.38 };
+    let oral_thresh = if prev_mode == 2 { 0.62 } else { 0.45 };
+    let vag_thresh = if prev_mode == 3 { 0.58 } else { 0.43 };
 
-    if d_head < oral_thresh && d_head + 0.05 < d_hip {
+    if d_head < oral_thresh && d_head + 0.04 < d_hip {
         return (2, 1);
     }
     if d_hip < vag_thresh {
@@ -829,6 +833,7 @@ struct ModState {
     root_motion: RootMotionMode,
     facial_enabled: bool,
     hand_clearance: bool,
+    hand_margin_idx: usize,
     cancel_on_move: bool,
     blend_ms: u32,
     tick_task: Option<TaskId>,
@@ -861,6 +866,7 @@ impl Default for ModState {
             root_motion: RootMotionMode::InPlace,
             facial_enabled: true,
             hand_clearance: true,
+            hand_margin_idx: DEFAULT_HAND_MARGIN_IDX,
             cancel_on_move: true,
             blend_ms: DEFAULT_BLEND_MS,
             tick_task: None,
@@ -889,6 +895,11 @@ impl ModState {
     #[inline]
     fn height_m(&self) -> f32 {
         HEIGHT_PRESETS[self.height_idx.min(HEIGHT_PRESETS.len() - 1)]
+    }
+
+    #[inline]
+    fn hand_margin_mm(&self) -> i32 {
+        HAND_MARGIN_PRESETS_MM[self.hand_margin_idx.min(HAND_MARGIN_PRESETS_MM.len() - 1)]
     }
 
     fn total_loaded_clips(&self) -> usize {
@@ -1138,6 +1149,19 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
     if let Some(b) = cfg.get_bool("default_hand_clearance") {
         st.hand_clearance = b;
     }
+    if let Some(hm_cm) = cfg.get_f32("default_hand_margin_cm") {
+        let target_mm = (hm_cm * 10.0) as i32;
+        let mut best_i = DEFAULT_HAND_MARGIN_IDX;
+        let mut best_d = i32::MAX;
+        for (i, &v) in HAND_MARGIN_PRESETS_MM.iter().enumerate() {
+            let d = (v - target_mm).abs();
+            if d < best_d {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        st.hand_margin_idx = best_i;
+    }
     if let Some(b) = cfg.get_bool("default_cancel_on_move") {
         st.cancel_on_move = b;
     }
@@ -1190,10 +1214,16 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
     if let Some(b) = store.get_bool(K_HAND_CLEARANCE) {
         st.hand_clearance = b;
     }
+    if let Some(idx) = store.get_i64(K_HAND_MARGIN_IDX) {
+        if idx >= 0 && (idx as usize) < HAND_MARGIN_PRESETS_MM.len() {
+            st.hand_margin_idx = idx as usize;
+        }
+    }
     if let Some(b) = store.get_bool(K_CANCEL_MOVE) {
         st.cancel_on_move = b;
     }
     rage_anim::set_hand_clearance(st.hand_clearance);
+    rage_anim::set_hand_margin_mm(st.hand_margin_mm());
 }
 
 #[cfg(not(test))]
@@ -1587,15 +1617,17 @@ fn start_clip_playback(
         };
 
         // Pure rig reads FIRST (zero mutation while hooks could be running!) so we know both peds'
-        // live `ankle_z` and `hip_above_ankle` BEFORE teleporting Partner B!
-        let Some((rig_a, cache_a, root_a)) = rage_anim::try_read_ped_bind_rig(0, skel_a) else {
+        // live `ankle_z`, `hip_above_ankle`, and live VaM/CBBE body surface collider profiles!
+        let Some((mut rig_a, cache_a, root_a)) = rage_anim::try_read_ped_bind_rig(0, skel_a) else {
             let _ = g.notify("Actor A bind skeleton not ready yet (try again).");
             return Ok(());
         };
-        let Some((rig_b, cache_b, root_b)) = rage_anim::try_read_ped_bind_rig(1, skel_b) else {
+        let Some((mut rig_b, cache_b, root_b)) = rage_anim::try_read_ped_bind_rig(1, skel_b) else {
             let _ = g.notify("Partner B bind skeleton not ready yet (try again).");
             return Ok(());
         };
+        rage_anim::attach_live_body_surface(g, 0, ped_a.address(), &mut rig_a, root_a);
+        rage_anim::attach_live_body_surface(g, 1, ped_b.address(), &mut rig_b, root_b);
 
         let partner_z_offset = compute_partner_z_offset(height_m);
         let paired_scale_z = ik_solver::compute_paired_scale_z(&rig_a, &rig_b);
@@ -1735,10 +1767,11 @@ fn start_clip_playback(
         let _ = g.notify("Target ped skeleton not ready yet.");
         return Ok(());
     };
-    let Some((rig, cache, root_obj)) = rage_anim::try_read_ped_bind_rig(0, skel) else {
+    let Some((mut rig, cache, root_obj)) = rage_anim::try_read_ped_bind_rig(0, skel) else {
         let _ = g.notify("Target ped bind skeleton not ready yet (try again).");
         return Ok(());
     };
+    rage_anim::attach_live_body_surface(g, 0, ped.address(), &mut rig, root_obj);
     rage_anim::clear_pose();
     rage_anim::commit_slot_bind_rig(0, cache, root_obj);
     let now_us = monotonic_now_us(g);
@@ -2027,9 +2060,16 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
 
                 if pb.slot_rebind_after_ms[s] != 0 && now_ms >= pb.slot_rebind_after_ms[s] {
                     if live_skel != 0 {
-                        if let Some((new_rig, new_cache, new_root)) =
+                        if let Some((mut new_rig, new_cache, new_root)) =
                             rage_anim::try_read_ped_bind_rig(s, live_skel)
                         {
+                            rage_anim::attach_live_body_surface(
+                                g,
+                                s,
+                                ped.address(),
+                                &mut new_rig,
+                                new_root,
+                            );
                             if s == 0 {
                                 pb.slot0_skel_ptr = live_skel;
                                 pb.slot0_rig = new_rig;
@@ -2131,21 +2171,25 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                             let cl_b = &cl_a.partner.as_ref()?.clip;
                             let sa = cl_a.sample(clip_time, Some(loop_anim));
                             let sb = cl_b.sample(clip_time, Some(loop_anim));
-                            let (f_sample, m_sample) = if pb.actor_a_is_male {
-                                (&sb, &sa)
+                            let (f_clip, f_sample, m_sample) = if pb.actor_a_is_male {
+                                (cl_b.as_ref(), &sb, &sa)
                             } else {
-                                (&sa, &sb)
+                                (cl_a, &sa, &sb)
                             };
                             let f_hip_s = f_sample.ctrls[vam_parser::VamCtrl::Hip as usize];
                             let m_hip_s = m_sample.ctrls[vam_parser::VamCtrl::Hip as usize];
                             if !f_hip_s.present || !m_hip_s.present {
                                 return None;
                             }
-                            let f_hip_r = math3d::unity_pos_to_rage(f_hip_s.pos_u);
+                            let f_heel_dz = ik_solver::compute_clip_heel_lift_m(f_clip);
+                            let mut f_hip_r = math3d::unity_pos_to_rage(f_hip_s.pos_u);
+                            f_hip_r[2] -= f_heel_dz;
                             let f_head_s = f_sample.ctrls[vam_parser::VamCtrl::Head as usize];
-                            let f_head_r = f_head_s
-                                .present
-                                .then(|| math3d::unity_pos_to_rage(f_head_s.pos_u));
+                            let f_head_r = f_head_s.present.then(|| {
+                                let mut p = math3d::unity_pos_to_rage(f_head_s.pos_u);
+                                p[2] -= f_heel_dz;
+                                p
+                            });
                             let m_hip_r = math3d::unity_pos_to_rage(m_hip_s.pos_u);
                             let m_hip_q = math3d::unity_quat_to_rage(m_hip_s.rot_u.to_array());
                             let m_fwd_r = m_hip_q.rotate([0.0, 1.0, 0.0]);
@@ -2260,6 +2304,7 @@ impl VamAnimMenu {
 
         let spacing_str = format!("{:+.2} m", st.spacing_m());
         let height_str = format!("{:+.2} m", st.height_m());
+        let hand_margin_str = format!("+{:.1} cm", st.hand_margin_mm() as f32 * 0.1);
 
         vec![
             Row::submenu("Browse Animations")
@@ -2297,7 +2342,10 @@ impl VamAnimMenu {
             Row::toggle("Facial Expressions", st.facial_enabled)
                 .description("Drive GTA VI native FaceEngine channels (eyelids, jaw, brows, lips) from VaM Face layers."),
             Row::toggle("Body Hand Clearance", st.hand_clearance)
-                .description("Automatically keeps wrists & forearms clear of the ped's chest/breasts, hips, thighs, and head for curvier VaM/CBBE body packs."),
+                .description("Keeps wrists, palms & forearms clear of breasts, belly, glutes/butt, hips, thighs & head — auto-fitted to live Model Replacement VaM/CBBE body meshes!"),
+            Row::action("Hand Clearance Margin")
+                .detail(hand_margin_str)
+                .description("Extra body-surface clearance padding (+0.0 cm to +5.0 cm) for curvier VaM/CBBE presets. Updates live during playback!"),
             Row::toggle("Cancel on Move", st.cancel_on_move)
                 .description("Automatically blend out and unlock peds when pressing WASD, moving the stick, jumping, aiming, or entering a vehicle."),
             Row::action("Rescan mods\\vam_anims\\")
@@ -2620,6 +2668,20 @@ impl MenuHandler for VamAnimMenu {
                         K_ROOT_MOTION,
                         if next == RootMotionMode::Full { "full" } else { "in_place" },
                     );
+                    if let Some(p) = menu.page_mut() {
+                        p.set_rows(self.build_main_rows());
+                    }
+                }
+                ROW_HAND_MARGIN => {
+                    let (idx, mm) = {
+                        let mut st = self.state.borrow_mut();
+                        st.hand_margin_idx = (st.hand_margin_idx + 1) % HAND_MARGIN_PRESETS_MM.len();
+                        let mm = st.hand_margin_mm();
+                        rage_anim::set_hand_margin_mm(mm);
+                        (st.hand_margin_idx, mm)
+                    };
+                    let _ = g.store().set(K_HAND_MARGIN_IDX, idx);
+                    let _ = g.notify(&format!("Hand Clearance Margin: +{:.1} cm", mm as f32 * 0.1));
                     if let Some(p) = menu.page_mut() {
                         p.set_rows(self.build_main_rows());
                     }
@@ -3030,12 +3092,17 @@ mod tests {
             (2, 1)
         );
 
-        // 4. Hysteresis: once in Oral (2), head pulling back briefly to 0.48 m stays locked in Oral (2, 1)!
+        // 4. Hysteresis: once in Oral (2), head pulling back briefly to 0.55 m stays locked in Oral (2, 1)!
         assert_eq!(
             classify_live_paired_contact(2, 1, 0, [0.0, -0.80, 0.30], Some([0.0, -0.58, 0.75]), male_hip, male_fwd),
             (2, 1)
         );
-        // Pulling back past 0.52 m exits cleanly back to Foreplay (1, 0)
+        // Once in Vaginal (3), bouncing up to 0.50 m stays locked in Vaginal (3, 0)!
+        assert_eq!(
+            classify_live_paired_contact(3, 1, 0, [0.0, -0.15, 0.98], Some([0.0, -0.12, 1.50]), male_hip, male_fwd),
+            (3, 0)
+        );
+        // Pulling back past 0.62 m exits cleanly back to Foreplay (1, 0)
         assert_eq!(
             classify_live_paired_contact(2, 1, 0, [0.0, -1.10, 0.50], Some([0.0, -0.95, 0.95]), male_hip, male_fwd),
             (1, 0)

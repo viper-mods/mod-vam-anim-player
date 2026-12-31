@@ -225,6 +225,17 @@
         <label for="blend_ms">Blend-In / Out Duration (ms)</label>
         <input id="blend_ms" type="number" min="50" max="1500" step="50" value="250" />
       </div>
+      <div class="field">
+        <label for="default_hand_margin_cm">Hand Clearance Margin</label>
+        <select id="default_hand_margin_cm">
+          <option value="0.0">+0.0 cm (Tight)</option>
+          <option value="1.0">+1.0 cm</option>
+          <option value="1.5" selected>+1.5 cm (Default)</option>
+          <option value="2.5">+2.5 cm (Curvy)</option>
+          <option value="3.5">+3.5 cm (Extra Curvy)</option>
+          <option value="5.0">+5.0 cm (Max)</option>
+        </select>
+      </div>
     </div>
   </div>
 
@@ -274,7 +285,7 @@
       <div class="toggle-row">
         <div class="toggle-copy">
           <strong>Body Hand Clearance</strong>
-          <span>Automatically keeps wrists &amp; forearms clear of chest/breasts, hips, thighs, and head for curvier VaM/CBBE bodies.</span>
+          <span>Keeps wrists, palms &amp; forearms clear of breasts, belly, glutes/butt, hips, thighs &amp; head (auto-fitted to live Model Replacement VaM/CBBE body meshes).</span>
         </div>
         <label class="switch">
           <input id="default_hand_clearance" type="checkbox" checked />
@@ -318,6 +329,7 @@ const DEFAULTS = {
   default_loop: true,
   default_facial: true,
   default_hand_clearance: true,
+  default_hand_margin_cm: "1.5",
   default_cancel_on_move: true,
 };
 
@@ -338,6 +350,7 @@ function applyForm(mod) {
   document.getElementById("default_loop").checked = m.default_loop !== undefined ? Boolean(m.default_loop) : DEFAULTS.default_loop;
   document.getElementById("default_facial").checked = m.default_facial !== undefined ? Boolean(m.default_facial) : DEFAULTS.default_facial;
   document.getElementById("default_hand_clearance").checked = m.default_hand_clearance !== undefined ? Boolean(m.default_hand_clearance) : DEFAULTS.default_hand_clearance;
+  document.getElementById("default_hand_margin_cm").value = String(m.default_hand_margin_cm ?? DEFAULTS.default_hand_margin_cm);
   document.getElementById("default_cancel_on_move").checked = m.default_cancel_on_move !== undefined ? Boolean(m.default_cancel_on_move) : DEFAULTS.default_cancel_on_move;
 }
 
@@ -358,6 +371,7 @@ function collectMod() {
     default_loop: document.getElementById("default_loop").checked,
     default_facial: document.getElementById("default_facial").checked,
     default_hand_clearance: document.getElementById("default_hand_clearance").checked,
+    default_hand_margin_cm: parseFloat(document.getElementById("default_hand_margin_cm").value) || 0.0,
     default_cancel_on_move: document.getElementById("default_cancel_on_move").checked,
   };
 }
