@@ -32,8 +32,9 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::ik_solver::{
-    joaat_lower, solve_vam_frame, PedBindRig, RootMotionMode, SolvedPose, B_HEAD, B_PELVIS, B_ROOT,
-    CANON_BONE_HASHES, NUM_CANON_BONES, NUM_RAGE_FACE_OUTPUTS,
+    joaat_lower, solve_vam_frame, solve_vam_frame_with_state, LimbIkTemporalState, PedBindRig,
+    RootMotionMode, SolvedPose, B_HEAD, B_PELVIS, B_ROOT, CANON_BONE_HASHES, NUM_CANON_BONES,
+    NUM_RAGE_FACE_OUTPUTS,
 };
 use crate::math3d::{smoothstep01, Quat};
 use crate::vam_parser::VamaClip;
@@ -544,12 +545,16 @@ static PLAN_RING: [SyncCell<PosePlan>; 4] = [
 ];
 static PLAN_IDX: AtomicUsize = AtomicUsize::new(0);
 
-/// Immutable render-thread animation clip + live ped bind rig evaluated directly at render FPS
-/// (60–120 FPS) inside `crSkeleton::PoseAndUpdateFused` (`0x04DA_5740`) with zero allocations!
+/// Immutable render-thread animation clip + live ped bind rig + smooth temporal pole filter
+/// evaluated directly at render FPS (60–120 FPS) inside `crExpressions::ProcessAll` /
+/// `crSkeleton::PoseAndUpdateFused` with zero heap allocations!
 struct RenderClipSlot {
     clip: VamaClip,
     rig: PedBindRig,
+    temporal: UnsafeCell<LimbIkTemporalState>,
 }
+
+static TEMPORAL_BUSY: AtomicBool = AtomicBool::new(false);
 
 static CLIP_RING: [SyncCell<Option<RenderClipSlot>>; 2] = [
     SyncCell(UnsafeCell::new(None)),
@@ -787,7 +792,25 @@ pub(crate) fn eval_live_render_pose(now_us: u64) -> Option<(SolvedPose, f32)> {
     }
 
     let sampled = slot.clip.sample(clip_time, Some(loop_anim));
-    let solved = solve_vam_frame(&slot.clip, &sampled, &slot.rig, root_motion, facial);
+    let solved = if TEMPORAL_BUSY
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
+    {
+        let st = unsafe { &mut *slot.temporal.get() };
+        let res = solve_vam_frame_with_state(
+            &slot.clip,
+            &sampled,
+            &slot.rig,
+            root_motion,
+            facial,
+            Some(st),
+            clip_time,
+        );
+        TEMPORAL_BUSY.store(false, Ordering::Release);
+        res
+    } else {
+        solve_vam_frame(&slot.clip, &sampled, &slot.rig, root_motion, facial)
+    };
 
     // Mirror into PLAN_RING so paired `crExpressions::ProcessAll`, `PoseAndUpdateFused`, and
     // `crSkeleton::Update` on the same frame read this exact render-FPS frame without re-solving IK!
@@ -833,13 +856,26 @@ pub fn start_render_playback(
     FACIAL_ACTIVE.store(false, Ordering::Release);
     wait_in_flight_drain();
 
+    let mut initial_temporal = LimbIkTemporalState::EMPTY;
     let initial_sample = clip.sample(0.0, Some(loop_anim));
-    let initial_pose = solve_vam_frame(&clip, &initial_sample, &rig, root_motion, facial);
+    let initial_pose = solve_vam_frame_with_state(
+        &clip,
+        &initial_sample,
+        &rig,
+        root_motion,
+        facial,
+        Some(&mut initial_temporal),
+        0.0,
+    );
 
     let prev = CLIP_IDX.load(Ordering::Acquire) & 1;
     let next = prev ^ 1;
     unsafe {
-        *CLIP_RING[next].0.get() = Some(RenderClipSlot { clip, rig });
+        *CLIP_RING[next].0.get() = Some(RenderClipSlot {
+            clip,
+            rig,
+            temporal: UnsafeCell::new(initial_temporal),
+        });
     }
     CLIP_IDX.store(next, Ordering::Release);
     unsafe {
@@ -916,6 +952,7 @@ pub fn update_render_rig(target_ped: usize, target_skel: usize, rig: PedBindRig)
     unsafe {
         if let Some(slot) = (*CLIP_RING[idx].0.get()).as_mut() {
             slot.rig = rig;
+            (*slot.temporal.get()).reset();
         }
     }
     TARGET_PED.store(target_ped, Ordering::Release);

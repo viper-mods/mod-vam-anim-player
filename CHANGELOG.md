@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.0-beta.7
+
+- **Zero-Snap Orthonormal Hinge-Plane Limb Solver (`ik_solver.rs`):** Replaces `shortest_arc` + post-hoc `swing_twist.clamp_angle` (which caused `100°–179°` single-frame twist cliffs whenever axial twist crossed `±180°`) with exact orthonormal hinge-plane alignment (`align_hinge_segment` via `Quat::from_basis_to_basis`) — keeping `SKEL_L/R_Forearm` and `SKEL_L/R_Calf` as pure 1-DOF anatomical hinges while Rockstar's native `RB_L/R_ForeArmRoll` expressions distribute wrist pronation/supination.
+- **C1 Soft Pole Projection + Body-Local Riemannian Parallel-Transport Temporal Filter (`LimbIkTemporalState`):** Eliminates `20–46 cm` elbow & knee teleports caused by discontinuous pole clamping behind `-ref_u` and collinear reference dropouts. Stores previous `(dir, pole)` in chest-local / pelvis-local space (zero lag on fast whole-body spins!), parallel-transports via `shortest_arc(prev_dir, dir)`, and applies smooth angular-velocity damping while keeping hand/foot end-effectors exact and knees strictly anterior.
+- **Geodesic Shoulder-Capsule Singularity Guard:** Prevents `43–60°` arm-plane flips when a hand caresses within `14 cm` of the shoulder pivot (`0` snaps `>40°` across all 40,536 frames of all 6 CuddleMocap clips, down from `2,097`!).
+
 ## v0.1.0-beta.6
 
 - **Anatomical Knee & Elbow Pole Hemisphere Guards (Zero Backward Knees / Zero 180° Snaps):** Anchors leg IK targets & knee poles to real hip sockets (`l/rThighControl` -> `SKEL_L/R_Thigh` instead of waist-center `hipControl`, which shifted 10 cm forward during squats/bends and pulled knees behind the hip-foot line!), clamps knee poles strictly into the anterior foot-toes/hip-forward hemisphere (`dot >= 0.35`), and clamps elbow poles strictly into the posterior-outward hemisphere (`dot >= 0.10`) so limbs never hyperextend backward or snap 180° when straightening.

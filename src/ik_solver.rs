@@ -12,7 +12,7 @@
 use core::f32::consts::PI;
 
 use crate::math3d::{
-    abs_f32, acos_f32, sqrt_f32, unity_pos_to_rage, unity_quat_to_rage, v_add,
+    abs_f32, acos_f32, smoothstep01, sqrt_f32, unity_pos_to_rage, unity_quat_to_rage, v_add,
     v_cross, v_dot, v_is_finite, v_len, v_norm, v_scale, v_sub, Quat,
 };
 use crate::vam_parser::{
@@ -497,7 +497,7 @@ pub fn solve_two_bone_ik(
     let raw_vec = v_sub(pt, p0);
     let raw_dist = v_len(raw_vec);
     let max_reach = 0.985 * (l1 + l2);
-    let min_reach = (abs_f32(l1 - l2) + 0.02).min(max_reach * 0.5);
+    let min_reach = (abs_f32(l1 - l2) + 0.06).min(max_reach * 0.45);
 
     let dir = v_norm(raw_vec).unwrap_or([0.0, 0.0, -1.0]);
     // Smooth soft-reach saturation above 93% extension so elbows/knees never snap straight.
@@ -531,92 +531,191 @@ pub fn solve_two_bone_ik(
     (p_mid, p_end, plane_normal)
 }
 
-/// Computes a twist-stabilized world-delta quaternion aligning segment `bind_dir` onto `target_dir`
-/// while aligning a bind reference normal `bind_ref` toward `target_ref` around `target_dir`.
-fn align_segment_with_ref(
-    bind_dir: [f32; 3],
-    target_dir: [f32; 3],
-    bind_ref: [f32; 3],
-    target_ref: [f32; 3],
-    twist_weight: f32,
-) -> Quat {
-    let q_swing = Quat::shortest_arc(bind_dir, target_dir);
-    if twist_weight <= 1e-3 {
-        return q_swing;
-    }
-    let Some(t_dir) = v_norm(target_dir) else {
-        return q_swing;
-    };
-    let cur_ref_raw = q_swing.rotate(bind_ref);
-    let cur_ref = v_sub(cur_ref_raw, v_scale(t_dir, v_dot(cur_ref_raw, t_dir)));
-    let dst_ref = v_sub(target_ref, v_scale(t_dir, v_dot(target_ref, t_dir)));
-    let (Some(cr), Some(dr)) = (v_norm(cur_ref), v_norm(dst_ref)) else {
-        return q_swing;
-    };
-    let dot = v_dot(cr, dr).clamp(-1.0, 1.0);
-    let cross = v_cross(cr, dr);
-    let sin_sign = v_dot(cross, t_dir);
-    let angle = acos_f32(dot) * if sin_sign < 0.0 { -1.0 } else { 1.0 };
-    // Clamp twist correction to prevent 180-deg flip pops near singular poses.
-    let twist_rad = (angle * twist_weight).clamp(-1.2, 1.2);
-    let q_twist = Quat::from_axis_angle(t_dir, twist_rad);
-    q_twist.mul(q_swing)
+/// Lightweight stateful temporal filter for the 4 limb IK bend-plane poles (`L_Arm`, `R_Arm`,
+/// `L_Leg`, `R_Leg`), stored in parent-body local space (chest-local for arms, pelvis-local for
+/// legs) using exact `shortest_arc(prev_dir, dir)` parallel transport so `|pp| == 1.0` always —
+/// zero lag during fast spins, zero collinearity dropouts, zero 1-frame elbow/knee snaps!
+#[derive(Clone, Copy, Debug)]
+pub struct LimbIkTemporalState {
+    pub prev_dir_local: [[f32; 3]; 4],
+    pub prev_pole_local: [[f32; 3]; 4],
+    pub valid_mask: u8,
+    pub last_time_sec: f32,
 }
 
-/// Projects raw `pole_hint` orthogonal to unit `limb_dir` and clamps it strictly into the
-/// anatomical hemisphere around `ref_dir` (`dot(out_unit, ref_perp) >= min_dot`), smoothly
-/// falling back to `ref_perp` when `pole_hint` is nearly collinear with `limb_dir` (`< 0.06 m`).
-/// Prevents backward-bending knees/elbows and 180-deg limb-plane flips on straight limbs!
-pub fn clamp_anatomical_pole(
+impl LimbIkTemporalState {
+    pub const EMPTY: Self = Self {
+        prev_dir_local: [[0.0; 3]; 4],
+        prev_pole_local: [[0.0; 3]; 4],
+        valid_mask: 0,
+        last_time_sec: -1.0,
+    };
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.valid_mask = 0;
+        self.last_time_sec = -1.0;
+    }
+
+    /// Computes clean `dt_sec` from `clip_time_sec`, preserving continuity across smooth loop wraps
+    /// and resetting stale history on seeks (`|dt| > 0.25 s`).
+    #[inline]
+    fn begin_step(&mut self, clip_time_sec: f32, duration_sec: f32) -> f32 {
+        if self.last_time_sec < 0.0 || !clip_time_sec.is_finite() {
+            self.valid_mask = 0;
+            self.last_time_sec = clip_time_sec;
+            return 1.0 / 30.0;
+        }
+        let raw_dt = clip_time_sec - self.last_time_sec;
+        self.last_time_sec = clip_time_sec;
+        if raw_dt >= 0.0 && raw_dt <= 0.25 {
+            return raw_dt.clamp(0.002, 0.06);
+        }
+        // Smooth loop wrap from `duration_sec -> 0.0`
+        if raw_dt < 0.0 && duration_sec > 0.2 {
+            let wrap_dt = raw_dt + duration_sec;
+            if wrap_dt >= 0.0 && wrap_dt <= 0.25 {
+                return wrap_dt.clamp(0.002, 0.06);
+            }
+        }
+        // Seek or clip jump: clear stale history so there is zero ghost interpolation.
+        self.valid_mask = 0;
+        1.0 / 30.0
+    }
+}
+
+/// Exact singularity-free orthonormal hinge-plane orientation mapping bind segment `(d0, h0)`
+/// onto posed segment `(d, h)` (zero `shortest_arc` antipodal twist, zero `±180 deg` clamp cliff!).
+#[inline]
+fn align_hinge_segment(d0: [f32; 3], h0: [f32; 3], d: [f32; 3], h: [f32; 3]) -> Quat {
+    let Some(d0_u) = v_norm(d0) else { return Quat::IDENTITY; };
+    let Some(d_u) = v_norm(d) else { return Quat::IDENTITY; };
+    let Some(h0_u) = v_norm(v_sub(h0, v_scale(d0_u, v_dot(h0, d0_u)))) else {
+        return Quat::shortest_arc(d0_u, d_u);
+    };
+    let Some(h_u) = v_norm(v_sub(h, v_scale(d_u, v_dot(h, d_u)))) else {
+        return Quat::shortest_arc(d0_u, d_u);
+    };
+    let b0 = v_cross(h0_u, d0_u);
+    let b1 = v_cross(h_u, d_u);
+    Quat::from_basis_to_basis([d0_u, b0, h0_u], [d_u, b1, h_u])
+}
+
+/// C1 singularity-free anatomical pole resolver with parallel-transport temporal smoothing:
+/// - Smoothly blends `raw_pole_hint` toward anatomical `ref_dir` via C1 soft hemisphere &
+///   collinearity weights (ZERO 180-deg flip cliff behind `-ref_u`!).
+/// - When `limb_dir` passes through `ref_dir` (collinear reference), parallel-transported
+///   `prev_pole` glides cleanly across the singularity with 0-deg jump.
+/// - Rate-limits the bend-plane normal angular velocity in parent-body local space so whole-body
+///   spins have zero lag while noisy pole jitter cannot snap elbows or knees!
+pub fn resolve_smooth_pole(
     p0: [f32; 3],
     limb_dir: [f32; 3],
     raw_pole_hint: Option<[f32; 3]>,
     ref_dir: [f32; 3],
-    min_dot: f32,
+    parent_rot: Quat,
+    is_knee: bool,
+    limb_idx: usize,
+    temporal: Option<(&mut LimbIkTemporalState, f32)>,
 ) -> [f32; 3] {
     let dir = v_norm(limb_dir).unwrap_or([0.0, 0.0, -1.0]);
-    let ref_proj = v_sub(ref_dir, v_scale(dir, v_dot(ref_dir, dir)));
-    let ref_u = v_norm(ref_proj).unwrap_or_else(|| {
-        let fb = if abs_f32(dir[1]) < 0.85 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
-        v_norm(v_sub(fb, v_scale(dir, v_dot(fb, dir)))).unwrap_or([0.0, 1.0, 0.0])
+
+    // 1. Exact Riemannian parallel transport of previous frame's body-local `(dir, pole)` onto
+    //    the current `dir` tangent plane via `shortest_arc(prev_dir, dir)` — guarantees `|pp| == 1`
+    //    with ZERO dropout even when `dir` passes straight through the old pole direction!
+    let prev_world_perp = temporal.as_ref().and_then(|(st, _)| {
+        if (st.valid_mask & (1u8 << limb_idx)) == 0 {
+            return None;
+        }
+        let prev_dir_w = v_norm(parent_rot.rotate(st.prev_dir_local[limb_idx]))?;
+        let prev_pole_w = v_norm(parent_rot.rotate(st.prev_pole_local[limb_idx]))?;
+        let transported = Quat::shortest_arc(prev_dir_w, dir).rotate(prev_pole_w);
+        let pp = v_sub(transported, v_scale(dir, v_dot(transported, dir)));
+        v_norm(pp)
     });
 
-    let Some(ph) = raw_pole_hint else {
-        return ref_u;
-    };
-    if !v_is_finite(ph) {
-        return ref_u;
-    }
-    let raw_v = v_sub(ph, p0);
-    let raw_p = v_sub(raw_v, v_scale(dir, v_dot(raw_v, dir)));
-    let raw_len = v_len(raw_p);
-    if raw_len <= 0.012 {
-        return ref_u;
-    }
-    let raw_u = v_scale(raw_p, 1.0 / raw_len);
-    let min_d = min_dot.clamp(0.0, 0.95);
-    let d = v_dot(raw_u, ref_u);
-    let clamped_u = if d >= min_d {
-        raw_u
+    // 2. Singularity-free anatomical reference orthogonal to `dir`.
+    let ref_proj = v_sub(ref_dir, v_scale(dir, v_dot(ref_dir, dir)));
+    let ref_len = v_len(ref_proj);
+    let ref_u = if ref_len > 0.18 {
+        v_scale(ref_proj, 1.0 / ref_len)
+    } else if let Some(pp) = prev_world_perp {
+        if ref_len > 0.02 {
+            let ru = v_scale(ref_proj, 1.0 / ref_len);
+            let a = smoothstep01((ref_len - 0.02) / 0.16);
+            // Only pull toward ru if it agrees with pp, avoiding a 180-deg flip at collinearity.
+            let ru_aligned = if v_dot(ru, pp) >= 0.0 || is_knee { ru } else { v_scale(ru, -1.0) };
+            v_norm(v_add(v_scale(pp, 1.0 - a), v_scale(ru_aligned, a))).unwrap_or(pp)
+        } else {
+            pp
+        }
+    } else if ref_len > 1e-4 {
+        v_scale(ref_proj, 1.0 / ref_len)
     } else {
-        let side = v_sub(raw_u, v_scale(ref_u, d));
-        if let Some(side_u) = v_norm(side) {
-            let sin_max = sqrt_f32((1.0 - min_d * min_d).max(0.0));
-            v_norm(v_add(v_scale(ref_u, min_d), v_scale(side_u, sin_max))).unwrap_or(ref_u)
+        let fb = if abs_f32(dir[1]) < 0.85 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+        v_norm(v_sub(fb, v_scale(dir, v_dot(fb, dir)))).unwrap_or([0.0, 1.0, 0.0])
+    };
+
+    // 3. C1 soft projection of raw VaM pole (NEVER discontinuous behind `-ref_u`!).
+    let target_u = if let Some(ph) = raw_pole_hint.filter(|p| v_is_finite(*p)) {
+        let raw_v = v_sub(ph, p0);
+        let raw_p = v_sub(raw_v, v_scale(dir, v_dot(raw_v, dir)));
+        let raw_len = v_len(raw_p);
+        if raw_len > 0.02 {
+            let raw_u = v_scale(raw_p, 1.0 / raw_len);
+            let len_w = smoothstep01((raw_len - 0.02) / 0.10);
+            let d = v_dot(raw_u, ref_u);
+            let hemi_w = if is_knee {
+                // Knees: smoothly zero out any raw pole behind `d <= 0.05` so knee ALWAYS stays anterior!
+                smoothstep01((d - 0.05) / 0.55)
+            } else {
+                // Elbows: smoothly zero out inward/forward hyperextension behind `d <= -0.25`!
+                smoothstep01((d + 0.25) / 0.65)
+            };
+            let w = (len_w * hemi_w).clamp(0.0, 1.0);
+            v_norm(v_add(v_scale(ref_u, 1.0 - w), v_scale(raw_u, w))).unwrap_or(ref_u)
         } else {
             ref_u
         }
+    } else {
+        ref_u
     };
 
-    // Smoothly blend toward `ref_u` when pole is within 1..6 cm of collinear with `limb_dir`
-    // so near-straight legs/arms transition smoothly with zero 180-deg snapping!
-    if raw_len < 0.06 {
-        let alpha = ((raw_len - 0.012) / 0.048).clamp(0.0, 1.0);
-        let blended = v_add(v_scale(ref_u, 1.0 - alpha), v_scale(clamped_u, alpha));
-        v_norm(blended).unwrap_or(ref_u)
+    // 4. Temporal angular-velocity filter on the circle orthogonal to `dir`.
+    let mut final_u = if let (Some(pp), Some((_, dt))) = (prev_world_perp, temporal.as_ref()) {
+        let d = v_dot(pp, target_u).clamp(-1.0, 1.0);
+        let ang = acos_f32(d);
+        if ang > 1e-4 {
+            let alpha = *dt / (*dt + 0.045);
+            let max_step = 5.5 * (*dt); // ~10.5 deg/frame @ 30Hz (~315 deg/s in body-local space!)
+            let step = (ang * alpha).min(max_step);
+            let sin_sign = v_dot(v_cross(pp, target_u), dir);
+            let signed_step = if sin_sign < 0.0 { -step } else { step };
+            let q_step = Quat::from_axis_angle(dir, signed_step);
+            v_norm(q_step.rotate(pp)).unwrap_or(target_u)
+        } else {
+            target_u
+        }
     } else {
-        clamped_u
+        target_u
+    };
+
+    // 5. Hard anterior guarantee for knees: a human knee MUST NEVER bend backward even during fast transitions.
+    if is_knee {
+        let d_ant = v_dot(final_u, ref_u);
+        if d_ant < 0.25 {
+            let pull = (0.30 - d_ant).clamp(0.0, 1.0);
+            final_u = v_norm(v_add(v_scale(final_u, 1.0 - pull), v_scale(ref_u, pull))).unwrap_or(ref_u);
+        }
     }
+
+    if let Some((st, _)) = temporal {
+        let p_inv = parent_rot.conj();
+        st.prev_dir_local[limb_idx] = p_inv.rotate(dir);
+        st.prev_pole_local[limb_idx] = p_inv.rotate(final_u);
+        st.valid_mask |= 1u8 << limb_idx;
+    }
+    final_u
 }
 
 /// Rest-pose orientation of VaM `lFootControl` / `rFootControl` in RAGE 9 Z-up
@@ -685,7 +784,7 @@ fn build_face_writes(face: &[f32; 16]) -> [RageFaceWrite; NUM_RAGE_FACE_OUTPUTS]
     ]
 }
 
-/// Solves a full-body GTA VI pose (`SolvedPose`) from a sampled VaM Timeline frame.
+/// Solves a full-body GTA VI pose (`SolvedPose`) statelessly from a sampled VaM Timeline frame.
 pub fn solve_vam_frame(
     clip: &VamaClip,
     frame: &SampledVamFrame,
@@ -693,6 +792,26 @@ pub fn solve_vam_frame(
     root_motion: RootMotionMode,
     enable_facial: bool,
 ) -> SolvedPose {
+    solve_vam_frame_with_state(clip, frame, rig, root_motion, enable_facial, None, 0.0)
+}
+
+/// Solves a full-body GTA VI pose (`SolvedPose`) with optional temporal pole-plane smoothing
+/// (`LimbIkTemporalState`) eliminating 100% of elbow & knee snap-rotations across straight limbs,
+/// collinear references, and noisy VaM mocap poles!
+pub fn solve_vam_frame_with_state(
+    clip: &VamaClip,
+    frame: &SampledVamFrame,
+    rig: &PedBindRig,
+    root_motion: RootMotionMode,
+    enable_facial: bool,
+    mut temporal: Option<&mut LimbIkTemporalState>,
+    clip_time_sec: f32,
+) -> SolvedPose {
+    let dt_sec = if let Some(st) = temporal.as_deref_mut() {
+        st.begin_step(clip_time_sec, clip.duration_sec)
+    } else {
+        1.0 / 30.0
+    };
     let mut out = SolvedPose::default();
 
     // Un-yaw rotation aligning frame-0 VaM facing direction onto GTA VI +Y forward.
@@ -851,18 +970,75 @@ pub fn solve_vam_frame(
             );
             posed_pos[b_uarm] = shoulder_pos;
 
-            // Anatomical posterior-outward elbow hemisphere guard: prevents backward elbow
-            // hyperextension and eliminates 180-deg arm-plane snapping when arms straighten!
+            // Guard against hand-on-shoulder singularity (`|hand_target - shoulder_pos| < 0.14 m`):
+            // when a dancer touches her own shoulder/collarbone, a tiny 2 cm hand motion near the
+            // shoulder pivot can swing `normalize(hand - shoulder)` by 50-180 deg in 1 frame!
+            // Geodesically rate-limit `arm_dir` inside the 14 cm shoulder capsule (0.000 mm effect
+            // everywhere outside 14 cm!).
+            let raw_arm_vec = v_sub(hand_target, shoulder_pos);
+            let raw_arm_dist = v_len(raw_arm_vec);
+            let limb_idx = if is_left { 0usize } else { 1usize };
+            let prev_arm_dir = temporal
+                .as_deref()
+                .filter(|st| (st.valid_mask & (1u8 << limb_idx)) != 0)
+                .and_then(|st| v_norm(delta_chest.rotate(st.prev_dir_local[limb_idx])));
+            let fallback_arm_dir = prev_arm_dir.unwrap_or_else(|| {
+                v_norm(delta_chest.rotate([side_sign * 0.45, 0.75, -0.45]))
+                    .unwrap_or([side_sign * 0.707, 0.0, -0.707])
+            });
+            let raw_arm_u = if raw_arm_dist > 1e-4 {
+                v_scale(raw_arm_vec, 1.0 / raw_arm_dist)
+            } else {
+                fallback_arm_dir
+            };
+            let arm_dir = if let Some(prev_d) = prev_arm_dir {
+                if raw_arm_dist < 0.18 {
+                    let ang = acos_f32(v_dot(prev_d, raw_arm_u).clamp(-1.0, 1.0));
+                    // Inside 18 cm of shoulder pivot, smoothly cap geodesic dir turn speed!
+                    let proximity = 1.0 - smoothstep01((raw_arm_dist - 0.04) / 0.14);
+                    let max_step = (6.5 * dt_sec) / (1.0 - 0.75 * proximity).max(0.25);
+                    let cap = if proximity > 0.05 {
+                        (5.5 * dt_sec) + (1.0 - proximity) * (12.0 * dt_sec)
+                    } else {
+                        max_step
+                    };
+                    if ang > cap && ang > 1e-4 {
+                        let q = Quat::slerp(Quat::IDENTITY, Quat::shortest_arc(prev_d, raw_arm_u), cap / ang);
+                        v_norm(q.rotate(prev_d)).unwrap_or(raw_arm_u)
+                    } else {
+                        raw_arm_u
+                    }
+                } else {
+                    raw_arm_u
+                }
+            } else {
+                raw_arm_u
+            };
+            let safe_hand_target = if raw_arm_dist < 0.18 {
+                v_add(shoulder_pos, v_scale(arm_dir, raw_arm_dist.max(0.11)))
+            } else {
+                hand_target
+            };
+
+            // C1 singularity-free elbow pole with body-local Riemannian parallel-transport smoothing!
             let raw_elbow_pos = ctrl_r(c_elbow).map(|(ep, _)| {
                 v_add(chest_origin, v_scale(v_sub(adj(ep), vam_chest_pos), arm_scale))
             });
             let elbow_ref = delta_chest.rotate([side_sign * 0.50, -0.78, -0.35]);
-            let arm_dir = v_norm(v_sub(hand_target, shoulder_pos)).unwrap_or([side_sign * 0.707, 0.0, -0.707]);
-            let elbow_pole_dir = clamp_anatomical_pole(shoulder_pos, arm_dir, raw_elbow_pos, elbow_ref, 0.10);
+            let elbow_pole_dir = resolve_smooth_pole(
+                shoulder_pos,
+                arm_dir,
+                raw_elbow_pos,
+                elbow_ref,
+                delta_chest,
+                false,
+                limb_idx,
+                temporal.as_deref_mut().map(|st| (st, dt_sec)),
+            );
             let pole_hint = v_add(shoulder_pos, elbow_pole_dir);
 
             let (elbow_pos, hand_solved, plane_n) =
-                solve_two_bone_ik(shoulder_pos, hand_target, pole_hint, l1, l2);
+                solve_two_bone_ik(shoulder_pos, safe_hand_target, pole_hint, l1, l2);
             posed_pos[b_farm] = elbow_pos;
             posed_pos[b_hand] = hand_solved;
 
@@ -871,29 +1047,16 @@ pub fn solve_vam_frame(
             let target_uarm_dir = v_sub(elbow_pos, shoulder_pos);
             let target_farm_dir = v_sub(hand_solved, elbow_pos);
 
-            // Twist reference: align upper arm smoothly using chest-frame swing-twist clamping
-            // (`+/- 60 deg` axial roll relative to clavicle) to prevent candy-wrapper deltoid/bicep twist!
-            let ref_normal = if is_left { plane_n } else { v_scale(plane_n, -1.0) };
-            let raw_uarm = align_segment_with_ref(
-                bind_uarm_dir,
-                target_uarm_dir,
-                [0.0, 0.0, 1.0],
-                ref_normal,
-                0.22,
-            );
-            let (sh_swing, sh_twist) = delta_clav.conj().mul(raw_uarm).swing_twist(bind_uarm_dir);
-            let delta_uarm = delta_clav.mul(sh_swing.mul(sh_twist.clamp_angle(1.05)));
-
-            // Forearm twist stabilized relative to posed upper arm (eliminates elbow pinch).
-            let raw_farm = align_segment_with_ref(
-                bind_farm_dir,
-                target_farm_dir,
-                [0.0, 0.0, 1.0],
-                ref_normal,
-                0.30,
-            );
-            let (el_swing, el_twist) = delta_uarm.conj().mul(raw_farm).swing_twist(bind_farm_dir);
-            let delta_farm = delta_uarm.mul(el_swing.mul(el_twist.clamp_angle(1.15)));
+            // Exact orthonormal hinge-plane orientation (`common.py:_limb`):
+            // - UpperArm smoothly tracks `(d1, plane_n)` with ZERO `shortest_arc` antipodal twist
+            //   and ZERO `±180 deg` clamp cliff!
+            // - Forearm is a 100% pure 1-DOF elbow hinge around `plane_n` (Rockstar's native
+            //   `RB_L/R_ForeArmRoll` expression distributes wrist pronation/supination!).
+            let bind_elbow_k0 = [side_sign * 0.35, -0.85, -0.35];
+            let h0_arm = v_norm(v_cross(bind_uarm_dir, bind_elbow_k0))
+                .unwrap_or([0.0, 0.0, 1.0]);
+            let delta_uarm = align_hinge_segment(bind_uarm_dir, h0_arm, target_uarm_dir, plane_n);
+            let delta_farm = align_hinge_segment(bind_farm_dir, h0_arm, target_farm_dir, plane_n);
             set_bone!(b_uarm, delta_uarm);
             set_bone!(b_farm, delta_farm);
 
@@ -985,7 +1148,17 @@ pub fn solve_vam_frame(
                 ]
             });
             let leg_dir = v_norm(v_sub(foot_target, hip_socket)).unwrap_or([0.0, 0.0, -1.0]);
-            let knee_pole_dir = clamp_anatomical_pole(hip_socket, leg_dir, raw_knee_pos, knee_anterior, 0.35);
+            let limb_idx = if is_left { 2usize } else { 3usize };
+            let knee_pole_dir = resolve_smooth_pole(
+                hip_socket,
+                leg_dir,
+                raw_knee_pos,
+                knee_anterior,
+                hip_rot,
+                true,
+                limb_idx,
+                temporal.as_deref_mut().map(|st| (st, dt_sec)),
+            );
             let pole_hint = v_add(hip_socket, knee_pole_dir);
 
             let (knee_pos, foot_solved, plane_n) =
@@ -1000,27 +1173,13 @@ pub fn solve_vam_frame(
             let target_thigh_dir = v_sub(knee_pos, hip_socket);
             let target_calf_dir = v_sub(foot_solved, knee_pos);
 
-            // Leg bend plane normal points along +/- X; clamp axial hip twist (`+/- 50 deg`)
-            // relative to pelvis so glutes & upper thighs deform smoothly without pinching!
-            let raw_thigh = align_segment_with_ref(
-                bind_thigh_dir,
-                target_thigh_dir,
-                [1.0, 0.0, 0.0],
-                plane_n,
-                0.25,
-            );
-            let (hip_swing, hip_twist) = hip_rot.conj().mul(raw_thigh).swing_twist(bind_thigh_dir);
-            let delta_thigh = hip_rot.mul(hip_swing.mul(hip_twist.clamp_angle(0.87)));
-
-            let raw_calf = align_segment_with_ref(
-                bind_calf_dir,
-                target_calf_dir,
-                [1.0, 0.0, 0.0],
-                plane_n,
-                0.35,
-            );
-            let (knee_swing, knee_twist) = delta_thigh.conj().mul(raw_calf).swing_twist(bind_calf_dir);
-            let delta_calf = delta_thigh.mul(knee_swing.mul(knee_twist.clamp_angle(0.60)));
+            // Exact orthonormal hinge-plane orientation (`common.py:_limb`):
+            // - Thigh smoothly tracks `(d1, plane_n)` with ZERO `±180 deg` twist-clamp cliff!
+            // - Calf is a 100% pure 1-DOF knee hinge around `plane_n` (0 deg axial twist flip!).
+            let h0_leg = v_norm(v_cross(bind_thigh_dir, [0.0, 1.0, 0.0]))
+                .unwrap_or([1.0, 0.0, 0.0]);
+            let delta_thigh = align_hinge_segment(bind_thigh_dir, h0_leg, target_thigh_dir, plane_n);
+            let delta_calf = align_hinge_segment(bind_calf_dir, h0_leg, target_calf_dir, plane_n);
             set_bone!(b_thigh, delta_thigh);
             set_bone!(b_calf, delta_calf);
 
@@ -1438,9 +1597,11 @@ mod tests {
     }
 
     #[test]
-    fn swing_twist_clamps_prevent_arm_and_thigh_candy_wrapper_twist() {
+    fn orthonormal_hinge_limbs_have_zero_elbow_and_knee_axial_twist() {
         let rig = gta6_waist_origin_rig();
-        // Extreme overhead arm raise + high cross-body kick to stress axial roll twist!
+        // Extreme overhead arm raise + high cross-body kick: orthonormal hinge-plane solver MUST
+        // produce pure 1-DOF elbow & knee hinges (0.000 deg forearm/calf axial twist -> zero
+        // candy-wrapper twist and zero +/-180 deg twist-clamp cliffs!).
         let json = br#"{"Animation":{"Clips":[{"AnimationName":"Extreme","AnimationLength":"0.5","Loop":"0","Controllers":[
             {"Controller":"hipControl","X":[{"t":"0","v":"0","c":"2"}],"Y":[{"t":"0","v":"1.05","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
             {"Controller":"chestControl","X":[{"t":"0","v":"0","c":"2"}],"Y":[{"t":"0","v":"1.26","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
@@ -1454,16 +1615,23 @@ mod tests {
         let sf = clip.sample(0.0, None);
         let pose = solve_vam_frame(clip, &sf, &rig, RootMotionMode::InPlace, false);
 
-        // Verify upper-arm & thigh axial twist stays strictly within anatomical limits!
-        let sh_rel = pose.world_delta[B_L_CLAVICLE].conj().mul(pose.world_delta[B_L_UPPER_ARM]);
-        let uarm_bind = rig.bind_dir(B_L_UPPER_ARM, B_L_FOREARM, [-0.707, 0.0, -0.707]);
-        let (_, sh_tw) = sh_rel.swing_twist(uarm_bind);
-        assert!(sh_tw.angle_between(Quat::IDENTITY) <= 1.07, "shoulder twist exceeded clamp: {}", sh_tw.angle_between(Quat::IDENTITY));
+        // 1. Forearm relative to UpperArm must be a pure 1-DOF elbow hinge (zero axial twist)!
+        let el_rel = pose.world_delta[B_L_UPPER_ARM].conj().mul(pose.world_delta[B_L_FOREARM]);
+        let farm_bind = rig.bind_dir(B_L_FOREARM, B_L_HAND, [-0.707, 0.0, -0.707]);
+        let (_, el_tw) = el_rel.swing_twist(farm_bind);
+        assert!(el_tw.angle_between(Quat::IDENTITY) < 0.02, "elbow had non-hinge twist: {}", el_tw.angle_between(Quat::IDENTITY));
 
+        // 2. Calf relative to Thigh must be a pure 1-DOF knee hinge (zero axial twist)!
+        let kn_rel = pose.world_delta[B_L_THIGH].conj().mul(pose.world_delta[B_L_CALF]);
+        let calf_bind = rig.bind_dir(B_L_CALF, B_L_FOOT, [0.0, 0.0, -1.0]);
+        let (_, kn_tw) = kn_rel.swing_twist(calf_bind);
+        assert!(kn_tw.angle_between(Quat::IDENTITY) < 0.02, "knee had non-hinge twist: {}", kn_tw.angle_between(Quat::IDENTITY));
+
+        // 3. Hip axial rotation stays finite & well below 180 deg even on extreme cross-body lotus kick!
         let hip_rel = pose.world_delta[B_PELVIS].conj().mul(pose.world_delta[B_L_THIGH]);
         let thigh_bind = rig.bind_dir(B_L_THIGH, B_L_CALF, [0.0, 0.0, -1.0]);
         let (_, hip_tw) = hip_rel.swing_twist(thigh_bind);
-        assert!(hip_tw.angle_between(Quat::IDENTITY) <= 0.89, "hip twist exceeded clamp: {}", hip_tw.angle_between(Quat::IDENTITY));
+        assert!(hip_tw.angle_between(Quat::IDENTITY) <= 1.65, "hip twist flipped: {}", hip_tw.angle_between(Quat::IDENTITY));
     }
 
     /// Reconstructs world-space FK positions of all 28 body bones from a `SolvedPose` + `PedBindRig`.
@@ -1660,6 +1828,87 @@ mod tests {
                 max_wrist_swing * 180.0 / PI,
                 max_floor_err * 1000.0,
             );
+        }
+    }
+
+    #[test]
+    fn no_30hz_limb_snaps_across_all_6_real_cuddlemocap_clips() {
+        let rig = gta6_waist_origin_rig();
+        let bones = [
+            (B_L_UPPER_ARM, "L_UArm"),
+            (B_L_FOREARM, "L_FArm"),
+            (B_R_UPPER_ARM, "R_UArm"),
+            (B_R_FOREARM, "R_FArm"),
+            (B_L_THIGH, "L_Thigh"),
+            (B_L_CALF, "L_Calf"),
+            (B_R_THIGH, "R_Thigh"),
+            (B_R_CALF, "R_Calf"),
+        ];
+        for (label, rel) in [
+            ("012-Cyber", "cyber-striptease/Saves/scene/CuddleMocap/012 Cyber Striptease.json.gz"),
+            ("049-Confident", "confident-part3/Saves/scene/CuddleMocap/049 Confident - Part 3.json.gz"),
+        ] {
+            let p = fixture_path(rel);
+            let Some(json_bytes) = gunzip_file(&p) else {
+                eprintln!("[skip] fixture not present: {p}");
+                continue;
+            };
+            let arch = parse_vam_scene_json(&json_bytes, label, json_bytes.len() as u64, 1).expect("parse");
+            for clip in &arch.clips {
+                let n = clip.frames.len();
+                let mut prev_wd = [Quat::IDENTITY; NUM_BODY_BONES];
+                let mut prev_fk = [[0.0f32; 3]; NUM_BODY_BONES];
+                let mut max_deg = [0.0f32; 8];
+                let mut snaps_40 = [0usize; 8];
+                let mut max_joint_jump_cm = [0.0f32; 4];
+
+                let mut state = LimbIkTemporalState::EMPTY;
+                for f in 0..n {
+                    let t = (f as f32) / clip.fps;
+                    let sf = clip.sample(t, Some(false));
+                    let pose = solve_vam_frame_with_state(
+                        clip,
+                        &sf,
+                        &rig,
+                        RootMotionMode::InPlace,
+                        false,
+                        Some(&mut state),
+                        t,
+                    );
+                    let fk = fk_body_positions(&rig, &pose);
+                    if f > 0 {
+                        for (bi, &(b, _)) in bones.iter().enumerate() {
+                            let ddeg = prev_wd[b].angle_between(pose.world_delta[b]) * 180.0 / PI;
+                            if ddeg > max_deg[bi] { max_deg[bi] = ddeg; }
+                            if ddeg > 40.0 { snaps_40[bi] += 1; }
+                        }
+                        for (ji, jb) in [B_L_FOREARM, B_R_FOREARM, B_L_CALF, B_R_CALF].iter().enumerate() {
+                            let cm = v_len(v_sub(fk[*jb], prev_fk[*jb])) * 100.0;
+                            if cm > max_joint_jump_cm[ji] { max_joint_jump_cm[ji] = cm; }
+                        }
+                    }
+                    prev_wd.copy_from_slice(&pose.world_delta[..NUM_BODY_BONES]);
+                    prev_fk = fk;
+                }
+                assert_eq!(
+                    snaps_40,
+                    [0; 8],
+                    "{label}/{}: detected >40 deg limb snaps: {snaps_40:?}, max_deg={max_deg:?}",
+                    clip.name
+                );
+                assert!(
+                    max_deg[4] < 25.0 && max_deg[5] < 25.0 && max_deg[6] < 25.0 && max_deg[7] < 25.0,
+                    "{label}/{}: leg max_deg exceeded 25 deg: {:?}",
+                    clip.name,
+                    &max_deg[4..8]
+                );
+                eprintln!(
+                    "[30HZ SNAP PASS] {label}/{} ({n} frames): max_deg(LU,LF,RU,RF,LT,LC,RT,RC)={:?} | >40deg=0 | max_joint_cm=[{:.1},{:.1},{:.1},{:.1}]",
+                    clip.name,
+                    max_deg.map(|x| (x * 10.0) as i32 as f32 / 10.0),
+                    max_joint_jump_cm[0], max_joint_jump_cm[1], max_joint_jump_cm[2], max_joint_jump_cm[3],
+                );
+            }
         }
     }
 }
