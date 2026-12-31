@@ -306,6 +306,41 @@ pub fn compute_paired_world_placement(
     }
 }
 
+/// Maximum allowed world-space drift (meters) before Paired playback automatically re-pins a
+/// displaced ped back onto its shared anchor (blocks phone scripts / physics bumps from breaking
+/// paired alignment!).
+pub const PAIRED_MAX_DRIFT_M: f32 = 0.05;
+
+/// Phone-open controls suppressed via `controls::disable` (`disableRelatedActions = false`)
+/// during active playback on the Player ped so pressing `Up` arrow (e.g. for `spicy_manager`'s
+/// `align_up` nudge!) never opens GTA VI's phone while keeping `INPUT_PHONE_CANCEL` enabled so
+/// an already-open phone can always close cleanly!
+#[cfg(not(test))]
+const CTRL_PHONE_UP: controls::Control = controls::Control::named("INPUT_PHONE_UP");
+#[cfg(not(test))]
+const CTRL_CELLPHONE_UP: controls::Control = controls::Control::named("INPUT_CELLPHONE_UP");
+
+/// Pure helper returning `true` when `actual` has drifted farther than `max_drift_m` from
+/// `expected` in 3D world space (ignores non-finite inputs safely).
+#[inline]
+pub fn paired_anchor_drift_exceeds(actual: [f32; 3], expected: [f32; 3], max_drift_m: f32) -> bool {
+    if !actual[0].is_finite()
+        || !actual[1].is_finite()
+        || !actual[2].is_finite()
+        || !expected[0].is_finite()
+        || !expected[1].is_finite()
+        || !expected[2].is_finite()
+        || !max_drift_m.is_finite()
+    {
+        return false;
+    }
+    let dx = actual[0] - expected[0];
+    let dy = actual[1] - expected[1];
+    let dz = actual[2] - expected[2];
+    let thresh = max_drift_m.max(0.0);
+    dx * dx + dy * dy + dz * dz > thresh * thresh
+}
+
 /// Computes the vertical teleport Z offset applied to the non-player Partner NPC:
 /// In GTA VI, Lucia (`ankle_z=-0.92`, 8 cm sole) and Jason (`ankle_z=-0.90`, 10 cm boots)
 /// ALREADY share the same sole/ground plane at equal entity-origin Z (`0.00 m` base — never
@@ -709,6 +744,9 @@ struct ActivePlayback {
     partner_z_offset: f32,
     /// Per-slot debounced rebind deadline (`0` = live & bound, non-zero = paused awaiting rebuild).
     slot_rebind_after_ms: [u64; 2],
+    /// Throttle timestamp for paired anchor re-pin diagnostics.
+    #[cfg(not(test))]
+    last_repin_log_ms: u64,
     /// Script handles locked (frozen + collision disabled) during Paired playback;
     /// unconditionally restored on stop/cancel/death/vehicle/unload!
     #[cfg(not(test))]
@@ -1579,6 +1617,7 @@ fn start_clip_playback(
                 partner_rel_yaw_rad: rel_yaw_rad,
                 partner_z_offset,
                 slot_rebind_after_ms: [0, 0],
+                last_repin_log_ms: 0,
                 locked_handles: [h_a, h_b],
                 peds_unlocked: false,
             });
@@ -1682,6 +1721,7 @@ fn start_clip_playback(
             partner_rel_yaw_rad: 0.0,
             partner_z_offset: 0.0,
             slot_rebind_after_ms: [0, 0],
+            last_repin_log_ms: 0,
             locked_handles: [None, None],
             peds_unlocked: true,
         });
@@ -1792,6 +1832,77 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         } else {
             None
         };
+
+        // Suppress GTA VI's in-game phone (`INPUT_PHONE` / `INPUT_PHONE_UP` / `INPUT_CELLPHONE_UP`)
+        // with `disableRelatedActions = false` during active Player playback so pressing `Up` arrow
+        // (e.g. `spicy_manager`'s `align_up` nudge) NEVER pulls out the phone and breaks alignment,
+        // while keeping `INPUT_PHONE_CANCEL` enabled so an already-open phone can always close!
+        if (paired_active || target_mode == TargetMode::Player)
+            && st.playback.as_ref().is_some_and(|p| p.phase == PlayPhase::Active)
+        {
+            controls::disable(g, controls::PHONE);
+            controls::disable(g, CTRL_PHONE_UP);
+            controls::disable(g, CTRL_CELLPHONE_UP);
+        }
+
+        // Continuous Paired World Anchor Re-Pin: if a script task (e.g. phone), physics bump, or
+        // ambient impulse shifts EITHER paired ped > 5 cm away from its shared anchor while
+        // `PlayPhase::Active`, immediately re-pin (`teleport + set_heading`) and re-assert freeze!
+        if paired_active {
+            let spacing_m = st.spacing_m();
+            let repin_info = st.playback.as_ref().and_then(|pb| {
+                (pb.phase == PlayPhase::Active).then_some((
+                    pb.anchor_pos,
+                    pb.anchor_heading_rad,
+                    pb.partner_rel_pos_r,
+                    pb.partner_rel_yaw_rad,
+                    pb.swap_roles,
+                    pb.partner_z_offset,
+                    pb.locked_handles,
+                    pb.last_repin_log_ms,
+                ))
+            });
+            if let Some((apos, ahdg, rel, ryaw, swap, z_off, handles, last_log)) = repin_info {
+                let (mut exp0, h0, mut exp1, h1) =
+                    compute_paired_world_placement(apos, ahdg, rel, ryaw, swap, spacing_m);
+                if swap {
+                    exp0[2] += z_off;
+                } else {
+                    exp1[2] += z_off;
+                }
+                let mut repinned_mask = 0u8;
+                if let Ok(cur0) = ped0.position() {
+                    if paired_anchor_drift_exceeds([cur0.x, cur0.y, cur0.z], exp0, PAIRED_MAX_DRIFT_M) {
+                        let _ = ped0.teleport(Vec3::new(exp0[0], exp0[1], exp0[2]));
+                        let _ = ped0.set_heading(h0);
+                        if let Some(h) = handles[0] {
+                            st.pair_natives.lock_ped(h);
+                        }
+                        repinned_mask |= 1;
+                    }
+                }
+                if let Some(p1) = ped1.as_ref() {
+                    if let Ok(cur1) = p1.position() {
+                        if paired_anchor_drift_exceeds([cur1.x, cur1.y, cur1.z], exp1, PAIRED_MAX_DRIFT_M) {
+                            let _ = p1.teleport(Vec3::new(exp1[0], exp1[1], exp1[2]));
+                            let _ = p1.set_heading(h1);
+                            if let Some(h) = handles[1] {
+                                st.pair_natives.lock_ped(h);
+                            }
+                            repinned_mask |= 2;
+                        }
+                    }
+                }
+                if repinned_mask != 0 && now_ms.saturating_sub(last_log) >= 2000 {
+                    if let Some(pb) = st.playback.as_mut() {
+                        pb.last_repin_log_ms = now_ms;
+                    }
+                    viper::log!(
+                        "vam-anim: re-pinned displaced paired ped(s) (mask={repinned_mask:#x}) back onto anchor"
+                    );
+                }
+            }
+        }
 
         // Smooth cancel on player movement / combat input ONLY after startup grace period and
         // while the VIper menu is closed (prevents Xbox controller `A`/stick menu navigation from
@@ -2720,5 +2831,19 @@ mod tests {
             [true, true]
         );
         assert_eq!(deadlines, [2250, 2250]);
+    }
+
+    #[test]
+    fn paired_anchor_drift_guard_triggers_beyond_5cm_and_ignores_jitter_or_nan() {
+        let exp = [100.0, -250.0, 24.5];
+        // Tiny sub-5 cm float jitter must NOT re-pin.
+        assert!(!paired_anchor_drift_exceeds([100.01, -250.02, 24.51], exp, PAIRED_MAX_DRIFT_M));
+        assert!(!paired_anchor_drift_exceeds([100.049, -250.0, 24.5], exp, PAIRED_MAX_DRIFT_M));
+        // > 5 cm drift (e.g. phone script yanking Lucia 2.9 m away!) MUST trigger re-pin.
+        assert!(paired_anchor_drift_exceeds([100.06, -250.0, 24.5], exp, PAIRED_MAX_DRIFT_M));
+        assert!(paired_anchor_drift_exceeds([102.9, -250.0, 24.5], exp, PAIRED_MAX_DRIFT_M));
+        assert!(paired_anchor_drift_exceeds([100.0, -250.0, 24.58], exp, PAIRED_MAX_DRIFT_M));
+        // Non-finite coords fail safely without teleporting to NaN.
+        assert!(!paired_anchor_drift_exceeds([f32::NAN, -250.0, 24.5], exp, PAIRED_MAX_DRIFT_M));
     }
 }

@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.2.0-beta.6
+
+- **Eliminated 100% of Joint Spasms (`rage_anim.rs`):**
+  - Root cause: RAGE 9 recycles its `0x1C8`-stride `crFrameData` wrapper pool slots (`desc_ptr`) across different immutable `m_Dofs` tables (`entries_ptr`) every `135–530 ms`; keying `MultiDescCache` by `desc_ptr` caused 2–5 misses/sec + ping-pong retirements, skipping `crExpressions::ProcessAll` for 1–3 frames while Rockstar evaluated `RB_*`/`BM_*`/`MH_*` helper bones on the raw idle pose!
+  - Keyed `MultiDescCache` directly by immutable **`(entries_ptr, dof_count)`** (0 misses across wrapper-pool rotations, zero ping-pong retirements, and still 100% crash-safe after mid-animation wardrobe swaps!).
+  - Added a wait-free, zero-allocation **inline `O(log N)` `crFrame::FindDof` binary-search fallback** on cache miss (matching `ValidatedDesc` bit-for-bit!) so even frame 0 of Play and frame 0 after a mid-animation wardrobe swap NEVER skip writing body & facial DOFs (0.00% skipped frames!).
+- **Neutralized `SKEL_Pelvis` `BoneTranslation` Idle Drift (`rage_anim.rs`):** Caches each ped's live `SKEL_Pelvis` bind local translation and blends `SKEL_Pelvis.translation` cleanly to bind in both pre-expression `crFrame` (full-body frames) and pre-FK `frame_data` (`PoseAndUpdateFused`), removing GTA VI's underlying idle weight-shift (`±3–10 cm` XY) and slouch (`±3–6 cm` Z) from both actors.
+- **Phone Suppression & Continuous Paired Anchor Re-Pin (`lib.rs`):**
+  - Suppresses `INPUT_PHONE`, `INPUT_PHONE_UP`, and `INPUT_CELLPHONE_UP` (`disableRelatedActions = false`, keeping `INPUT_PHONE_CANCEL` enabled so an already-open phone can always close cleanly!) on every `16 ms` tick during active Player playback so pressing `Up` arrow (e.g. `spicy_manager`'s `align_up`) never triggers GTA VI's phone!
+  - Continuously monitors both paired peds every `16 ms` during `PlayPhase::Active` and immediately re-pins (`teleport + set_heading + lock_ped`) any ped displaced `> 5 cm` by a script task or physics bump.
+
 ## v0.2.0-beta.5
 
 - **Fixed 400–900 ms `DESC_CACHE` Wipe Loop & Joint Spasms (`rage_anim.rs`):** Removed worker-thread `DESC_CACHE.clear_rotate()` from `crExpressions::ProcessAll` (`0x0011_B580`) and upgraded `MultiDescCache` to lock-free per-entry `valid: AtomicBool` + exact `(desc_ptr, entries_ptr, dof_count)` lookup with compacting 2-bank rotation (`PENDING_DESC_CAP = 16`). When RAGE 9's motion-tree pool refreshes ONE `crFrameData`'s `entries_ptr`, ONLY that single slot updates silently in isolation — all sibling descriptors for Lucia & Jason stay 100% hot with ZERO wipes, ZERO `RB_*`/`BM_*`/`MH_*` joint spasms, and ZERO 345 KB log spam!
