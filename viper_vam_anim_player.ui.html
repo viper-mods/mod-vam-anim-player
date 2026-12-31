@@ -145,6 +145,11 @@
     </p>
     <div class="path-box">&lt;GTA VI Game Folder&gt;\mods\vam_anims\</div>
     <div class="path-box">%LOCALAPPDATA%\VIper\vam_anims\</div>
+    <p class="hint" style="margin-top:8px;">
+      <strong>Scene Music &amp; VAMMoan Voices:</strong> Embedded music/drums inside <code>.var</code>
+      packages plays automatically! Drop optional VAMMoan / voice audio clips (<code>.ogg</code>,
+      <code>.mp3</code>, <code>.wav</code>) into <code>mods\vam_anims\voices\</code>.
+    </p>
   </div>
 
   <div class="card">
@@ -236,6 +241,30 @@
           <option value="5.0">+5.0 cm (Max)</option>
         </select>
       </div>
+      <div class="field">
+        <label for="default_music_volume">Scene Audio (Music) Volume</label>
+        <select id="default_music_volume">
+          <option value="0">0% (Muted)</option>
+          <option value="20">20%</option>
+          <option value="40">40%</option>
+          <option value="60">60%</option>
+          <option value="70" selected>70% (Default)</option>
+          <option value="85">85%</option>
+          <option value="100">100%</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="default_voice_volume">VAMMoan Voice Volume</label>
+        <select id="default_voice_volume">
+          <option value="0">0% (Muted)</option>
+          <option value="20">20%</option>
+          <option value="40">40%</option>
+          <option value="60">60%</option>
+          <option value="70">70%</option>
+          <option value="85" selected>85% (Default)</option>
+          <option value="100">100%</option>
+        </select>
+      </div>
     </div>
   </div>
 
@@ -285,10 +314,40 @@
       <div class="toggle-row">
         <div class="toggle-copy">
           <strong>Body Hand Clearance</strong>
-          <span>Keeps wrists, palms &amp; forearms clear of breasts, belly, glutes/butt, hips, thighs &amp; head (auto-fitted to live Model Replacement VaM/CBBE body meshes).</span>
+          <span>Keeps wrists, palms, forearms &amp; elbows clear of self breasts, belly, glutes/butt, hips, thighs &amp; head (auto-fitted to live Model Replacement VaM/CBBE body meshes).</span>
         </div>
         <label class="switch">
           <input id="default_hand_clearance" type="checkbox" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Partner Body Clearance</strong>
+          <span>Paired mode: keeps both actors' hands/forearms outside each other's bodies and keeps straddling/riding knees &amp; thighs outside partner's hips.</span>
+        </div>
+        <label class="switch">
+          <input id="default_partner_clearance" type="checkbox" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Scene Audio (Music &amp; Drums)</strong>
+          <span>Plays VaM scene music &amp; SFX triggers (<code>.ogg</code>/<code>.mp3</code>/<code>.wav</code> inside <code>.var</code> or <code>Custom/Sounds/</code>) synced to the timeline.</span>
+        </div>
+        <label class="switch">
+          <input id="default_music_enabled" type="checkbox" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>VAMMoan Voices</strong>
+          <span>Plays VAMMoan intensity/breathing/oral/orgasm voice clips from <code>mods\vam_anims\voices\</code> or dropped voice <code>.var</code> packs.</span>
+        </div>
+        <label class="switch">
+          <input id="default_voice_enabled" type="checkbox" checked />
           <span class="track"><span class="thumb"></span></span>
         </label>
       </div>
@@ -329,7 +388,12 @@ const DEFAULTS = {
   default_loop: true,
   default_facial: true,
   default_hand_clearance: true,
+  default_partner_clearance: true,
   default_hand_margin_cm: "1.5",
+  default_music_enabled: true,
+  default_music_volume: "70",
+  default_voice_enabled: true,
+  default_voice_volume: "85",
   default_cancel_on_move: true,
 };
 
@@ -350,7 +414,12 @@ function applyForm(mod) {
   document.getElementById("default_loop").checked = m.default_loop !== undefined ? Boolean(m.default_loop) : DEFAULTS.default_loop;
   document.getElementById("default_facial").checked = m.default_facial !== undefined ? Boolean(m.default_facial) : DEFAULTS.default_facial;
   document.getElementById("default_hand_clearance").checked = m.default_hand_clearance !== undefined ? Boolean(m.default_hand_clearance) : DEFAULTS.default_hand_clearance;
+  document.getElementById("default_partner_clearance").checked = m.default_partner_clearance !== undefined ? Boolean(m.default_partner_clearance) : DEFAULTS.default_partner_clearance;
   document.getElementById("default_hand_margin_cm").value = String(m.default_hand_margin_cm ?? DEFAULTS.default_hand_margin_cm);
+  document.getElementById("default_music_enabled").checked = m.default_music_enabled !== undefined ? Boolean(m.default_music_enabled) : DEFAULTS.default_music_enabled;
+  document.getElementById("default_music_volume").value = String(m.default_music_volume ?? DEFAULTS.default_music_volume);
+  document.getElementById("default_voice_enabled").checked = m.default_voice_enabled !== undefined ? Boolean(m.default_voice_enabled) : DEFAULTS.default_voice_enabled;
+  document.getElementById("default_voice_volume").value = String(m.default_voice_volume ?? DEFAULTS.default_voice_volume);
   document.getElementById("default_cancel_on_move").checked = m.default_cancel_on_move !== undefined ? Boolean(m.default_cancel_on_move) : DEFAULTS.default_cancel_on_move;
 }
 
@@ -371,7 +440,12 @@ function collectMod() {
     default_loop: document.getElementById("default_loop").checked,
     default_facial: document.getElementById("default_facial").checked,
     default_hand_clearance: document.getElementById("default_hand_clearance").checked,
+    default_partner_clearance: document.getElementById("default_partner_clearance").checked,
     default_hand_margin_cm: parseFloat(document.getElementById("default_hand_margin_cm").value) || 0.0,
+    default_music_enabled: document.getElementById("default_music_enabled").checked,
+    default_music_volume: parseInt(document.getElementById("default_music_volume").value, 10) || 0,
+    default_voice_enabled: document.getElementById("default_voice_enabled").checked,
+    default_voice_volume: parseInt(document.getElementById("default_voice_volume").value, 10) || 0,
     default_cancel_on_move: document.getElementById("default_cancel_on_move").checked,
   };
 }

@@ -32,8 +32,9 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::ik_solver::{
-    joaat_lower, solve_vam_frame_opts, LimbIkTemporalState, PedBindRig, RootMotionMode, SolvedPose,
-    B_HEAD, B_PELVIS, B_ROOT, CANON_BONE_HASHES, NUM_CANON_BONES, NUM_RAGE_FACE_OUTPUTS,
+    joaat_lower, solve_vam_frame_opts, transform_colliders_to_self, LimbIkTemporalState,
+    PedBindRig, RootMotionMode, SelfBodyCapsule, SelfBodyColliders, SolvedPose, B_HEAD, B_PELVIS,
+    B_ROOT, CANON_BONE_HASHES, NUM_CANON_BONES, NUM_RAGE_FACE_OUTPUTS,
 };
 use crate::math3d::{smoothstep01, Quat};
 use crate::vam_parser::VamaClip;
@@ -397,6 +398,8 @@ impl PosePlan {
                 x: 0.0,
                 y: 0.0,
             }; NUM_RAGE_FACE_OUTPUTS],
+            self_colliders: [SelfBodyCapsule::EMPTY; 10],
+            has_self_colliders: false,
         },
     };
 }
@@ -814,6 +817,22 @@ struct RenderClipSlot {
     temporal: UnsafeCell<LimbIkTemporalState>,
 }
 
+/// Relative rigid transform of the sibling paired ped in THIS actor's skeleton space.
+#[derive(Clone, Copy)]
+struct PartnerTransform {
+    valid: bool,
+    rel_yaw_rad: f32,
+    trans_in_self: [f32; 3],
+}
+
+impl PartnerTransform {
+    const EMPTY: Self = Self {
+        valid: false,
+        rel_yaw_rad: 0.0,
+        trans_in_self: [0.0; 3],
+    };
+}
+
 /// Complete lock-free per-actor playback state (one per simultaneous ped slot).
 struct ActorSlotState {
     active: AtomicBool,
@@ -830,6 +849,11 @@ struct ActorSlotState {
     skel_cache_idx: AtomicUsize,
     root_obj_ring: [SyncCell<RawTransformV>; 2],
     root_obj_idx: AtomicUsize,
+    colliders_ring: [SyncCell<SelfBodyColliders>; 2],
+    colliders_idx: AtomicUsize,
+    colliders_valid: AtomicBool,
+    partner_xform_ring: [SyncCell<PartnerTransform>; 2],
+    partner_xform_idx: AtomicUsize,
     last_eval_us: AtomicU64,
     last_missing_mask: AtomicU64,
     last_expr_values_ptr: AtomicUsize,
@@ -868,6 +892,17 @@ impl ActorSlotState {
                 SyncCell(UnsafeCell::new(RawTransformV::IDENTITY)),
             ],
             root_obj_idx: AtomicUsize::new(0),
+            colliders_ring: [
+                SyncCell(UnsafeCell::new([SelfBodyCapsule::EMPTY; 10])),
+                SyncCell(UnsafeCell::new([SelfBodyCapsule::EMPTY; 10])),
+            ],
+            colliders_idx: AtomicUsize::new(0),
+            colliders_valid: AtomicBool::new(false),
+            partner_xform_ring: [
+                SyncCell(UnsafeCell::new(PartnerTransform::EMPTY)),
+                SyncCell(UnsafeCell::new(PartnerTransform::EMPTY)),
+            ],
+            partner_xform_idx: AtomicUsize::new(0),
             last_eval_us: AtomicU64::new(0),
             last_missing_mask: AtomicU64::new(0),
             last_expr_values_ptr: AtomicUsize::new(0),
@@ -882,6 +917,7 @@ impl ActorSlotState {
     fn reset_counters(&self) {
         self.rebind_needed.store(false, Ordering::Release);
         self.rebind_blend_start_us.store(0, Ordering::Release);
+        self.colliders_valid.store(false, Ordering::Release);
         self.last_eval_us.store(0, Ordering::Release);
         self.last_missing_mask.store(0, Ordering::Release);
         self.last_expr_values_ptr.store(0, Ordering::Release);
@@ -889,6 +925,36 @@ impl ActorSlotState {
         self.last_expr_inter_done.store(false, Ordering::Release);
         self.last_expr_us.store(0, Ordering::Release);
         self.first_frame_logged.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    fn store_colliders(&self, cols: SelfBodyColliders) {
+        let next = (self.colliders_idx.load(Ordering::Relaxed) + 1) & 1;
+        unsafe { *self.colliders_ring[next].0.get() = cols; }
+        self.colliders_idx.store(next, Ordering::Release);
+        self.colliders_valid.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn load_colliders(&self) -> Option<SelfBodyColliders> {
+        if !self.colliders_valid.load(Ordering::Acquire) {
+            return None;
+        }
+        let idx = self.colliders_idx.load(Ordering::Acquire) & 1;
+        Some(unsafe { *self.colliders_ring[idx].0.get() })
+    }
+
+    #[inline]
+    fn store_partner_xform(&self, xf: PartnerTransform) {
+        let next = (self.partner_xform_idx.load(Ordering::Relaxed) + 1) & 1;
+        unsafe { *self.partner_xform_ring[next].0.get() = xf; }
+        self.partner_xform_idx.store(next, Ordering::Release);
+    }
+
+    #[inline]
+    fn load_partner_xform(&self) -> PartnerTransform {
+        let idx = self.partner_xform_idx.load(Ordering::Acquire) & 1;
+        unsafe { *self.partner_xform_ring[idx].0.get() }
     }
 
     #[inline]
@@ -916,6 +982,8 @@ static PLAY_ROOT_FULL: AtomicBool = AtomicBool::new(false);
 static PLAY_FACIAL: AtomicBool = AtomicBool::new(true);
 /// Body-proportion-aware self-collision capsule push-out for hands & forearms (`default = true`).
 static PLAY_HAND_CLEARANCE: AtomicBool = AtomicBool::new(true);
+/// Cross-actor paired body-surface & riding-thigh clearance (`default = true`).
+static PLAY_PARTNER_CLEARANCE: AtomicBool = AtomicBool::new(true);
 /// Extra hand/forearm surface clearance margin in millimeters (`default = 15 mm = +1.5 cm`).
 static PLAY_HAND_MARGIN_MM: AtomicI32 = AtomicI32::new(15);
 /// Suppresses VaM jaw/lip FaceEngine writes while live Paired Oral contact is active so VaM's
@@ -1234,6 +1302,25 @@ pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(Sol
     let hand_margin_m = (PLAY_HAND_MARGIN_MM.load(Ordering::Relaxed) as f32) * 0.001;
     let suppress_oral_face = PLAY_SUPPRESS_ORAL_FACE.load(Ordering::Relaxed);
 
+    // Fetch sibling slot's live posed body colliders transformed into THIS actor's skeleton space
+    // for paired hand/forearm + cowgirl riding-thigh clearance (lock-free, zero heap allocs!).
+    let partner_cols = if paired_scale_z.is_some()
+        && hand_clearance
+        && PLAY_PARTNER_CLEARANCE.load(Ordering::Relaxed)
+    {
+        let sib = slot_idx ^ 1;
+        let px = st.load_partner_xform();
+        if px.valid && SLOTS[sib].active.load(Ordering::Relaxed) {
+            SLOTS[sib]
+                .load_colliders()
+                .map(|c| transform_colliders_to_self(&c, px.rel_yaw_rad, px.trans_in_self))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let sampled = slot.clip.sample(clip_time, Some(loop_anim));
     let solved = if st
         .temporal_busy
@@ -1252,6 +1339,7 @@ pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(Sol
             paired_scale_z,
             hand_clearance,
             hand_margin_m,
+            partner_cols.as_ref(),
             suppress_oral_face,
         );
         st.temporal_busy.store(false, Ordering::Release);
@@ -1268,9 +1356,14 @@ pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(Sol
             paired_scale_z,
             hand_clearance,
             hand_margin_m,
+            partner_cols.as_ref(),
             suppress_oral_face,
         )
     };
+
+    if solved.has_self_colliders {
+        st.store_colliders(solved.self_colliders);
+    }
 
     let next = (st.plan_idx.load(Ordering::Relaxed) + 1) & 3;
     unsafe {
@@ -1327,6 +1420,7 @@ fn arm_slot_clip(
         paired_scale_z,
         hand_clearance,
         hand_margin_m,
+        None,
         false,
     );
 
@@ -1344,6 +1438,9 @@ fn arm_slot_clip(
         *st.clip_ring[prev].0.get() = None;
     }
     st.reset_counters();
+    if initial_pose.has_self_colliders {
+        st.store_colliders(initial_pose.self_colliders);
+    }
     let pnext = (st.plan_idx.load(Ordering::Relaxed) + 1) & 3;
     unsafe {
         *st.plan_ring[pnext].0.get() = PosePlan {
@@ -1404,6 +1501,8 @@ pub fn start_render_playback(
     wait_in_flight_drain();
 
     // Clear Slot 1 completely in Solo mode.
+    SLOTS[0].store_partner_xform(PartnerTransform::EMPTY);
+    SLOTS[1].store_partner_xform(PartnerTransform::EMPTY);
     SLOTS[1].target_ped.store(0, Ordering::Release);
     SLOTS[1].target_skel.store(0, Ordering::Release);
     SLOTS[1].head_slot.store(-1, Ordering::Release);
@@ -1494,6 +1593,50 @@ pub fn start_paired_render_playback(
 #[allow(dead_code)]
 pub fn set_hand_clearance(enabled: bool) {
     PLAY_HAND_CLEARANCE.store(enabled, Ordering::Release);
+    for st in &SLOTS {
+        st.last_eval_us.store(0, Ordering::Release);
+    }
+}
+
+/// Toggles paired cross-actor body & riding-thigh clearance live mid-playback.
+#[allow(dead_code)]
+pub fn set_partner_clearance(enabled: bool) {
+    PLAY_PARTNER_CLEARANCE.store(enabled, Ordering::Release);
+    for st in &SLOTS {
+        st.last_eval_us.store(0, Ordering::Release);
+    }
+}
+
+/// Publishes the exact relative transform between Paired Actor 0 (Slot 0) and Partner 1 (Slot 1)
+/// so both slots can transform each other's posed 10-capsule body colliders into their own
+/// skeleton space lock-free!
+/// - `eff_rel_a_to_b`: `rot_z(-h0) * (p1 - p0)` (including spacing nudge and signed Z offset).
+/// - `rel_yaw_a_to_b`: `h1 - h0` (radians CCW around `+Z`).
+pub fn set_paired_partner_xform(eff_rel_a_to_b: [f32; 3], rel_yaw_a_to_b: f32) {
+    let valid = eff_rel_a_to_b[0].is_finite()
+        && eff_rel_a_to_b[1].is_finite()
+        && eff_rel_a_to_b[2].is_finite()
+        && rel_yaw_a_to_b.is_finite();
+    if !valid {
+        SLOTS[0].store_partner_xform(PartnerTransform::EMPTY);
+        SLOTS[1].store_partner_xform(PartnerTransform::EMPTY);
+        return;
+    }
+    SLOTS[0].store_partner_xform(PartnerTransform {
+        valid: true,
+        rel_yaw_rad: rel_yaw_a_to_b,
+        trans_in_self: eff_rel_a_to_b,
+    });
+    let trans_in_1 = Quat::from_rot_z(-rel_yaw_a_to_b).rotate([
+        -eff_rel_a_to_b[0],
+        -eff_rel_a_to_b[1],
+        -eff_rel_a_to_b[2],
+    ]);
+    SLOTS[1].store_partner_xform(PartnerTransform {
+        valid: true,
+        rel_yaw_rad: -rel_yaw_a_to_b,
+        trans_in_self: trans_in_1,
+    });
     for st in &SLOTS {
         st.last_eval_us.store(0, Ordering::Release);
     }
@@ -1749,6 +1892,7 @@ pub fn clear_pose() {
         st.target_skel.store(0, Ordering::Release);
         st.target_ped.store(0, Ordering::Release);
         st.head_slot.store(-1, Ordering::Release);
+        st.store_partner_xform(PartnerTransform::EMPTY);
         st.reset_counters();
     }
     BLEND_OUT_START_US.store(0, Ordering::Release);
@@ -5433,6 +5577,33 @@ mod tests {
         assert_eq!(current_slot_fingerprint(0), new_cache.fp);
         assert!(!take_slot_rebind_needed(0));
 
+        clear_pose();
+    }
+
+    #[test]
+    fn paired_partner_xform_is_exact_rigid_inverse_across_both_slots() {
+        let _g = SLOT_TEST_LOCK.lock().unwrap();
+        clear_pose();
+        let rel = [0.34, 0.89, -0.05];
+        let yaw = 2.40f32;
+        set_paired_partner_xform(rel, yaw);
+        let xf0 = SLOTS[0].load_partner_xform();
+        let xf1 = SLOTS[1].load_partner_xform();
+        assert!(xf0.valid && xf1.valid);
+
+        let mut caps_b = [SelfBodyCapsule::EMPTY; 10];
+        caps_b[4] = SelfBodyCapsule {
+            a: [0.05, 0.12, -0.10],
+            b: [-0.04, 0.18, 0.22],
+            radius: 0.15,
+            out_bias: [0.0, 1.0, 0.0],
+        };
+        let in_a = transform_colliders_to_self(&caps_b, xf0.rel_yaw_rad, xf0.trans_in_self);
+        let back_to_b = transform_colliders_to_self(&in_a.capsules, xf1.rel_yaw_rad, xf1.trans_in_self);
+        for k in 0..3 {
+            assert!(abs_f32(back_to_b.capsules[4].a[k] - caps_b[4].a[k]) < 1e-4);
+            assert!(abs_f32(back_to_b.capsules[4].b[k] - caps_b[4].b[k]) < 1e-4);
+        }
         clear_pose();
     }
 }

@@ -418,9 +418,10 @@ pub fn fit_body_surface_profile_from_vertices(
         prof.r_glute_r = rg_r;
     }
 
-    // Fit Belly / Abdomen anterior protrusion, Ribcage width, Pelvis/Hip width, and Thigh radii
-    // directly from unmasked torso/pelvis/thigh surface geometry!
+    // Fit Belly / Abdomen anterior protrusion & lateral waist, Ribcage width, Pelvis/Hip width,
+    // and Thigh radii directly from unmasked torso/pelvis/thigh surface geometry!
     let mut belly_max_y = f32::NEG_INFINITY;
+    let mut belly_max_x = 0.0f32;
     let mut belly_sum_z = 0.0f32;
     let mut belly_cnt = 0u32;
     let mut rib_max_r = 0.0f32;
@@ -430,8 +431,8 @@ pub fn fit_body_surface_profile_from_vertices(
     let mut r_th_sum = 0.0f32;
     let mut r_th_cnt = 0u32;
 
-    let z_belly_lo = pelvis[2] + 0.03;
-    let z_belly_hi = spine4[2] - 0.04;
+    let z_belly_lo = pelvis[2] + 0.02;
+    let z_belly_hi = spine4[2] - 0.03;
     let z_rib_lo = spine1[2] + 0.04;
     let z_rib_hi = rig.bind_pos[B_SPINE5][2];
     let z_th_lo = l_calf[2].min(r_calf[2]) + 0.10;
@@ -444,18 +445,23 @@ pub fn fit_body_surface_profile_from_vertices(
         let m = masks.get(i).copied().unwrap_or(0);
         let z = v[2];
 
-        // Belly: anterior non-breast vertices between pelvis and lower chest
+        // Belly & waist: non-breast vertices between pelvis and lower chest
         if z >= z_belly_lo
             && z <= z_belly_hi
-            && abs_f32(v[0] - spine1[0]) <= 0.14
-            && v[1] > spine1[1] + 0.03
+            && abs_f32(v[0] - spine1[0]) <= 0.19
             && (m & (MR_REGION_BREAST_L | MR_REGION_BREAST_R)) == 0
         {
-            if v[1] > belly_max_y {
-                belly_max_y = v[1];
+            let ax = abs_f32(v[0] - spine1[0]);
+            if ax > belly_max_x {
+                belly_max_x = ax;
             }
-            belly_sum_z += z;
-            belly_cnt += 1;
+            if v[1] > spine1[1] + 0.02 {
+                if v[1] > belly_max_y {
+                    belly_max_y = v[1];
+                }
+                belly_sum_z += z;
+                belly_cnt += 1;
+            }
         }
 
         // Ribcage lateral radius (excluding arms beyond 0.22m and breasts)
@@ -501,7 +507,9 @@ pub fn fit_body_surface_profile_from_vertices(
 
     if belly_cnt >= 16 && belly_max_y.is_finite() {
         let belly_z = belly_sum_z / (belly_cnt as f32);
-        let br = (belly_max_y - spine1[1]).clamp(0.095, 0.165);
+        let front_r = belly_max_y - spine1[1];
+        let lat_r = belly_max_x * 0.85;
+        let br = front_r.max(lat_r).clamp(0.105, 0.165);
         prof.belly_r = br;
         prof.belly_off = [
             0.0,
@@ -802,6 +810,10 @@ pub struct SolvedPose {
     /// Whether `face_writes` should be applied to `FacialTranslation` + switches.
     pub face_active: bool,
     pub face_writes: [RageFaceWrite; NUM_RAGE_FACE_OUTPUTS],
+    /// Live posed 10-capsule self-body colliders (published cross-slot in Paired mode so Partner
+    /// hands, forearms & riding thighs avoid slicing through this ped's body!).
+    pub self_colliders: SelfBodyColliders,
+    pub has_self_colliders: bool,
 }
 
 impl Default for SolvedPose {
@@ -813,6 +825,8 @@ impl Default for SolvedPose {
             root_delta: [0.0; 3],
             face_active: false,
             face_writes: [RageFaceWrite::default(); NUM_RAGE_FACE_OUTPUTS],
+            self_colliders: [SelfBodyCapsule::EMPTY; 10],
+            has_self_colliders: false,
         }
     }
 }
@@ -875,7 +889,11 @@ pub fn solve_two_bone_ik(
 pub struct LimbIkTemporalState {
     pub prev_dir_local: [[f32; 3]; 4],
     pub prev_pole_local: [[f32; 3]; 4],
+    /// Smoothly filtered wrist clearance push-out displacement (`L`, `R`) in chest-local space so
+    /// hands glide effortlessly over skin boundaries without snagging or popping!
+    pub prev_hand_push_local: [[f32; 3]; 2],
     pub valid_mask: u8,
+    pub hand_push_mask: u8,
     pub last_time_sec: f32,
 }
 
@@ -883,13 +901,16 @@ impl LimbIkTemporalState {
     pub const EMPTY: Self = Self {
         prev_dir_local: [[0.0; 3]; 4],
         prev_pole_local: [[0.0; 3]; 4],
+        prev_hand_push_local: [[0.0; 3]; 2],
         valid_mask: 0,
+        hand_push_mask: 0,
         last_time_sec: -1.0,
     };
 
     #[inline]
     pub fn reset(&mut self) {
         self.valid_mask = 0;
+        self.hand_push_mask = 0;
         self.last_time_sec = -1.0;
     }
 
@@ -899,6 +920,7 @@ impl LimbIkTemporalState {
     fn begin_step(&mut self, clip_time_sec: f32, duration_sec: f32) -> f32 {
         if self.last_time_sec < 0.0 || !clip_time_sec.is_finite() {
             self.valid_mask = 0;
+            self.hand_push_mask = 0;
             self.last_time_sec = clip_time_sec;
             return 1.0 / 30.0;
         }
@@ -916,6 +938,7 @@ impl LimbIkTemporalState {
         }
         // Seek or clip jump: clear stale history so there is zero ghost interpolation.
         self.valid_mask = 0;
+        self.hand_push_mask = 0;
         1.0 / 30.0
     }
 }
@@ -1203,11 +1226,50 @@ pub struct SelfBodyCapsule {
     pub out_bias: [f32; 3],
 }
 
+impl SelfBodyCapsule {
+    pub const EMPTY: Self = Self {
+        a: [0.0; 3],
+        b: [0.0; 3],
+        radius: 0.0,
+        out_bias: [0.0, 1.0, 0.0],
+    };
+}
+
 /// 10-capsule live posed body collider set:
 /// `[0]` ribcage/chest, `[1]` belly/abdomen, `[2]` left breast, `[3]` right breast,
 /// `[4]` pelvis/hips, `[5]` left glute/butt, `[6]` right glute/butt, `[7]` head,
 /// `[8]` left thigh, `[9]` right thigh.
 pub type SelfBodyColliders = [SelfBodyCapsule; 10];
+
+/// Partner's live posed 10-capsule body colliders already transformed into THIS actor's skeleton
+/// space (`+X` Right, `+Y` Front, `+Z` Up), enabling paired hand/forearm-vs-partner AND
+/// cowgirl riding thigh-vs-partner-hip clearance!
+#[derive(Clone, Copy, Debug)]
+pub struct PartnerBodyColliders {
+    pub capsules: SelfBodyColliders,
+}
+
+/// Transforms a partner's `SelfBodyColliders` from partner-skeleton space into self-skeleton space
+/// given `rel_yaw_rad` (`partner_heading - self_heading`, CCW around `+Z`) and `trans_in_self`
+/// (`rot_z(-self_heading) * (partner_world_pos - self_world_pos)`).
+pub fn transform_colliders_to_self(
+    partner_caps: &SelfBodyColliders,
+    rel_yaw_rad: f32,
+    trans_in_self: [f32; 3],
+) -> PartnerBodyColliders {
+    let q = Quat::from_rot_z(rel_yaw_rad);
+    let mut out = [SelfBodyCapsule::EMPTY; 10];
+    for i in 0..10 {
+        let c = partner_caps[i];
+        out[i] = SelfBodyCapsule {
+            a: v_add(trans_in_self, q.rotate(c.a)),
+            b: v_add(trans_in_self, q.rotate(c.b)),
+            radius: c.radius,
+            out_bias: v_norm(q.rotate(c.out_bias)).unwrap_or([0.0, 1.0, 0.0]),
+        };
+    }
+    PartnerBodyColliders { capsules: out }
+}
 
 /// Builds live 10-capsule self-body colliders directly from the posed skeleton (`posed_pos` + `wd`)
 /// and `rig.body_surface` (fitted live from `Model Replacement`'s VaM/CBBE body mesh when active,
@@ -1429,6 +1491,7 @@ pub fn solve_vam_frame(
         None,
         true,
         0.015,
+        None,
         false,
     )
 }
@@ -1457,6 +1520,7 @@ pub fn solve_vam_frame_with_state(
         None,
         true,
         0.015,
+        None,
         false,
     )
 }
@@ -1487,14 +1551,14 @@ pub fn solve_vam_frame_full(
         paired_scale_z,
         true,
         0.015,
+        None,
         false,
     )
 }
 
-/// Extended full-featured solver with live-mesh body-proportion-aware 10-capsule hand/palm/forearm
-/// surface clearance (`hand_clearance` + `hand_margin_m`), standing high-heel lift compensation,
-/// and live oral-face DOF yield (`suppress_oral_face_dofs` so VaM's closed striptease mouth track
-/// never fights `spicy_manager`'s wide-open `FaceEngine` oral wraparound!).
+/// Extended full-featured solver with live-mesh body-proportion-aware 10-capsule self + partner
+/// hand/palm/forearm/elbow & riding-thigh clearance (`hand_clearance`, `hand_margin_m`,
+/// `partner_colliders`), standing high-heel lift compensation, and live oral-face DOF yield!
 pub fn solve_vam_frame_opts(
     clip: &VamaClip,
     frame: &SampledVamFrame,
@@ -1506,6 +1570,7 @@ pub fn solve_vam_frame_opts(
     paired_scale_z: Option<f32>,
     hand_clearance: bool,
     hand_margin_m: f32,
+    partner_colliders: Option<&PartnerBodyColliders>,
     suppress_oral_face_dofs: bool,
 ) -> SolvedPose {
     let dt_sec = if let Some(st) = temporal.as_deref_mut() {
@@ -1724,8 +1789,63 @@ pub fn solve_vam_frame_opts(
             );
             let pole_hint = v_add(hip_socket, knee_pole_dir);
 
-            let (knee_pos, foot_solved, plane_n) =
+            let (mut knee_pos, mut foot_solved, mut plane_n) =
                 solve_two_bone_ik(hip_socket, foot_target, pole_hint, l1, l2);
+
+            // Partner Riding Thigh / Knee Clearance (Paired mode!): when straddling/riding a
+            // partner (e.g. cowgirl), gently abduct any knee or mid-thigh penetrating partner's
+            // pelvis/glute/thigh capsules (`[4, 5, 6, 8, 9]`) outward along `side_sign` away from
+            // the partner's hip centerline so riding thighs wrap cleanly OUTSIDE partner's hips!
+            if let Some(pc) = partner_colliders {
+                let p_hip_caps = [
+                    pc.capsules[4],
+                    pc.capsules[5],
+                    pc.capsules[6],
+                    pc.capsules[8],
+                    pc.capsules[9],
+                ];
+                let leg_out_bias = v_norm(hip_rot.rotate([side_sign, 0.25, 0.0]))
+                    .unwrap_or([side_sign, 0.0, 0.0]);
+                let thigh_r = if is_left {
+                    rig.body_surface.l_thigh_r
+                } else {
+                    rig.body_surface.r_thigh_r
+                };
+                let leg_margin = (thigh_r * 0.72 + extra_margin * 0.35).clamp(0.055, 0.115);
+                let mid_thigh = v_scale(v_add(hip_socket, knee_pos), 0.5);
+                let pushed_mt =
+                    push_point_outside_capsules(mid_thigh, &p_hip_caps, leg_margin, leg_out_bias, 0.14);
+                let pushed_kn = push_point_outside_capsules(
+                    knee_pos,
+                    &p_hip_caps,
+                    leg_margin * 0.80,
+                    leg_out_bias,
+                    0.14,
+                );
+                let d_mt = v_sub(pushed_mt, mid_thigh);
+                let d_kn = v_sub(pushed_kn, knee_pos);
+                let raw_push = v_add(v_scale(d_mt, 0.75), v_scale(d_kn, 0.55));
+                // Project strictly outward along this leg's lateral abduction axis so riding knees
+                // open smoothly around partner's hips without ever pulling backward or flipping!
+                let out_dot = v_dot(raw_push, leg_out_bias);
+                if out_dot > 0.004 {
+                    let lat_push = v_scale(leg_out_bias, out_dot.min(0.14));
+                    let new_pole = v_add(pole_hint, v_scale(lat_push, 1.4));
+                    let new_foot = [
+                        foot_target[0] + lat_push[0] * 0.65,
+                        foot_target[1] + lat_push[1] * 0.65,
+                        foot_target[2],
+                    ];
+                    let (kp2, fs2, pn2) =
+                        solve_two_bone_ik(hip_socket, new_foot, new_pole, l1, l2);
+                    if v_dot(pn2, plane_n) >= 0.82 {
+                        knee_pos = kp2;
+                        foot_solved = fs2;
+                        plane_n = pn2;
+                    }
+                }
+            }
+
             posed_pos[b_calf] = knee_pos;
             posed_pos[b_foot] = foot_solved;
             solved_min_foot_z = solved_min_foot_z.min(foot_solved[2]);
@@ -1755,15 +1875,16 @@ pub fn solve_vam_frame_opts(
         }
     }
 
-    // Build 7-capsule live posed body colliders (ribcage, L/R breasts, pelvis/hips, head, L/R thighs)
-    // for body-proportion-aware hand & forearm surface clearance!
-    let self_caps = if hand_clearance {
-        Some(build_self_body_colliders(rig, &posed_pos, &wd))
-    } else {
-        None
-    };
+    // Always build 10-capsule live posed body colliders (ribcage, belly, L/R breasts, pelvis/hips,
+    // L/R glutes/butt, head, L/R thighs) so Paired mode can publish them cross-slot to the partner!
+    let posed_self_caps = build_self_body_colliders(rig, &posed_pos, &wd);
+    out.self_colliders = posed_self_caps;
+    out.has_self_colliders = true;
+    let self_caps = hand_clearance.then_some(posed_self_caps);
+    let partner_caps = partner_colliders.map(|pc| &pc.capsules);
+    let partner_margin = (0.018 + extra_margin * 0.45).clamp(0.010, 0.050);
 
-    // 5. Bilateral Arms (Clavicle reach-assist + C¹ Body-Surface Hand/Forearm Clearance + 2-Bone IK)
+    // 5. Bilateral Arms (Clavicle reach-assist + C¹ Self & Partner 4-Point Clearance + 2-Bone IK)
     let chest_origin = posed_pos[B_SPINE5];
     let chest_fwd_out = v_norm(delta_chest.rotate([0.0, 1.0, 0.0])).unwrap_or([0.0, 1.0, 0.0]);
 
@@ -1784,6 +1905,7 @@ pub fn solve_vam_frame_opts(
             (rig.r_upper_arm, rig.r_forearm)
         };
         let side_sign = if is_left { -1.0f32 } else { 1.0f32 };
+        let hand_slot = if is_left { 0usize } else { 1usize };
 
         if let Some((hand_pos_raw, hand_rot_raw)) = ctrl_r(c_hand) {
             let arm_scale = ((l1 + l2) / VAM_REF_ARM_LEN).clamp(0.75, 1.35);
@@ -1799,11 +1921,47 @@ pub fn solve_vam_frame_opts(
             ))
             .unwrap_or(side_out);
             let wrist_margin = (0.028 + extra_margin).max(0.010);
-            let hand_target = if let Some(ref caps) = self_caps {
-                push_point_outside_capsules(raw_hand_target, caps, wrist_margin, chest_side_out, 0.22)
+            let mut cleared_hand = raw_hand_target;
+            if let Some(ref caps) = self_caps {
+                cleared_hand =
+                    push_point_outside_capsules(cleared_hand, caps, wrist_margin, chest_side_out, 0.22);
+            }
+            if let Some(pcaps) = partner_caps {
+                // Approach from this actor's chest outward toward the hand so hands resting on
+                // partner's skin push back toward THIS actor's exterior, never through partner!
+                let toward_self = v_norm(v_sub(chest_origin, cleared_hand)).unwrap_or(chest_side_out);
+                cleared_hand = push_point_outside_capsules(
+                    cleared_hand,
+                    pcaps,
+                    partner_margin,
+                    toward_self,
+                    0.18,
+                );
+            }
+            // Smooth temporal glide filter on the net wrist push-out (`tau ≈ 35 ms` in chest-local
+            // space) so hands glide smoothly across curved breasts/glutes/partner skin with zero snag!
+            let raw_push = v_sub(cleared_hand, raw_hand_target);
+            let smooth_push = if let Some(st) = temporal.as_deref_mut() {
+                let push_loc = delta_chest.conj().rotate(raw_push);
+                let bit = 1u8 << hand_slot;
+                let filt_loc = if (st.hand_push_mask & bit) != 0 {
+                    let alpha = (dt_sec / (0.035 + dt_sec)).clamp(0.15, 0.85);
+                    let prev = st.prev_hand_push_local[hand_slot];
+                    [
+                        prev[0] + (push_loc[0] - prev[0]) * alpha,
+                        prev[1] + (push_loc[1] - prev[1]) * alpha,
+                        prev[2] + (push_loc[2] - prev[2]) * alpha,
+                    ]
+                } else {
+                    push_loc
+                };
+                st.prev_hand_push_local[hand_slot] = filt_loc;
+                st.hand_push_mask |= bit;
+                delta_chest.rotate(filt_loc)
             } else {
-                raw_hand_target
+                raw_push
             };
+            let hand_target = v_add(raw_hand_target, smooth_push);
 
             // Clavicle reach assist (20% elevation/protraction toward hand target or explicit ArmCtrl).
             let clav_origin = posed_pos[b_clav];
@@ -1890,29 +2048,45 @@ pub fn solve_vam_frame_opts(
             let (mut elbow_pos, mut hand_solved, mut plane_n) =
                 solve_two_bone_ik(shoulder_pos, safe_hand_target, pole_hint, l1, l2);
 
-            // Forearm-chord + palm-center 10-capsule clearance: keeps mid-forearms AND palms/hands
-            // clear of breasts, belly, glutes/butt, hips, and thighs! Guarded by
-            // `dot(pn2, plane_n) >= 0.96` so clearance re-solves NEVER snap the elbow plane!
-            if let Some(ref caps) = self_caps {
-                let mid_forearm = v_scale(v_add(elbow_pos, hand_solved), 0.5);
-                let farm_margin = (0.026 + extra_margin).max(0.010);
-                let pushed_mid =
-                    push_point_outside_capsules(mid_forearm, caps, farm_margin, chest_side_out, 0.12);
-                let mid_disp = v_sub(pushed_mid, mid_forearm);
-
+            // 4-Point Full-Arm (Elbow + Mid-Forearm + Palm/Fingertip) Self + Partner Clearance:
+            // keeps elbows, forearms, palms & fingertips clear of self AND partner's breasts,
+            // belly, glutes/butt, hips, and thighs! Guarded by `dot(pn2, plane_n) >= 0.96` so
+            // clearance re-solves NEVER snap the elbow plane!
+            if self_caps.is_some() || partner_caps.is_some() {
+                let mut elbow_disp = [0.0f32; 3];
+                let mut mid_disp = [0.0f32; 3];
+                let mut palm_disp = [0.0f32; 3];
                 let farm_dir = v_norm(v_sub(hand_solved, elbow_pos)).unwrap_or(chest_side_out);
-                let palm_center = v_add(hand_solved, v_scale(farm_dir, 0.065));
-                let palm_margin = (0.024 + extra_margin).max(0.008);
-                let pushed_palm =
-                    push_point_outside_capsules(palm_center, caps, palm_margin, chest_side_out, 0.14);
-                let palm_disp = v_sub(pushed_palm, palm_center);
+                let mid_forearm = v_scale(v_add(elbow_pos, hand_solved), 0.5);
+                let palm_tip = v_add(hand_solved, v_scale(farm_dir, 0.085));
 
-                let combined_disp = v_add(v_scale(mid_disp, 0.55), v_scale(palm_disp, 0.70));
-                if v_len(combined_disp) > 1e-4 {
-                    let cand_target = v_add(safe_hand_target, combined_disp);
+                if let Some(ref caps) = self_caps {
+                    let farm_margin = (0.026 + extra_margin).max(0.010);
+                    let palm_margin = (0.026 + extra_margin).max(0.010);
+                    let pe = push_point_outside_capsules(elbow_pos, &caps[0..7], 0.024, side_out, 0.09);
+                    elbow_disp = v_add(elbow_disp, v_sub(pe, elbow_pos));
+                    let pm = push_point_outside_capsules(mid_forearm, caps, farm_margin, chest_side_out, 0.12);
+                    mid_disp = v_add(mid_disp, v_sub(pm, mid_forearm));
+                    let pp = push_point_outside_capsules(palm_tip, caps, palm_margin, chest_side_out, 0.15);
+                    palm_disp = v_add(palm_disp, v_sub(pp, palm_tip));
+                }
+                if let Some(pcaps) = partner_caps {
+                    let toward_self = v_norm(v_sub(chest_origin, hand_solved)).unwrap_or(chest_side_out);
+                    let pe = push_point_outside_capsules(elbow_pos, pcaps, partner_margin, toward_self, 0.09);
+                    elbow_disp = v_add(elbow_disp, v_sub(pe, elbow_pos));
+                    let pm = push_point_outside_capsules(mid_forearm, pcaps, partner_margin, toward_self, 0.12);
+                    mid_disp = v_add(mid_disp, v_sub(pm, mid_forearm));
+                    let pp = push_point_outside_capsules(palm_tip, pcaps, partner_margin, toward_self, 0.14);
+                    palm_disp = v_add(palm_disp, v_sub(pp, palm_tip));
+                }
+
+                let hand_adj = v_add(v_scale(mid_disp, 0.55), v_scale(palm_disp, 0.72));
+                let pole_adj = v_add(pole_hint, v_scale(elbow_disp, 0.75));
+                if v_len(hand_adj) > 1e-4 || v_len(elbow_disp) > 1e-4 {
+                    let cand_target = v_add(safe_hand_target, hand_adj);
                     if v_len(v_sub(cand_target, shoulder_pos)) >= 0.14 {
                         let (ep2, hs2, pn2) =
-                            solve_two_bone_ik(shoulder_pos, cand_target, pole_hint, l1, l2);
+                            solve_two_bone_ik(shoulder_pos, cand_target, pole_adj, l1, l2);
                         if v_dot(pn2, plane_n) >= 0.96 {
                             elbow_pos = ep2;
                             hand_solved = hs2;
@@ -2868,15 +3042,68 @@ mod tests {
                 face: [5000; crate::vam_parser::NUM_FACE_CHANNELS],
             }],
             partner: None,
+            audio_events: alloc::vec::Vec::new(),
+            moan_events: alloc::vec::Vec::new(),
         };
         let sf = clip.sample(0.0, Some(true));
-        let p_norm = solve_vam_frame_opts(&clip, &sf, &rig, RootMotionMode::InPlace, true, None, 0.0, None, true, 0.015, false);
-        let p_oral = solve_vam_frame_opts(&clip, &sf, &rig, RootMotionMode::InPlace, true, None, 0.0, None, true, 0.015, true);
+        let p_norm = solve_vam_frame_opts(&clip, &sf, &rig, RootMotionMode::InPlace, true, None, 0.0, None, true, 0.015, None, false);
+        let p_oral = solve_vam_frame_opts(&clip, &sf, &rig, RootMotionMode::InPlace, true, None, 0.0, None, true, 0.015, None, true);
         assert!(p_norm.face_active && p_oral.face_active);
         assert_ne!(p_norm.face_writes[0].id, 0);
         assert_eq!(p_oral.face_writes[0].id, 0, "jaw must yield during live oral");
         assert_eq!(p_oral.face_writes[11].id, 0, "lip funnel must yield during live oral");
         assert_ne!(p_oral.face_writes[1].id, 0, "eyelids must stay active during live oral");
         assert_ne!(p_oral.face_writes[5].id, 0, "brows must stay active during live oral");
+    }
+
+    #[test]
+    fn partner_body_and_riding_thigh_clearance_keep_hands_and_knees_outside_partner() {
+        let rig_a = gta6_waist_origin_rig();
+        let rig_b = gta6_waist_origin_rig();
+        // Partner B positioned directly in front (+Y = 0.24 m), facing back toward Actor A (180 deg).
+        let mut posed_b = [[0.0f32; 3]; NUM_BODY_BONES];
+        posed_b.copy_from_slice(&rig_b.bind_pos[..NUM_BODY_BONES]);
+        let wd_b = [Quat::IDENTITY; NUM_CANON_BONES];
+        let caps_b = build_self_body_colliders(&rig_b, &posed_b, &wd_b);
+        let partner = transform_colliders_to_self(&caps_b, core::f32::consts::PI, [0.0, 0.24, 0.0]);
+
+        // 1. Hand reaching directly into Partner B's ribcage center (`y = 0.24 m`) MUST push cleanly
+        //    back toward Actor A (`y < 0.24 - ribcage_r`)!
+        let p_chest = partner.capsules[0].a;
+        let hand_inside = [p_chest[0], p_chest[1] - 0.01, p_chest[2]];
+        let pushed_h = push_point_outside_capsules(hand_inside, &partner.capsules, 0.024, [0.0, -1.0, 0.0], 0.22);
+        assert!(
+            pushed_h[1] < p_chest[1] - partner.capsules[0].radius,
+            "hand inside partner chest must exit toward self: pushed_y={:.3} vs chest_y={:.3} r={:.3}",
+            pushed_h[1],
+            p_chest[1],
+            partner.capsules[0].radius
+        );
+
+        // 2. Riding cowgirl: Actor A's knees/thighs overlapping Partner B's pelvis (`caps[4]`) MUST
+        //    be abducted laterally outward (wider knee X spread with partner colliders than without)!
+        let json = br#"{"Animation":{"Clips":[{"AnimationName":"Ride","AnimationLength":"0.5","Loop":"0","Controllers":[
+            {"Controller":"hipControl","X":[{"t":"0","v":"0","c":"2"}],"Y":[{"t":"0","v":"0.86","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"chestControl","X":[{"t":"0","v":"0","c":"2"}],"Y":[{"t":"0","v":"1.12","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"lFootControl","X":[{"t":"0","v":"-0.08","c":"2"}],"Y":[{"t":"0","v":"0.05","c":"2"}],"Z":[{"t":"0","v":"0.08","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"rFootControl","X":[{"t":"0","v":"0.08","c":"2"}],"Y":[{"t":"0","v":"0.05","c":"2"}],"Z":[{"t":"0","v":"0.08","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"lKneeControl","X":[{"t":"0","v":"-0.09","c":"2"}],"Y":[{"t":"0","v":"0.52","c":"2"}],"Z":[{"t":"0","v":"0.22","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"rKneeControl","X":[{"t":"0","v":"0.09","c":"2"}],"Y":[{"t":"0","v":"0.52","c":"2"}],"Z":[{"t":"0","v":"0.22","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]}
+        ]}]}}"#;
+        let arch = parse_vam_scene_json(json, "Ride", 0, 0).expect("parse ride");
+        let clip = &arch.clips[0];
+        let sf = clip.sample(0.0, None);
+        // Place partner pelvis right at Actor A's knees (`y = +0.20, z = -0.35`)
+        let partner_ride = transform_colliders_to_self(&caps_b, core::f32::consts::PI, [0.0, 0.20, -0.35]);
+        let p_no = solve_vam_frame_opts(clip, &sf, &rig_a, RootMotionMode::Full, false, None, 0.0, Some(1.0), true, 0.015, None, false);
+        let p_yes = solve_vam_frame_opts(clip, &sf, &rig_a, RootMotionMode::Full, false, None, 0.0, Some(1.0), true, 0.015, Some(&partner_ride), false);
+
+        let thigh_off_r = v_sub(rig_a.bind_pos[B_R_CALF], rig_a.bind_pos[B_R_THIGH]);
+        let r_knee_no = p_no.world_delta[B_R_THIGH].rotate(thigh_off_r)[0];
+        let r_knee_yes = p_yes.world_delta[B_R_THIGH].rotate(thigh_off_r)[0];
+        assert!(
+            r_knee_yes > r_knee_no + 0.015,
+            "riding thigh clearance must abduct right knee outward around partner hips: no={r_knee_no:.3} yes={r_knee_yes:.3}"
+        );
     }
 }

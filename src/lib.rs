@@ -14,6 +14,7 @@ mod fs_scan;
 mod ik_solver;
 mod math3d;
 mod rage_anim;
+mod vam_audio;
 mod vam_parser;
 
 use alloc::format;
@@ -81,6 +82,9 @@ const HEIGHT_PRESETS: &[f32] = &[-0.16, -0.12, -0.08, -0.04, -0.02, 0.00, 0.02, 
 const DEFAULT_HEIGHT_IDX: usize = 5; // 0.00 m
 const HAND_MARGIN_PRESETS_MM: &[i32] = &[0, 10, 15, 25, 35, 50];
 const DEFAULT_HAND_MARGIN_IDX: usize = 2; // +1.5 cm
+const VOLUME_PRESETS_PCT: &[u32] = &[0, 20, 40, 60, 70, 85, 100];
+const DEFAULT_MUSIC_VOL_IDX: usize = 4; // 70%
+const DEFAULT_VOICE_VOL_IDX: usize = 5; // 85%
 
 // Persistent store keys
 const K_PLAYBACK_MODE: &str = "vam_anim.playback_mode";
@@ -95,7 +99,12 @@ const K_SPEED_IDX: &str = "vam_anim.speed_idx";
 const K_ROOT_MOTION: &str = "vam_anim.root_motion";
 const K_FACIAL: &str = "vam_anim.facial";
 const K_HAND_CLEARANCE: &str = "vam_anim.hand_clearance";
+const K_PARTNER_CLEARANCE: &str = "vam_anim.partner_clearance";
 const K_HAND_MARGIN_IDX: &str = "vam_anim.hand_margin_idx";
+const K_MUSIC_ENABLED: &str = "vam_anim.music_enabled";
+const K_MUSIC_VOL_IDX: &str = "vam_anim.music_vol_idx";
+const K_VOICE_ENABLED: &str = "vam_anim.voice_enabled";
+const K_VOICE_VOL_IDX: &str = "vam_anim.voice_vol_idx";
 const K_CANCEL_MOVE: &str = "vam_anim.cancel_move";
 
 // Menu page IDs
@@ -117,10 +126,15 @@ const ROW_SPEED: usize = 9;
 const ROW_ROOT_MOTION: usize = 10;
 const ROW_FACIAL: usize = 11;
 const ROW_HAND_CLEARANCE: usize = 12;
-const ROW_HAND_MARGIN: usize = 13;
-const ROW_CANCEL_MOVE: usize = 14;
-const ROW_RESCAN: usize = 15;
-const ROW_DIAGNOSTICS: usize = 16;
+const ROW_PARTNER_CLEARANCE: usize = 13;
+const ROW_HAND_MARGIN: usize = 14;
+const ROW_MUSIC_ENABLED: usize = 15;
+const ROW_MUSIC_VOL: usize = 16;
+const ROW_VOICE_ENABLED: usize = 17;
+const ROW_VOICE_VOL: usize = 18;
+const ROW_CANCEL_MOVE: usize = 19;
+const ROW_RESCAN: usize = 20;
+const ROW_DIAGNOSTICS: usize = 21;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackMode {
@@ -248,6 +262,37 @@ pub fn wrap_angle_rad(mut a: f32) -> f32 {
         a += TAU;
     }
     a
+}
+
+/// Computes the exact `(p1 - p0)` vector in Actor 0's local frame (including spacing nudge and
+/// signed `partner_z_offset`) for cross-slot paired body-surface collider transformation!
+pub fn compute_effective_rel_a_to_b(
+    rel_pos_r: [f32; 3],
+    spacing_nudge_m: f32,
+    partner_z_offset: f32,
+    swap_roles: bool,
+) -> [f32; 3] {
+    let rx = if rel_pos_r[0].is_finite() { rel_pos_r[0] } else { 0.0 };
+    let ry = if rel_pos_r[1].is_finite() { rel_pos_r[1] } else { 0.0 };
+    let dist = sqrt_f32(rx * rx + ry * ry);
+    let nudge = if spacing_nudge_m.is_finite() {
+        spacing_nudge_m.clamp(-0.50, 0.50)
+    } else {
+        0.0
+    };
+    let (eff_rx, eff_ry) = if dist > 1e-3 {
+        let new_dist = (dist + nudge).max(0.05_f32.min(dist));
+        let s = new_dist / dist;
+        (rx * s, ry * s)
+    } else {
+        (0.0, nudge)
+    };
+    let z = if partner_z_offset.is_finite() {
+        if swap_roles { -partner_z_offset } else { partner_z_offset }
+    } else {
+        0.0
+    };
+    [eff_rx, eff_ry, z]
 }
 
 /// Computes synchronized world-space placement `(actor0_pos, actor0_hdg_rad, actor1_pos, actor1_hdg_rad)`
@@ -578,10 +623,17 @@ pub fn classify_live_paired_contact(
     let d_head = female_head_r.map(|h| dist3(h, male_groin)).unwrap_or(f32::MAX);
     let d_hip = dist3(female_hip_r, male_pel);
 
-    let oral_thresh = if prev_mode == 2 { 0.62 } else { 0.45 };
+    let oral_thresh = if prev_mode == 2 {
+        0.62
+    } else if prev_mode == 3 {
+        0.36
+    } else {
+        0.45
+    };
+    let oral_margin = if prev_mode == 3 { 0.14 } else { 0.04 };
     let vag_thresh = if prev_mode == 3 { 0.58 } else { 0.43 };
 
-    if d_head < oral_thresh && d_head + 0.04 < d_hip {
+    if d_head < oral_thresh && d_head + oral_margin < d_hip {
         return (2, 1);
     }
     if d_hip < vag_thresh {
@@ -833,7 +885,12 @@ struct ModState {
     root_motion: RootMotionMode,
     facial_enabled: bool,
     hand_clearance: bool,
+    partner_clearance: bool,
     hand_margin_idx: usize,
+    music_enabled: bool,
+    music_vol_idx: usize,
+    voice_enabled: bool,
+    voice_vol_idx: usize,
     cancel_on_move: bool,
     blend_ms: u32,
     tick_task: Option<TaskId>,
@@ -866,7 +923,12 @@ impl Default for ModState {
             root_motion: RootMotionMode::InPlace,
             facial_enabled: true,
             hand_clearance: true,
+            partner_clearance: true,
             hand_margin_idx: DEFAULT_HAND_MARGIN_IDX,
+            music_enabled: true,
+            music_vol_idx: DEFAULT_MUSIC_VOL_IDX,
+            voice_enabled: true,
+            voice_vol_idx: DEFAULT_VOICE_VOL_IDX,
             cancel_on_move: true,
             blend_ms: DEFAULT_BLEND_MS,
             tick_task: None,
@@ -900,6 +962,16 @@ impl ModState {
     #[inline]
     fn hand_margin_mm(&self) -> i32 {
         HAND_MARGIN_PRESETS_MM[self.hand_margin_idx.min(HAND_MARGIN_PRESETS_MM.len() - 1)]
+    }
+
+    #[inline]
+    fn music_vol_pct(&self) -> u32 {
+        VOLUME_PRESETS_PCT[self.music_vol_idx.min(VOLUME_PRESETS_PCT.len() - 1)]
+    }
+
+    #[inline]
+    fn voice_vol_pct(&self) -> u32 {
+        VOLUME_PRESETS_PCT[self.voice_vol_idx.min(VOLUME_PRESETS_PCT.len() - 1)]
     }
 
     fn total_loaded_clips(&self) -> usize {
@@ -1051,8 +1123,9 @@ fn format_diag_description(
         ),
         _ => String::from("None"),
     };
+    let (aud_trks, aud_voices) = vam_audio::diagnostics_summary();
     format!(
-        "Hook={} Slots={}/2 (pose={}/{} upd={} hair={}/{} face={}/{} descs={}) | Clip={} | FaceDOFs={}/21 written={}",
+        "Hook={} Slots={}/2 (pose={}/{} upd={} hair={}/{} face={}/{} descs={}) | Clip={} | FaceDOFs={}/21 written={} | Audio={aud_trks}trk Voices={aud_voices}",
         rage_anim::hook_state().label(),
         d.active_slots,
         if d.pose_hooked { "ON" } else { "OFF" },
@@ -1149,6 +1222,9 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
     if let Some(b) = cfg.get_bool("default_hand_clearance") {
         st.hand_clearance = b;
     }
+    if let Some(b) = cfg.get_bool("default_partner_clearance") {
+        st.partner_clearance = b;
+    }
     if let Some(hm_cm) = cfg.get_f32("default_hand_margin_cm") {
         let target_mm = (hm_cm * 10.0) as i32;
         let mut best_i = DEFAULT_HAND_MARGIN_IDX;
@@ -1161,6 +1237,38 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
             }
         }
         st.hand_margin_idx = best_i;
+    }
+    if let Some(b) = cfg.get_bool("default_music_enabled") {
+        st.music_enabled = b;
+    }
+    if let Some(mv) = cfg.get_i64("default_music_volume") {
+        let target = mv.clamp(0, 100) as i32;
+        let mut best_i = DEFAULT_MUSIC_VOL_IDX;
+        let mut best_d = i32::MAX;
+        for (i, &v) in VOLUME_PRESETS_PCT.iter().enumerate() {
+            let d = (v as i32 - target).abs();
+            if d < best_d {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        st.music_vol_idx = best_i;
+    }
+    if let Some(b) = cfg.get_bool("default_voice_enabled") {
+        st.voice_enabled = b;
+    }
+    if let Some(vv) = cfg.get_i64("default_voice_volume") {
+        let target = vv.clamp(0, 100) as i32;
+        let mut best_i = DEFAULT_VOICE_VOL_IDX;
+        let mut best_d = i32::MAX;
+        for (i, &v) in VOLUME_PRESETS_PCT.iter().enumerate() {
+            let d = (v as i32 - target).abs();
+            if d < best_d {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        st.voice_vol_idx = best_i;
     }
     if let Some(b) = cfg.get_bool("default_cancel_on_move") {
         st.cancel_on_move = b;
@@ -1214,16 +1322,40 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
     if let Some(b) = store.get_bool(K_HAND_CLEARANCE) {
         st.hand_clearance = b;
     }
+    if let Some(b) = store.get_bool(K_PARTNER_CLEARANCE) {
+        st.partner_clearance = b;
+    }
     if let Some(idx) = store.get_i64(K_HAND_MARGIN_IDX) {
         if idx >= 0 && (idx as usize) < HAND_MARGIN_PRESETS_MM.len() {
             st.hand_margin_idx = idx as usize;
+        }
+    }
+    if let Some(b) = store.get_bool(K_MUSIC_ENABLED) {
+        st.music_enabled = b;
+    }
+    if let Some(idx) = store.get_i64(K_MUSIC_VOL_IDX) {
+        if idx >= 0 && (idx as usize) < VOLUME_PRESETS_PCT.len() {
+            st.music_vol_idx = idx as usize;
+        }
+    }
+    if let Some(b) = store.get_bool(K_VOICE_ENABLED) {
+        st.voice_enabled = b;
+    }
+    if let Some(idx) = store.get_i64(K_VOICE_VOL_IDX) {
+        if idx >= 0 && (idx as usize) < VOLUME_PRESETS_PCT.len() {
+            st.voice_vol_idx = idx as usize;
         }
     }
     if let Some(b) = store.get_bool(K_CANCEL_MOVE) {
         st.cancel_on_move = b;
     }
     rage_anim::set_hand_clearance(st.hand_clearance);
+    rage_anim::set_partner_clearance(st.partner_clearance);
     rage_anim::set_hand_margin_mm(st.hand_margin_mm());
+    vam_audio::set_music_enabled(st.music_enabled);
+    vam_audio::set_music_volume_pct(st.music_vol_pct());
+    vam_audio::set_voice_enabled(st.voice_enabled);
+    vam_audio::set_voice_volume_pct(st.voice_vol_pct());
 }
 
 #[cfg(not(test))]
@@ -1393,6 +1525,7 @@ fn emit_vam_scene_inactive(g: &Game<'_>, st: &mut ModState, force: bool) {
 #[cfg(not(test))]
 fn stop_playback_now(g: &Game<'_>, st: &mut ModState) {
     unlock_playback_peds(st);
+    vam_audio::stop_all();
     rage_anim::set_oral_face_suppression(false);
     rage_anim::clear_pose();
     st.playback = None;
@@ -1415,6 +1548,7 @@ fn player_wants_cancel(g: &Game<'_>) -> bool {
 fn begin_blend_out(g: &Game<'_>, st: &mut ModState, now_ms: u64) {
     let bms = st.blend_ms;
     unlock_playback_peds(st);
+    vam_audio::stop_all();
     rage_anim::set_oral_face_suppression(false);
     emit_vam_scene_inactive(g, st, false);
     if let Some(pb) = st.playback.as_mut() {
@@ -1444,6 +1578,7 @@ fn sync_live_render_options(g: &Game<'_>, st: &ModState) {
             eff_rm,
             st.facial_enabled,
         );
+        vam_audio::set_playback_speed(st.speed());
     }
 }
 
@@ -1458,6 +1593,9 @@ fn apply_live_partner_offset(g: &Game<'_>, st: &mut ModState) {
         return;
     }
     pb.partner_z_offset = h_off;
+    let eff_rel =
+        compute_effective_rel_a_to_b(pb.partner_rel_pos_r, sp_m, pb.partner_z_offset, pb.swap_roles);
+    rage_anim::set_paired_partner_xform(eff_rel, pb.partner_rel_yaw_rad);
     let (p0, h0, p1, h1) = compute_paired_world_placement(
         pb.anchor_pos,
         pb.anchor_heading_rad,
@@ -1513,6 +1651,12 @@ fn start_clip_playback(
         scene_title,
         clip_label,
         clip_clone,
+        source_path,
+        roots_clone,
+        url_audio_clips,
+        vammoan_cfg,
+        audio_events,
+        moan_events,
         loop_anim,
         speed,
         root_motion,
@@ -1520,6 +1664,12 @@ fn start_clip_playback(
         blend_ms,
     ) = {
         let mut st = state.borrow_mut();
+        let source_path = st
+            .sources
+            .get(source_idx)
+            .map(|s| s.file.path.clone())
+            .unwrap_or_default();
+        let roots_clone = st.roots.clone();
         let arch = match st.ensure_source_loaded(source_idx) {
             Ok(a) => a,
             Err(e) => {
@@ -1529,6 +1679,8 @@ fn start_clip_playback(
             }
         };
         let scene_title = arch.scene_title.clone();
+        let url_audio_clips = arch.url_audio_clips.clone();
+        let vammoan_cfg = arch.vammoan.clone();
         let Some(cl) = arch.clips.get(clip_idx) else {
             return Ok(());
         };
@@ -1538,6 +1690,8 @@ fn start_clip_playback(
             format!("{} / {}", cl.segment, cl.name)
         };
         let clip_clone = cl.clone();
+        let audio_events = cl.audio_events.clone();
+        let moan_events = cl.moan_events.clone();
         (
             st.playback_mode,
             st.target_mode,
@@ -1549,6 +1703,12 @@ fn start_clip_playback(
             scene_title,
             lbl,
             clip_clone,
+            source_path,
+            roots_clone,
+            url_audio_clips,
+            vammoan_cfg,
+            audio_events,
+            moan_events,
             st.loop_anim,
             st.speed(),
             st.root_motion,
@@ -1655,6 +1815,8 @@ fn start_clip_playback(
         rage_anim::clear_pose();
         rage_anim::commit_slot_bind_rig(0, cache_a, root_a);
         rage_anim::commit_slot_bind_rig(1, cache_b, root_b);
+        let eff_rel = compute_effective_rel_a_to_b(rel_pos_r, spacing_m, partner_z_offset, swap_roles);
+        rage_anim::set_paired_partner_xform(eff_rel, rel_yaw_rad);
 
         let now_us = monotonic_now_us(g);
         let addr_a = ped_a.address();
@@ -1736,6 +1898,15 @@ fn start_clip_playback(
                 &stage_name,
             );
         }
+        vam_audio::start_clip_audio(
+            &source_path,
+            &roots_clone,
+            &url_audio_clips,
+            &vammoan_cfg,
+            &audio_events,
+            &moan_events,
+            speed,
+        );
 
         ensure_tick_running(g, state);
         viper::log!(
@@ -1845,6 +2016,15 @@ fn start_clip_playback(
             &stage_name,
         );
     }
+    vam_audio::start_clip_audio(
+        &source_path,
+        &roots_clone,
+        &url_audio_clips,
+        &vammoan_cfg,
+        &audio_events,
+        &moan_events,
+        speed,
+    );
 
     ensure_tick_running(g, state);
     viper::log!(
@@ -2230,6 +2410,16 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             }
         }
 
+        // Sync scene music/SFX & VAMMoan voice triggers to live clip time!
+        if phase == PlayPhase::Active {
+            let (cm, or) = st
+                .playback
+                .as_ref()
+                .map(|p| (p.bus_contact_mode, p.bus_oral_role))
+                .unwrap_or((0, 0));
+            vam_audio::tick_sync(clip_time, now_ms, paired_active, cm, or);
+        }
+
         // End-of-clip smooth blend-out when non-looping.
         if !loop_anim && phase == PlayPhase::Active && clip_time >= clip_dur {
             viper::log!("vam-anim: blending out (clip finished)");
@@ -2342,10 +2532,22 @@ impl VamAnimMenu {
             Row::toggle("Facial Expressions", st.facial_enabled)
                 .description("Drive GTA VI native FaceEngine channels (eyelids, jaw, brows, lips) from VaM Face layers."),
             Row::toggle("Body Hand Clearance", st.hand_clearance)
-                .description("Keeps wrists, palms & forearms clear of breasts, belly, glutes/butt, hips, thighs & head — auto-fitted to live Model Replacement VaM/CBBE body meshes!"),
+                .description("Keeps wrists, palms, forearms & elbows clear of self breasts, belly, glutes/butt, hips, thighs & head — auto-fitted to live Model Replacement VaM/CBBE meshes!"),
+            Row::toggle("Partner Body Clearance", st.partner_clearance)
+                .description("Paired mode: keeps BOTH actors' hands/forearms outside each other's bodies and gently keeps riding knees/thighs outside partner's hips!"),
             Row::action("Hand Clearance Margin")
                 .detail(hand_margin_str)
                 .description("Extra body-surface clearance padding (+0.0 cm to +5.0 cm) for curvier VaM/CBBE presets. Updates live during playback!"),
+            Row::toggle("Scene Audio (Music)", st.music_enabled)
+                .description("Plays VaM scene music, drums & SFX triggers (.ogg/.mp3/.wav inside .var packages or Custom/Sounds/) synced to the animation timeline!"),
+            Row::action("Music Volume")
+                .detail(format!("{}%", st.music_vol_pct()))
+                .description("Cycle scene music & SFX volume (0% to 100%). Updates live during playback!"),
+            Row::toggle("VAMMoan Voices", st.voice_enabled)
+                .description("Plays VAMMoan timeline & arousal voice/squish clips from mods\\vam_anims\\voices\\ (or dropped voice .var packs)."),
+            Row::action("Voice Volume")
+                .detail(format!("{}%", st.voice_vol_pct()))
+                .description("Cycle VAMMoan voice & squish volume (0% to 100%). Updates live during playback!"),
             Row::toggle("Cancel on Move", st.cancel_on_move)
                 .description("Automatically blend out and unlock peds when pressing WASD, moving the stick, jumping, aiming, or entering a vehicle."),
             Row::action("Rescan mods\\vam_anims\\")
@@ -2532,6 +2734,27 @@ impl MenuHandler for VamAnimMenu {
                                 .set(K_HAND_CLEARANCE, if on { "true" } else { "false" });
                             rage_anim::set_hand_clearance(on);
                         }
+                        ROW_PARTNER_CLEARANCE => {
+                            st.partner_clearance = on;
+                            let _ = g
+                                .store()
+                                .set(K_PARTNER_CLEARANCE, if on { "true" } else { "false" });
+                            rage_anim::set_partner_clearance(on);
+                        }
+                        ROW_MUSIC_ENABLED => {
+                            st.music_enabled = on;
+                            let _ = g
+                                .store()
+                                .set(K_MUSIC_ENABLED, if on { "true" } else { "false" });
+                            vam_audio::set_music_enabled(on);
+                        }
+                        ROW_VOICE_ENABLED => {
+                            st.voice_enabled = on;
+                            let _ = g
+                                .store()
+                                .set(K_VOICE_ENABLED, if on { "true" } else { "false" });
+                            vam_audio::set_voice_enabled(on);
+                        }
                         ROW_CANCEL_MOVE => {
                             st.cancel_on_move = on;
                             let _ = g.store().set(K_CANCEL_MOVE, if on { "true" } else { "false" });
@@ -2686,12 +2909,41 @@ impl MenuHandler for VamAnimMenu {
                         p.set_rows(self.build_main_rows());
                     }
                 }
+                ROW_MUSIC_VOL => {
+                    let (idx, pct) = {
+                        let mut st = self.state.borrow_mut();
+                        st.music_vol_idx = (st.music_vol_idx + 1) % VOLUME_PRESETS_PCT.len();
+                        let pct = st.music_vol_pct();
+                        vam_audio::set_music_volume_pct(pct);
+                        (st.music_vol_idx, pct)
+                    };
+                    let _ = g.store().set(K_MUSIC_VOL_IDX, idx);
+                    let _ = g.notify(&format!("Music Volume: {pct}%"));
+                    if let Some(p) = menu.page_mut() {
+                        p.set_rows(self.build_main_rows());
+                    }
+                }
+                ROW_VOICE_VOL => {
+                    let (idx, pct) = {
+                        let mut st = self.state.borrow_mut();
+                        st.voice_vol_idx = (st.voice_vol_idx + 1) % VOLUME_PRESETS_PCT.len();
+                        let pct = st.voice_vol_pct();
+                        vam_audio::set_voice_volume_pct(pct);
+                        (st.voice_vol_idx, pct)
+                    };
+                    let _ = g.store().set(K_VOICE_VOL_IDX, idx);
+                    let _ = g.notify(&format!("Voice Volume: {pct}%"));
+                    if let Some(p) = menu.page_mut() {
+                        p.set_rows(self.build_main_rows());
+                    }
+                }
                 ROW_RESCAN => {
-                    let count = {
+                    let (count, roots) = {
                         let mut st = self.state.borrow_mut();
                         st.rescan();
-                        st.sources.len()
+                        (st.sources.len(), st.roots.clone())
                     };
+                    vam_audio::rescan_voices(&roots);
                     let _ = g.notify(&format!("Found {count} VaM animation file(s)."));
                     if let Some(p) = menu.page_mut() {
                         p.set_rows(self.build_main_rows());
@@ -2868,6 +3120,7 @@ fn register(m: &mut Mod) {
                 let _ = g.cancel(id);
             }
             stop_playback_now(g, &mut s);
+            vam_audio::shutdown();
             emit_vam_scene_inactive(g, &mut s, true);
             rage_anim::uninstall_hooks();
             viper::log!("vam-anim: unloaded cleanly");
@@ -3100,6 +3353,11 @@ mod tests {
         // Once in Vaginal (3), bouncing up to 0.50 m stays locked in Vaginal (3, 0)!
         assert_eq!(
             classify_live_paired_contact(3, 1, 0, [0.0, -0.15, 0.98], Some([0.0, -0.12, 1.50]), male_hip, male_fwd),
+            (3, 0)
+        );
+        // Cowgirl forward lean (prev_mode=3, d_hip=0.35 m, d_head=0.29 m) MUST NOT flicker into Oral!
+        assert_eq!(
+            classify_live_paired_contact(3, 1, 0, [0.0, -0.15, 0.84], Some([0.0, -0.18, 0.83]), male_hip, male_fwd),
             (3, 0)
         );
         // Pulling back past 0.62 m exits cleanly back to Foreplay (1, 0)

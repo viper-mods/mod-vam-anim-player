@@ -258,6 +258,69 @@ mod imp {
 
 pub use imp::{read_file_bytes, search_roots, write_file_bytes};
 
+/// Recursively scans `dir` (up to `max_depth`) for `.ogg`, `.mp3`, `.wav` audio files.
+pub fn scan_audio_files_recursive(dir: &str, max_depth: usize, out: &mut Vec<ScannedFile>) {
+    let Some(entries) = imp::list_dir(dir) else {
+        return;
+    };
+    let base = dir.trim_end_matches(['\\', '/']);
+    for e in entries {
+        if out.len() >= 1024 {
+            return;
+        }
+        let full = format!("{base}\\{}", e.name);
+        if e.is_dir {
+            if max_depth > 0 {
+                scan_audio_files_recursive(&full, max_depth - 1, out);
+            }
+            continue;
+        }
+        let (stem, ext) = split_stem_ext(&e.name);
+        if matches!(ext.as_str(), "ogg" | "mp3" | "wav") {
+            out.push(ScannedFile {
+                path: full,
+                file_name: e.name.clone(),
+                stem: String::from(stem),
+                ext,
+                size: e.size,
+                modified: e.modified,
+            });
+        }
+    }
+}
+
+/// Scans `dir` (up to `max_depth`) for `.var` archive files (used to locate sibling audio &
+/// VAMMoan dependency `.var` packages).
+pub fn scan_var_files_recursive(dir: &str, max_depth: usize, out: &mut Vec<ScannedFile>) {
+    let Some(entries) = imp::list_dir(dir) else {
+        return;
+    };
+    let base = dir.trim_end_matches(['\\', '/']);
+    for e in entries {
+        if out.len() >= 256 {
+            return;
+        }
+        let full = format!("{base}\\{}", e.name);
+        if e.is_dir {
+            if max_depth > 0 {
+                scan_var_files_recursive(&full, max_depth - 1, out);
+            }
+            continue;
+        }
+        let (stem, ext) = split_stem_ext(&e.name);
+        if ext == "var" {
+            out.push(ScannedFile {
+                path: full,
+                file_name: e.name.clone(),
+                stem: String::from(stem),
+                ext,
+                size: e.size,
+                modified: e.modified,
+            });
+        }
+    }
+}
+
 /// Recursively scans `dir` (up to `max_depth`) for `.var`, `.json`, and `.vama` files.
 pub fn scan_dir_recursive(dir: &str, max_depth: usize, out: &mut Vec<ScannedFile>) {
     let Some(entries) = imp::list_dir(dir) else {

@@ -19,7 +19,7 @@ use crate::math3d::{
 
 /// Binary `.vama` magic and format version.
 pub const VAMA_MAGIC: [u8; 4] = *b"VAMA";
-pub const VAMA_VERSION: u32 = 5;
+pub const VAMA_VERSION: u32 = 6;
 
 /// Default uniform bake sample rate (Hz) for `.vama` clips.
 pub const BAKE_FPS: f32 = 30.0;
@@ -162,6 +162,132 @@ pub struct VamaPartnerClip {
     pub clip: Box<VamaClip>,
 }
 
+/// One VaM `CoreControl -> URLAudioClipManager` entry mapping clip display name -> package URL
+/// (e.g. `"CMC012R P1.ogg"` -> `"SELF:/Custom/Sounds/CuddleMocap/CMC012R P1.ogg"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UrlAudioClip {
+    pub display_name: String,
+    pub url: String,
+}
+
+/// Parsed scene-level `VAMMoan` plugin configuration (`plugin#*_VAMMoan*`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VamMoanConfig {
+    pub present: bool,
+    pub voice: String,
+    pub pitch: f32,
+    pub squishes_enabled: bool,
+}
+
+impl Default for VamMoanConfig {
+    fn default() -> Self {
+        Self {
+            present: false,
+            voice: String::new(),
+            pitch: 1.0,
+            squishes_enabled: false,
+        }
+    }
+}
+
+/// Action kind for a `VamTimeline` `AudioSource` trigger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AudioTriggerKind {
+    PlayNow = 0,
+    PlayNowLoop = 1,
+    Stop = 2,
+}
+
+impl AudioTriggerKind {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::PlayNowLoop,
+            2 => Self::Stop,
+            _ => Self::PlayNow,
+        }
+    }
+}
+
+/// One timed `AudioSource` event parsed from a clip's `VamTimeline` `Triggers[]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioTriggerEvent {
+    pub start_sec: f32,
+    pub end_sec: f32,
+    pub kind: AudioTriggerKind,
+    pub receiver_atom: String,
+    pub clip_name: String,
+}
+
+/// Canonical `VAMMoan` (v1 & v2) voice state triggered by `VamTimeline` or live Paired contact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MoanState {
+    Disabled = 0,
+    Breathing = 1,
+    Kissing = 2,
+    Blowjob = 3,
+    Intensity0 = 4,
+    Intensity1 = 5,
+    Intensity2 = 6,
+    Intensity3 = 7,
+    Intensity4 = 8,
+    Orgasm = 9,
+}
+
+impl MoanState {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Disabled),
+            1 => Some(Self::Breathing),
+            2 => Some(Self::Kissing),
+            3 => Some(Self::Blowjob),
+            4 => Some(Self::Intensity0),
+            5 => Some(Self::Intensity1),
+            6 => Some(Self::Intensity2),
+            7 => Some(Self::Intensity3),
+            8 => Some(Self::Intensity4),
+            9 => Some(Self::Orgasm),
+            _ => None,
+        }
+    }
+
+    pub fn from_vammoan_target(target: &str) -> Option<Self> {
+        let l = target.trim().to_ascii_lowercase();
+        if l.contains("disabled") || l.contains("disable") || l == "off" || l == "stop" {
+            Some(Self::Disabled)
+        } else if l.contains("orgasm") || l.contains("climax") {
+            Some(Self::Orgasm)
+        } else if l.contains("blowjob") || l.contains("oral") || l.contains("bj") {
+            Some(Self::Blowjob)
+        } else if l.contains("kiss") {
+            Some(Self::Kissing)
+        } else if l.contains("breath") {
+            Some(Self::Breathing)
+        } else if l.contains("intensity 4") || l.contains("intensity4") {
+            Some(Self::Intensity4)
+        } else if l.contains("intensity 3") || l.contains("intensity3") {
+            Some(Self::Intensity3)
+        } else if l.contains("intensity 2") || l.contains("intensity2") {
+            Some(Self::Intensity2)
+        } else if l.contains("intensity 1") || l.contains("intensity1") {
+            Some(Self::Intensity1)
+        } else if l.contains("intensity 0") || l.contains("intensity0") {
+            Some(Self::Intensity0)
+        } else {
+            None
+        }
+    }
+}
+
+/// One timed `VAMMoan` trigger event inside a clip's `VamTimeline` `Triggers[]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MoanTriggerEvent {
+    pub time_sec: f32,
+    pub state: Option<MoanState>,
+    pub set_squishes: Option<bool>,
+}
+
 /// One ready-to-play VaM animation clip (either freshly parsed or loaded from `.vama`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct VamaClip {
@@ -185,6 +311,10 @@ pub struct VamaClip {
     pub frames: Vec<VamaFrame>,
     /// Optional synchronized second `Person` actor detected in the same VaM scene.
     pub partner: Option<VamaPartnerClip>,
+    /// Timed `AudioSource` playback triggers (`PlayNow` / `PlayNowLoop` / `Stop`).
+    pub audio_events: Vec<AudioTriggerEvent>,
+    /// Timed `VAMMoan` voice/intensity/squish triggers.
+    pub moan_events: Vec<MoanTriggerEvent>,
 }
 
 impl VamaClip {
@@ -292,6 +422,10 @@ pub struct VamaArchive {
     pub source_size: u64,
     pub source_mtime: u64,
     pub clips: Vec<VamaClip>,
+    /// Scene `URLAudioClipManager` clip URL mappings (`displayName -> SELF:/... or Pkg:/...`).
+    pub url_audio_clips: Vec<UrlAudioClip>,
+    /// Scene-level `VAMMoan` plugin defaults (if present).
+    pub vammoan: VamMoanConfig,
 }
 
 // =================================================================================================
@@ -406,6 +540,28 @@ fn write_clip_v3(buf: &mut Vec<u8>, c: &VamaClip, allow_partner: bool) {
         buf.extend_from_slice(&p.rel_yaw_rad.to_le_bytes());
         write_clip_v3(buf, &p.clip, false);
     }
+
+    // VAMA v6: Audio & VAMMoan timeline triggers
+    let a_len = c.audio_events.len().min(512) as u16;
+    buf.extend_from_slice(&a_len.to_le_bytes());
+    for ev in c.audio_events.iter().take(a_len as usize) {
+        buf.extend_from_slice(&ev.start_sec.to_le_bytes());
+        buf.extend_from_slice(&ev.end_sec.to_le_bytes());
+        buf.push(ev.kind as u8);
+        push_str(buf, &ev.receiver_atom);
+        push_str(buf, &ev.clip_name);
+    }
+    let m_len = c.moan_events.len().min(1024) as u16;
+    buf.extend_from_slice(&m_len.to_le_bytes());
+    for ev in c.moan_events.iter().take(m_len as usize) {
+        buf.extend_from_slice(&ev.time_sec.to_le_bytes());
+        buf.push(ev.state.map(|s| s as u8).unwrap_or(0xFF));
+        buf.push(match ev.set_squishes {
+            None => 0xFF,
+            Some(false) => 0,
+            Some(true) => 1,
+        });
+    }
 }
 
 fn read_clip_v3(r: &mut Reader<'_>, allow_partner: bool) -> Result<VamaClip, String> {
@@ -480,6 +636,45 @@ fn read_clip_v3(r: &mut Reader<'_>, allow_partner: bool) -> Result<VamaClip, Str
         None
     };
 
+    let a_len = r.u16().ok_or_else(|| String::from("truncated audio_events len"))? as usize;
+    if a_len > 512 {
+        return Err(format!("excessive audio_events {a_len}"));
+    }
+    let mut audio_events = Vec::with_capacity(a_len);
+    for _ in 0..a_len {
+        let start_sec = r.f32().ok_or_else(|| String::from("truncated audio start"))?;
+        let end_sec = r.f32().ok_or_else(|| String::from("truncated audio end"))?;
+        let kind = AudioTriggerKind::from_u8(r.u8().ok_or_else(|| String::from("truncated audio kind"))?);
+        let receiver_atom = r.string().ok_or_else(|| String::from("truncated audio receiver"))?;
+        let clip_name = r.string().ok_or_else(|| String::from("truncated audio clip"))?;
+        audio_events.push(AudioTriggerEvent {
+            start_sec,
+            end_sec,
+            kind,
+            receiver_atom,
+            clip_name,
+        });
+    }
+    let m_len = r.u16().ok_or_else(|| String::from("truncated moan_events len"))? as usize;
+    if m_len > 1024 {
+        return Err(format!("excessive moan_events {m_len}"));
+    }
+    let mut moan_events = Vec::with_capacity(m_len);
+    for _ in 0..m_len {
+        let time_sec = r.f32().ok_or_else(|| String::from("truncated moan time"))?;
+        let st_b = r.u8().ok_or_else(|| String::from("truncated moan state"))?;
+        let sq_b = r.u8().ok_or_else(|| String::from("truncated moan squish"))?;
+        moan_events.push(MoanTriggerEvent {
+            time_sec,
+            state: MoanState::from_u8(st_b),
+            set_squishes: match sq_b {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            },
+        });
+    }
+
     Ok(VamaClip {
         name,
         segment,
@@ -495,6 +690,8 @@ fn read_clip_v3(r: &mut Reader<'_>, allow_partner: bool) -> Result<VamaClip, Str
         min_foot_z,
         frames,
         partner,
+        audio_events,
+        moan_events,
     })
 }
 
@@ -512,6 +709,18 @@ impl VamaArchive {
         for c in &self.clips {
             write_clip_v3(&mut buf, c, true);
         }
+
+        // VAMA v6 trailer: scene URLAudioClipManager + VAMMoan defaults
+        let u_len = self.url_audio_clips.len().min(256) as u16;
+        buf.extend_from_slice(&u_len.to_le_bytes());
+        for uc in self.url_audio_clips.iter().take(u_len as usize) {
+            push_str(&mut buf, &uc.display_name);
+            push_str(&mut buf, &uc.url);
+        }
+        buf.push(if self.vammoan.present { 1 } else { 0 });
+        push_str(&mut buf, &self.vammoan.voice);
+        buf.extend_from_slice(&self.vammoan.pitch.to_le_bytes());
+        buf.push(if self.vammoan.squishes_enabled { 1 } else { 0 });
         buf
     }
 
@@ -537,11 +746,34 @@ impl VamaArchive {
         for _ in 0..clip_count {
             clips.push(read_clip_v3(&mut r, true)?);
         }
+
+        let u_len = r.u16().ok_or_else(|| String::from("truncated url_audio len"))? as usize;
+        if u_len > 256 {
+            return Err(format!("excessive url_audio_clips {u_len}"));
+        }
+        let mut url_audio_clips = Vec::with_capacity(u_len);
+        for _ in 0..u_len {
+            let display_name = r.string().ok_or_else(|| String::from("truncated url displayName"))?;
+            let url = r.string().ok_or_else(|| String::from("truncated url"))?;
+            url_audio_clips.push(UrlAudioClip { display_name, url });
+        }
+        let vm_present = r.u8().ok_or_else(|| String::from("truncated vammoan present"))? != 0;
+        let vm_voice = r.string().ok_or_else(|| String::from("truncated vammoan voice"))?;
+        let vm_pitch = r.f32().ok_or_else(|| String::from("truncated vammoan pitch"))?;
+        let vm_squishes = r.u8().ok_or_else(|| String::from("truncated vammoan squishes"))? != 0;
+        let vammoan = VamMoanConfig {
+            present: vm_present,
+            voice: vm_voice,
+            pitch: if vm_pitch.is_finite() && vm_pitch > 0.2 { vm_pitch } else { 1.0 },
+            squishes_enabled: vm_squishes,
+        };
         Ok(Self {
             scene_title,
             source_size,
             source_mtime,
             clips,
+            url_audio_clips,
+            vammoan,
         })
     }
 
@@ -887,6 +1119,8 @@ struct RawClip {
     cross_ctrls: Vec<(String, RawCtrlCurves)>,
     fingers: Vec<(usize, Curve)>,
     faces: Vec<RawFaceCurve>,
+    audio_events: Vec<AudioTriggerEvent>,
+    moan_events: Vec<MoanTriggerEvent>,
 }
 
 /// Extracted `Person` atom metadata & static initial pose from a VaM scene JSON.
@@ -1340,6 +1574,8 @@ impl<'a> JsonScanner<'a> {
             cross_ctrls: Vec::new(),
             fingers: Vec::new(),
             faces: Vec::new(),
+            audio_events: Vec::new(),
+            moan_events: Vec::new(),
         };
 
         loop {
@@ -1396,6 +1632,9 @@ impl<'a> JsonScanner<'a> {
                                 let _ = self.skip_value();
                             }
                         }
+                        b"Triggers" => {
+                            self.parse_timeline_triggers_array(&mut clip.audio_events, &mut clip.moan_events);
+                        }
                         _ => { let _ = self.skip_value(); }
                     }
                     let _ = self.eat(b',');
@@ -1448,17 +1687,281 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
+    fn parse_trigger_action_obj(
+        &mut self,
+        start_t: f32,
+        end_t: f32,
+        audio_out: &mut Vec<AudioTriggerEvent>,
+        moan_out: &mut Vec<MoanTriggerEvent>,
+    ) {
+        if !self.eat(b'{') {
+            let _ = self.skip_value();
+            return;
+        }
+        let mut receiver_atom = String::new();
+        let mut receiver = String::new();
+        let mut target_name = String::new();
+        let mut audio_clip = String::new();
+        let mut bool_val: Option<bool> = None;
+
+        loop {
+            match self.peek() {
+                Some(b'}') => { self.i += 1; break; }
+                Some(b'"') => {
+                    let key = self.read_str_raw().unwrap_or(&[]);
+                    if !self.eat(b':') { break; }
+                    match key {
+                        b"receiverAtom" => receiver_atom = self.read_string().unwrap_or_default(),
+                        b"receiver" => receiver = self.read_string().unwrap_or_default(),
+                        b"receiverTargetName" => target_name = self.read_string().unwrap_or_default(),
+                        b"audioClip" => audio_clip = self.read_string().unwrap_or_default(),
+                        b"boolValue" => bool_val = self.read_scalar_bool(),
+                        _ => { let _ = self.skip_value(); }
+                    }
+                    let _ = self.eat(b',');
+                }
+                _ => break,
+            }
+        }
+
+        let r_lo = receiver.to_ascii_lowercase();
+        let t_lo = target_name.to_ascii_lowercase();
+
+        // 1. AudioSource triggers (`PlayNow`, `PlayNowLoop`, `PlayIfClear`, `Stop`, `Clear`)
+        if r_lo.contains("audiosource") && audio_out.len() < 512 {
+            // Skip UI button click sounds (`AudioSourceUI`).
+            if !receiver_atom.to_ascii_lowercase().contains("ui") {
+                if !audio_clip.is_empty()
+                    && (t_lo.contains("playnowloop")
+                        || t_lo.contains("playnow")
+                        || t_lo.contains("playifclear"))
+                {
+                    let kind = if t_lo.contains("loop") {
+                        AudioTriggerKind::PlayNowLoop
+                    } else {
+                        AudioTriggerKind::PlayNow
+                    };
+                    audio_out.push(AudioTriggerEvent {
+                        start_sec: start_t.max(0.0),
+                        end_sec: end_t.max(start_t),
+                        kind,
+                        receiver_atom,
+                        clip_name: audio_clip,
+                    });
+                } else if t_lo == "stop" || t_lo == "clear" {
+                    audio_out.push(AudioTriggerEvent {
+                        start_sec: start_t.max(0.0),
+                        end_sec: start_t.max(0.0),
+                        kind: AudioTriggerKind::Stop,
+                        receiver_atom,
+                        clip_name: String::new(),
+                    });
+                }
+            }
+        }
+
+        // 2. VAMMoan v1 / v2 voice intensity & squish triggers
+        if r_lo.contains("vammoan") && moan_out.len() < 1024 {
+            if t_lo.contains("squish") {
+                if let Some(b) = bool_val {
+                    moan_out.push(MoanTriggerEvent {
+                        time_sec: start_t.max(0.0),
+                        state: None,
+                        set_squishes: Some(b),
+                    });
+                }
+            } else if let Some(st) = MoanState::from_vammoan_target(&target_name) {
+                moan_out.push(MoanTriggerEvent {
+                    time_sec: start_t.max(0.0),
+                    state: Some(st),
+                    set_squishes: None,
+                });
+            }
+        }
+    }
+
+    fn parse_trigger_event_obj(
+        &mut self,
+        audio_out: &mut Vec<AudioTriggerEvent>,
+        moan_out: &mut Vec<MoanTriggerEvent>,
+    ) {
+        if !self.eat(b'{') {
+            let _ = self.skip_value();
+            return;
+        }
+        // `startActions` often appears BEFORE `startTime`/`endTime` in VaM JSON, so record action
+        // slices and patch timestamps after finishing the trigger object!
+        let a_start = audio_out.len();
+        let m_start = moan_out.len();
+        let mut start_t = 0.0f32;
+        let mut end_t = 0.0f32;
+
+        loop {
+            match self.peek() {
+                Some(b'}') => { self.i += 1; break; }
+                Some(b'"') => {
+                    let key = self.read_str_raw().unwrap_or(&[]);
+                    if !self.eat(b':') { break; }
+                    match key {
+                        b"startTime" | b"StartTime" => {
+                            start_t = self.read_scalar_f32().unwrap_or(0.0);
+                        }
+                        b"endTime" | b"EndTime" => {
+                            end_t = self.read_scalar_f32().unwrap_or(0.0);
+                        }
+                        b"startActions" | b"StartActions" => {
+                            if self.eat(b'[') {
+                                loop {
+                                    match self.peek() {
+                                        Some(b']') => { self.i += 1; break; }
+                                        Some(b'{') => self.parse_trigger_action_obj(
+                                            start_t, end_t, audio_out, moan_out,
+                                        ),
+                                        None => break,
+                                        _ => { if !self.skip_value() { break; } }
+                                    }
+                                    let _ = self.eat(b',');
+                                }
+                            } else {
+                                let _ = self.skip_value();
+                            }
+                        }
+                        _ => { let _ = self.skip_value(); }
+                    }
+                    let _ = self.eat(b',');
+                }
+                _ => break,
+            }
+        }
+        let st = if start_t.is_finite() { start_t.max(0.0) } else { 0.0 };
+        let et = if end_t.is_finite() && end_t > st { end_t } else { st };
+        for ev in &mut audio_out[a_start..] {
+            ev.start_sec = st;
+            ev.end_sec = et;
+        }
+        for ev in &mut moan_out[m_start..] {
+            ev.time_sec = st;
+        }
+    }
+
+    fn parse_timeline_triggers_array(
+        &mut self,
+        audio_out: &mut Vec<AudioTriggerEvent>,
+        moan_out: &mut Vec<MoanTriggerEvent>,
+    ) {
+        if !self.eat(b'[') {
+            let _ = self.skip_value();
+            return;
+        }
+        loop {
+            match self.peek() {
+                Some(b']') => { self.i += 1; break; }
+                Some(b'{') => {
+                    // Each element is a Trigger Track `{ "Name": "Audio 1", "Triggers": [ ... ] }`.
+                    self.i += 1;
+                    loop {
+                        match self.peek() {
+                            Some(b'}') => { self.i += 1; break; }
+                            Some(b'"') => {
+                                let key = self.read_str_raw().unwrap_or(&[]);
+                                if !self.eat(b':') { break; }
+                                match key {
+                                    b"Triggers" => {
+                                        if self.eat(b'[') {
+                                            loop {
+                                                match self.peek() {
+                                                    Some(b']') => { self.i += 1; break; }
+                                                    Some(b'{') => self.parse_trigger_event_obj(
+                                                        audio_out, moan_out,
+                                                    ),
+                                                    None => break,
+                                                    _ => { if !self.skip_value() { break; } }
+                                                }
+                                                let _ = self.eat(b',');
+                                            }
+                                        } else {
+                                            let _ = self.skip_value();
+                                        }
+                                    }
+                                    _ => { let _ = self.skip_value(); }
+                                }
+                                let _ = self.eat(b',');
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                None => break,
+                _ => { if !self.skip_value() { break; } }
+            }
+            let _ = self.eat(b',');
+        }
+    }
+
+    fn parse_url_audio_clips_array(&mut self, url_clips: &mut Vec<UrlAudioClip>) {
+        if !self.eat(b'[') {
+            let _ = self.skip_value();
+            return;
+        }
+        loop {
+            match self.peek() {
+                Some(b']') => { self.i += 1; break; }
+                Some(b'{') => {
+                    self.i += 1;
+                    let mut url = String::new();
+                    let mut display_name = String::new();
+                    loop {
+                        match self.peek() {
+                            Some(b'}') => { self.i += 1; break; }
+                            Some(b'"') => {
+                                let key = self.read_str_raw().unwrap_or(&[]);
+                                if !self.eat(b':') { break; }
+                                match key {
+                                    b"url" => url = self.read_string().unwrap_or_default(),
+                                    b"displayName" => display_name = self.read_string().unwrap_or_default(),
+                                    _ => { let _ = self.skip_value(); }
+                                }
+                                let _ = self.eat(b',');
+                            }
+                            _ => break,
+                        }
+                    }
+                    if !url.is_empty() && url_clips.len() < 256 {
+                        if display_name.is_empty() {
+                            display_name = url
+                                .rsplit(['/', '\\', ':'])
+                                .next()
+                                .unwrap_or(&url)
+                                .to_string();
+                        }
+                        if !url_clips.iter().any(|x| x.display_name.eq_ignore_ascii_case(&display_name)) {
+                            url_clips.push(UrlAudioClip { display_name, url });
+                        }
+                    }
+                }
+                None => break,
+                _ => { if !self.skip_value() { break; } }
+            }
+            let _ = self.eat(b',');
+        }
+    }
+
     fn parse_storable_obj(
         &mut self,
         person_id: &str,
+        is_person: bool,
         person: &mut RawPersonAtom,
         out: &mut Vec<RawClip>,
+        url_clips: &mut Vec<UrlAudioClip>,
+        vammoan: &mut VamMoanConfig,
     ) {
         if !self.eat(b'{') {
             let _ = self.skip_value();
             return;
         }
         let mut is_timeline = false;
+        let mut is_url_audio_mgr = false;
+        let mut is_vammoan = false;
         let mut static_ctrl: Option<VamCtrl> = None;
         let mut pos_world: Option<[f32; 3]> = None;
         let mut rot_world: Option<[f32; 3]> = None;
@@ -1474,12 +1977,39 @@ impl<'a> JsonScanner<'a> {
                     match key {
                         b"id" => {
                             if let Some(id) = self.read_string() {
-                                is_timeline = id.contains("VamTimeline");
-                                static_ctrl = VamCtrl::from_name(&id);
+                                is_timeline = is_person && id.contains("VamTimeline");
+                                is_url_audio_mgr = id == "URLAudioClipManager";
+                                is_vammoan = id.to_ascii_lowercase().contains("vammoan");
+                                if is_vammoan {
+                                    vammoan.present = true;
+                                }
+                                if is_person {
+                                    static_ctrl = VamCtrl::from_name(&id);
+                                }
                             }
                         }
                         b"Animation" if is_timeline => self.parse_animation_obj(person_id, out),
                         b"Clips" if is_timeline => self.parse_clips_array(person_id, out),
+                        b"clips" if is_url_audio_mgr => self.parse_url_audio_clips_array(url_clips),
+                        b"voice" if is_vammoan => {
+                            if let Some(v) = self.read_string() {
+                                if !v.is_empty() {
+                                    vammoan.voice = v;
+                                }
+                            }
+                        }
+                        b"Voice pitch" if is_vammoan => {
+                            if let Some(p) = self.read_scalar_f32() {
+                                if p.is_finite() && p > 0.4 && p < 2.0 {
+                                    vammoan.pitch = p;
+                                }
+                            }
+                        }
+                        b"Enable squishes sounds" if is_vammoan => {
+                            if let Some(b) = self.read_scalar_bool() {
+                                vammoan.squishes_enabled = b;
+                            }
+                        }
                         b"position" if static_ctrl.is_some() => pos_world = self.read_vec3_obj(),
                         b"rotation" if static_ctrl.is_some() => rot_world = self.read_vec3_obj(),
                         b"localPosition" if static_ctrl.is_some() => pos_local = self.read_vec3_obj(),
@@ -1516,13 +2046,20 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
-    fn parse_atom_obj(&mut self, persons: &mut Vec<RawPersonAtom>, out: &mut Vec<RawClip>) {
+    fn parse_atom_obj(
+        &mut self,
+        persons: &mut Vec<RawPersonAtom>,
+        out: &mut Vec<RawClip>,
+        url_clips: &mut Vec<UrlAudioClip>,
+        vammoan: &mut VamMoanConfig,
+    ) {
         if !self.eat(b'{') {
             let _ = self.skip_value();
             return;
         }
         let mut atom_id = String::new();
         let mut is_person = false;
+        let mut is_core = false;
         let mut saw_type = false;
         let mut person_acc = RawPersonAtom::new(String::new());
 
@@ -1535,12 +2072,16 @@ impl<'a> JsonScanner<'a> {
                     match key {
                         b"id" => {
                             atom_id = self.read_string().unwrap_or_default();
+                            is_core = atom_id == "CoreControl";
                             person_acc.atom_id = atom_id.clone();
                         }
                         b"type" => {
                             saw_type = true;
                             if let Some(t) = self.read_string() {
                                 is_person = t.eq_ignore_ascii_case("Person");
+                                if t.eq_ignore_ascii_case("CoreControl") {
+                                    is_core = true;
+                                }
                             }
                         }
                         b"position" => {
@@ -1568,11 +2109,18 @@ impl<'a> JsonScanner<'a> {
                             }
                         }
                         b"storables" => {
-                            if (!saw_type || is_person) && self.eat(b'[') {
+                            if (!saw_type || is_person || is_core) && self.eat(b'[') {
                                 loop {
                                     match self.peek() {
                                         Some(b']') => { self.i += 1; break; }
-                                        Some(b'{') => self.parse_storable_obj(&atom_id, &mut person_acc, out),
+                                        Some(b'{') => self.parse_storable_obj(
+                                            &atom_id,
+                                            !saw_type || is_person,
+                                            &mut person_acc,
+                                            out,
+                                            url_clips,
+                                            vammoan,
+                                        ),
                                         None => break,
                                         _ => { if !self.skip_value() { break; } }
                                     }
@@ -1595,11 +2143,13 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
-    fn scan_root(&mut self) -> (Vec<RawPersonAtom>, Vec<RawClip>) {
+    fn scan_root(&mut self) -> (Vec<RawPersonAtom>, Vec<RawClip>, Vec<UrlAudioClip>, VamMoanConfig) {
         let mut persons = Vec::new();
         let mut raw_clips = Vec::new();
+        let mut url_clips = Vec::new();
+        let mut vammoan = VamMoanConfig::default();
         if !self.eat(b'{') {
-            return (persons, raw_clips);
+            return (persons, raw_clips, url_clips, vammoan);
         }
         loop {
             match self.peek() {
@@ -1613,7 +2163,12 @@ impl<'a> JsonScanner<'a> {
                                 loop {
                                     match self.peek() {
                                         Some(b']') => { self.i += 1; break; }
-                                        Some(b'{') => self.parse_atom_obj(&mut persons, &mut raw_clips),
+                                        Some(b'{') => self.parse_atom_obj(
+                                            &mut persons,
+                                            &mut raw_clips,
+                                            &mut url_clips,
+                                            &mut vammoan,
+                                        ),
                                         None => break,
                                         _ => { if !self.skip_value() { break; } }
                                     }
@@ -1633,7 +2188,7 @@ impl<'a> JsonScanner<'a> {
                 _ => break,
             }
         }
-        (persons, raw_clips)
+        (persons, raw_clips, url_clips, vammoan)
     }
 }
 
@@ -1845,6 +2400,8 @@ fn bake_single_actor_clip(
         min_foot_z,
         frames,
         partner: None,
+        audio_events: Vec::new(),
+        moan_events: Vec::new(),
     })
 }
 
@@ -1933,6 +2490,11 @@ fn bake_raw_clips(
             .map(|pa| (pa.atom_pos_u, pa.atom_rot_u, pa.control_pos_u, pa.control_rot_u))
             .unwrap_or(([0.0; 3], Quat::IDENTITY, [0.0; 3], Quat::IDENTITY));
 
+        let mut audio_events = cl.audio_events;
+        audio_events.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+        let mut moan_events = cl.moan_events;
+        moan_events.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+
         let Some(mut clip_a) = bake_single_actor_clip(
             cl.owner_atom.clone(),
             clip_name.clone(),
@@ -1951,6 +2513,8 @@ fn bake_raw_clips(
         ) else {
             continue;
         };
+        clip_a.audio_events = audio_events;
+        clip_a.moan_events = moan_events;
 
         // Build synchronized Partner B clip if a second Person atom exists in the scene!
         if let Some(pb) = atom_b {
@@ -2101,7 +2665,7 @@ pub fn parse_vam_scene_json(
     source_mtime: u64,
 ) -> Result<VamaArchive, String> {
     let mut scanner = JsonScanner::new(json_bytes);
-    let (persons, raw) = scanner.scan_root();
+    let (persons, raw, url_audio_clips, vammoan) = scanner.scan_root();
     let clips = bake_raw_clips(&persons, raw, BAKE_FPS);
     if clips.is_empty() {
         return Err(String::from("no AcidBubbles.Timeline body clips found in JSON"));
@@ -2111,6 +2675,8 @@ pub fn parse_vam_scene_json(
         source_size,
         source_mtime,
         clips,
+        url_audio_clips,
+        vammoan,
     })
 }
 
@@ -2409,10 +2975,23 @@ pub fn parse_vam_var_bytes(
     }
 
     let mut all_clips = Vec::new();
+    let mut url_audio_clips = Vec::new();
+    let mut vammoan = VamMoanConfig::default();
     for je in json_entries {
         let json_bytes = extract_zip_entry(var_bytes, je, MAX_JSON_INFLATE_BYTES)?;
         if let Ok(arch) = parse_vam_scene_json(&json_bytes, &title, source_size, source_mtime) {
             all_clips.extend(arch.clips);
+            for uc in arch.url_audio_clips {
+                if !url_audio_clips
+                    .iter()
+                    .any(|x: &UrlAudioClip| x.display_name.eq_ignore_ascii_case(&uc.display_name))
+                {
+                    url_audio_clips.push(uc);
+                }
+            }
+            if arch.vammoan.present && !vammoan.present {
+                vammoan = arch.vammoan;
+            }
         }
     }
     if all_clips.is_empty() {
@@ -2423,7 +3002,77 @@ pub fn parse_vam_var_bytes(
         source_size,
         source_mtime,
         clips: all_clips,
+        url_audio_clips,
+        vammoan,
     })
+}
+
+/// Maximum size for a single audio file extracted from a `.var` ZIP archive (32 MiB).
+pub const MAX_AUDIO_EXTRACT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Extracts a specific `.ogg` / `.mp3` / `.wav` audio entry from a `.var` archive by matching
+/// `url_hint` (stripping `SELF:/` or `Package:/` prefix) or basename `clip_name` (case-insensitive).
+pub fn extract_var_audio_entry(
+    var_bytes: &[u8],
+    clip_name: &str,
+    url_hint: Option<&str>,
+) -> Option<(String, Vec<u8>)> {
+    let entries = list_zip_entries(var_bytes).ok()?;
+    let norm_hint = url_hint.map(|u| {
+        let tail = if let Some(idx) = u.find(":/") {
+            &u[idx + 2..]
+        } else {
+            u
+        };
+        tail.trim_start_matches(['/', '\\']).replace('\\', "/").to_ascii_lowercase()
+    });
+    let norm_name = clip_name
+        .rsplit(['/', '\\', ':'])
+        .next()
+        .unwrap_or(clip_name)
+        .to_ascii_lowercase();
+
+    // Pass 1: exact relative path match from `url_hint`
+    if let Some(ref nh) = norm_hint {
+        for e in &entries {
+            let en = e.name.trim_start_matches(['/', '\\']).replace('\\', "/").to_ascii_lowercase();
+            if en == *nh {
+                if let Ok(bytes) = extract_zip_entry(var_bytes, e, MAX_AUDIO_EXTRACT_BYTES) {
+                    return Some((e.name.to_string(), bytes));
+                }
+            }
+        }
+    }
+    // Pass 2: basename match
+    for e in &entries {
+        let base = e.name.rsplit(['/', '\\']).next().unwrap_or(e.name).to_ascii_lowercase();
+        if base == norm_name {
+            if let Ok(bytes) = extract_zip_entry(var_bytes, e, MAX_AUDIO_EXTRACT_BYTES) {
+                return Some((e.name.to_string(), bytes));
+            }
+        }
+    }
+    None
+}
+
+/// Extracts all `.ogg` / `.mp3` / `.wav` entries from a `.var` archive (up to `max_entries`).
+pub fn extract_var_all_audio(var_bytes: &[u8], max_entries: usize) -> Vec<(String, Vec<u8>)> {
+    let Ok(entries) = list_zip_entries(var_bytes) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in entries {
+        if out.len() >= max_entries {
+            break;
+        }
+        let l = e.name.to_ascii_lowercase();
+        if l.ends_with(".ogg") || l.ends_with(".mp3") || l.ends_with(".wav") {
+            if let Ok(bytes) = extract_zip_entry(var_bytes, &e, MAX_AUDIO_EXTRACT_BYTES) {
+                out.push((e.name.to_string(), bytes));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

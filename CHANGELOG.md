@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.2.0-beta.9
+
+- **Stronger Self + Paired Partner Skin-Boundary Colliders & Riding Thigh Clearance (`ik_solver.rs`, `rage_anim.rs`, `lib.rs`, `.ui.html`):**
+  - Fixed live mesh `belly_r` fitting floor (`0.105–0.165 m` incorporating lateral waist width) and upgraded self-clearance to **4-point full-arm projection** (Elbow + Mid-Forearm + Wrist + Palm/Fingertip sphere) with a smooth `tau = 35 ms` temporal glide filter so hands slide smoothly over breasts, belly, and glutes without snagging.
+  - Added lock-free **Cross-Actor Paired Body Colliders** (`PartnerBodyColliders`, toggleable via **Partner Body Clearance**): both actors publish their live posed 10-capsule bodies (`mr_get_body_surface` when VaM/CBBE body pack is active, or live skeleton-scaled anatomy for vanilla peds) into the sibling actor's skeleton space — keeping BOTH actors' hands/palms/forearms/elbows outside each other's bodies AND gently abducting straddling/riding female knees & thighs outward around partner's hips & thighs!
+  - Eliminated Segment 1 cowgirl `mode=3 <-> mode=2` forward-lean contact-mode flicker via stricter `prev_mode == 3` hysteresis (`d_head < 0.36 && d_head + 0.14 < d_hip`).
+- **Built-In VaM Scene Audio (Music, Drums, SFX) & VAMMoan v1/v2 Engine (`vam_audio.rs`, `vam_parser.rs`, `fs_scan.rs`, `lib.rs`, `.ui.html`):**
+  - Parses `CoreControl -> URLAudioClipManager`, `plugin#*_VAMMoan*` storables, and per-clip `VamTimeline` `Triggers[]` (`AudioSource` `PlayNow`/`PlayNowLoop`/`Stop` + `VAMMoan` intensity/breathing/blowjob/kissing/orgasm/squish states) into `.vama` v6 caches (`VAMA_VERSION = 6`).
+  - Streams & decodes **`.ogg` (Ogg Vorbis via pure-Rust `#![no_std]` `rustb-vorbis`)**, **`.mp3` (`nanomp3-core`)**, and **`.wav`** directly from `.var` ZIP packages (`SELF:/...` or sibling dependency `.var`s), loose `Custom/Sounds/` folders, and `mods\vam_anims\voices\` / `vammoan\` on a dedicated zero-import PEB-resolved `winmm.dll` `waveOut` 6-channel 44.1 kHz stereo mixer (`imports=0`, `tls=False`).
+  - Added live **Scene Audio (Music)**, **Music Volume**, **VAMMoan Voices**, and **Voice Volume** controls in the in-game menu & launcher HTML UI (synced to play/stop/loop/speed).
+
 ## v0.2.0-beta.8
 
 - **Automatic Standing High-Heel Lift Compensation (`ik_solver.rs`, `lib.rs`):**

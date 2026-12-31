@@ -1,0 +1,1827 @@
+//! Zero-IAT-import real-time VaM Scene Audio & VAMMoan voice engine (`#![no_std]` + `alloc`).
+//!
+//! - Decodes `.ogg` (Ogg Vorbis via pure-Rust `rustb-vorbis`), `.mp3` (via `nanomp3-core`),
+//!   and `.wav` (8/16/24-bit PCM & IEEE float) directly from memory with ZERO Windows codec deps!
+//! - Streams compressed audio directly from `.var` ZIP archives (`SELF:/...` or sibling dependency
+//!   `.var` packages), loose `Custom/Sounds/` folders, and `mods\vam_anims\voices\` / `vammoan\`!
+//! - Mixes up to 6 simultaneous channels (Music + Drums + SFX + VAMMoan Voice + Squishes) at
+//!   44.1 kHz stereo on a lightweight dedicated `winmm.dll` `waveOut` thread resolved dynamically
+//!   via PEB (`imports=0`, `tls=False`, zero game-thread hitches!).
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use crate::vam_parser::{
+    AudioTriggerEvent, AudioTriggerKind, MoanState, MoanTriggerEvent, UrlAudioClip, VamMoanConfig,
+};
+
+pub const OUTPUT_RATE: u32 = 44_100;
+/// 20 ms per ring buffer (`882` stereo frames = `1764` `i16` samples = `3528` bytes).
+pub const MIX_FRAMES: usize = 882;
+pub const MAX_MIX_CHANNELS: usize = 6;
+/// Channel slots: `0..4` scene music/drums/SFX (`receiver_atom`), `4` VAMMoan voice, `5` squish/slap.
+pub const CH_VOICE: usize = 4;
+pub const CH_SQUISH: usize = 5;
+
+// =================================================================================================
+// 1. Pure-Rust Streaming Decoders (Ogg Vorbis, MP3, WAV)
+// =================================================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioCodec {
+    OggVorbis,
+    Mp3,
+    Wav,
+}
+
+impl AudioCodec {
+    pub fn detect(name_hint: &str, bytes: &[u8]) -> Option<Self> {
+        if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+            return Some(Self::OggVorbis);
+        }
+        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+            return Some(Self::Wav);
+        }
+        if bytes.len() >= 3 && (&bytes[0..3] == b"ID3" || (bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)) {
+            return Some(Self::Mp3);
+        }
+        let lo = name_hint.to_ascii_lowercase();
+        if lo.ends_with(".ogg") {
+            Some(Self::OggVorbis)
+        } else if lo.ends_with(".wav") {
+            Some(Self::Wav)
+        } else if lo.ends_with(".mp3") {
+            Some(Self::Mp3)
+        } else {
+            None
+        }
+    }
+}
+
+/// Self-contained streaming Ogg Vorbis decoder owning its compressed backing slice.
+/// Drop order invariant: `vorbis` MUST be dropped before `_backing` (enforced explicitly in `Drop`).
+struct OwnedVorbis {
+    vorbis: Option<rustb_vorbis::Vorbis<'static>>,
+    _backing: Box<[u8]>,
+    sample_rate: u32,
+}
+
+// SAFETY: `OwnedVorbis` owns `_backing` exclusively and is only mutated on the audio thread.
+unsafe impl Send for OwnedVorbis {}
+
+impl Drop for OwnedVorbis {
+    fn drop(&mut self) {
+        // Explicitly drop the borrowing decoder BEFORE `_backing` is freed!
+        self.vorbis = None;
+    }
+}
+
+impl OwnedVorbis {
+    fn new(data: Vec<u8>) -> Option<Self> {
+        let backing = data.into_boxed_slice();
+        let static_slice: &'static [u8] =
+            unsafe { core::slice::from_raw_parts(backing.as_ptr(), backing.len()) };
+        let v = rustb_vorbis::Vorbis::open(static_slice).ok()?;
+        let info = v.info();
+        if info.sample_rate == 0 || info.channels == 0 {
+            return None;
+        }
+        Some(Self {
+            vorbis: Some(v),
+            _backing: backing,
+            sample_rate: info.sample_rate,
+        })
+    }
+
+    fn restart(&mut self) -> bool {
+        self.vorbis = None;
+        let static_slice: &'static [u8] =
+            unsafe { core::slice::from_raw_parts(self._backing.as_ptr(), self._backing.len()) };
+        if let Ok(v) = rustb_vorbis::Vorbis::open(static_slice) {
+            self.vorbis = Some(v);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reads interleaved stereo `f32` (`[-1.0..1.0]`) frames into `dst_lr`. Returns frames decoded.
+    fn decode_stereo_chunk(&mut self, dst_lr: &mut Vec<f32>, want_frames: usize) -> usize {
+        let Some(v) = self.vorbis.as_mut() else {
+            return 0;
+        };
+        let mut tmp = [0i16; 2048];
+        let max_frames = want_frames.min(tmp.len() / 2);
+        let n = v.get_samples_short_interleaved(2, &mut tmp[..max_frames * 2]);
+        dst_lr.clear();
+        const INV: f32 = 1.0 / 32768.0;
+        for i in 0..(n * 2) {
+            dst_lr.push((tmp[i] as f32) * INV);
+        }
+        n
+    }
+}
+
+struct OwnedMp3 {
+    data: Vec<u8>,
+    pos: usize,
+    dec: nanomp3_core::Decoder,
+    sample_rate: u32,
+}
+
+impl OwnedMp3 {
+    fn new(data: Vec<u8>) -> Option<Self> {
+        let mut dec = nanomp3_core::Decoder::new();
+        let mut pos = skip_id3v2(&data);
+        // Probe first valid MP3 frame to read sample_rate.
+        let mut pcm = [0i16; 2304];
+        let mut sr = 0u32;
+        for _ in 0..8 {
+            if pos >= data.len() {
+                break;
+            }
+            let (used, res) = dec.decode(&data[pos..], &mut pcm);
+            if used == 0 {
+                break;
+            }
+            if let Ok(info) = res {
+                sr = info.sample_rate;
+                break;
+            }
+            pos += used;
+        }
+        if sr == 0 {
+            return None;
+        }
+        let dec_fresh = nanomp3_core::Decoder::new();
+        Some(Self {
+            pos: skip_id3v2(&data),
+            data,
+            dec: dec_fresh,
+            sample_rate: sr,
+        })
+    }
+
+    fn restart(&mut self) {
+        self.pos = skip_id3v2(&self.data);
+        self.dec = nanomp3_core::Decoder::new();
+    }
+
+    fn decode_stereo_chunk(&mut self, dst_lr: &mut Vec<f32>) -> usize {
+        dst_lr.clear();
+        let mut pcm = [0i16; 2304];
+        const INV: f32 = 1.0 / 32768.0;
+        while self.pos < self.data.len() {
+            let (used, res) = self.dec.decode(&self.data[self.pos..], &mut pcm);
+            if used == 0 {
+                self.pos = self.data.len();
+                break;
+            }
+            self.pos += used;
+            if let Ok(info) = res {
+                let ch = info.channels.num() as usize;
+                let samples = info.samples_produced;
+                if ch == 1 {
+                    for i in 0..samples {
+                        let s = (pcm[i] as f32) * INV;
+                        dst_lr.push(s);
+                        dst_lr.push(s);
+                    }
+                    return samples;
+                } else if ch >= 2 {
+                    for i in 0..samples {
+                        dst_lr.push((pcm[i * 2] as f32) * INV);
+                        dst_lr.push((pcm[i * 2 + 1] as f32) * INV);
+                    }
+                    return samples;
+                }
+            }
+        }
+        0
+    }
+}
+
+fn skip_id3v2(data: &[u8]) -> usize {
+    if data.len() >= 10 && &data[0..3] == b"ID3" {
+        let sz = (((data[6] & 0x7F) as usize) << 21)
+            | (((data[7] & 0x7F) as usize) << 14)
+            | (((data[8] & 0x7F) as usize) << 7)
+            | ((data[9] & 0x7F) as usize);
+        (10 + sz).min(data.len())
+    } else {
+        0
+    }
+}
+
+struct OwnedWav {
+    data: Vec<u8>,
+    data_start: usize,
+    data_end: usize,
+    pos: usize,
+    sample_rate: u32,
+    channels: u16,
+    bits: u16,
+    is_float: bool,
+}
+
+impl OwnedWav {
+    fn new(data: Vec<u8>) -> Option<Self> {
+        if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+            return None;
+        }
+        let mut p = 12usize;
+        let mut fmt_tag = 0u16;
+        let mut channels = 0u16;
+        let mut sample_rate = 0u32;
+        let mut bits = 0u16;
+        let mut data_start = 0usize;
+        let mut data_end = 0usize;
+
+        while p + 8 <= data.len() {
+            let id = &data[p..p + 4];
+            let sz = u32::from_le_bytes([data[p + 4], data[p + 5], data[p + 6], data[p + 7]]) as usize;
+            let body = p + 8;
+            let end = body.saturating_add(sz).min(data.len());
+            if id == b"fmt " && body + 16 <= end {
+                fmt_tag = u16::from_le_bytes([data[body], data[body + 1]]);
+                channels = u16::from_le_bytes([data[body + 2], data[body + 3]]);
+                sample_rate = u32::from_le_bytes([
+                    data[body + 4],
+                    data[body + 5],
+                    data[body + 6],
+                    data[body + 7],
+                ]);
+                bits = u16::from_le_bytes([data[body + 14], data[body + 15]]);
+            } else if id == b"data" {
+                data_start = body;
+                data_end = end;
+                break;
+            }
+            p = end + (sz & 1);
+        }
+        let is_float = fmt_tag == 3;
+        if !(fmt_tag == 1 || is_float) || channels == 0 || channels > 8 || sample_rate == 0 {
+            return None;
+        }
+        if !matches!(bits, 8 | 16 | 24 | 32) || data_end <= data_start {
+            return None;
+        }
+        Some(Self {
+            data,
+            data_start,
+            data_end,
+            pos: data_start,
+            sample_rate,
+            channels,
+            bits,
+            is_float,
+        })
+    }
+
+    fn restart(&mut self) {
+        self.pos = self.data_start;
+    }
+
+    fn decode_stereo_chunk(&mut self, dst_lr: &mut Vec<f32>, want_frames: usize) -> usize {
+        dst_lr.clear();
+        let bps = (self.bits as usize) / 8;
+        let frame_bytes = bps * (self.channels as usize);
+        if frame_bytes == 0 {
+            return 0;
+        }
+        let avail = (self.data_end.saturating_sub(self.pos)) / frame_bytes;
+        let n = avail.min(want_frames);
+        let read_s = |buf: &[u8], off: usize, bits: u16, is_float: bool| -> f32 {
+            match bits {
+                8 => ((buf[off] as f32) - 128.0) / 128.0,
+                16 => i16::from_le_bytes([buf[off], buf[off + 1]]) as f32 / 32768.0,
+                24 => {
+                    let s = ((buf[off] as i32) << 8)
+                        | ((buf[off + 1] as i32) << 16)
+                        | ((buf[off + 2] as i32) << 24);
+                    (s as f32) / 2_147_483_648.0
+                }
+                32 if is_float => {
+                    f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+                        .clamp(-1.0, 1.0)
+                }
+                32 => {
+                    i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as f32
+                        / 2_147_483_648.0
+                }
+                _ => 0.0,
+            }
+        };
+        for _ in 0..n {
+            let l = read_s(&self.data, self.pos, self.bits, self.is_float);
+            let r = if self.channels >= 2 {
+                read_s(&self.data, self.pos + bps, self.bits, self.is_float)
+            } else {
+                l
+            };
+            dst_lr.push(l);
+            dst_lr.push(r);
+            self.pos += frame_bytes;
+        }
+        n
+    }
+}
+
+enum DecoderKind {
+    Ogg(OwnedVorbis),
+    Mp3(OwnedMp3),
+    Wav(OwnedWav),
+}
+
+impl DecoderKind {
+    fn open(name_hint: &str, bytes: Vec<u8>) -> Option<Self> {
+        match AudioCodec::detect(name_hint, &bytes)? {
+            AudioCodec::OggVorbis => OwnedVorbis::new(bytes).map(Self::Ogg),
+            AudioCodec::Mp3 => OwnedMp3::new(bytes).map(Self::Mp3),
+            AudioCodec::Wav => OwnedWav::new(bytes).map(Self::Wav),
+        }
+    }
+
+    fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Ogg(o) => o.sample_rate,
+            Self::Mp3(m) => m.sample_rate,
+            Self::Wav(w) => w.sample_rate,
+        }
+    }
+
+    fn restart(&mut self) -> bool {
+        match self {
+            Self::Ogg(o) => o.restart(),
+            Self::Mp3(m) => {
+                m.restart();
+                true
+            }
+            Self::Wav(w) => {
+                w.restart();
+                true
+            }
+        }
+    }
+
+    fn decode_chunk(&mut self, dst_lr: &mut Vec<f32>) -> usize {
+        match self {
+            Self::Ogg(o) => o.decode_stereo_chunk(dst_lr, 1024),
+            Self::Mp3(m) => m.decode_stereo_chunk(dst_lr),
+            Self::Wav(w) => w.decode_stereo_chunk(dst_lr, 1024),
+        }
+    }
+}
+
+// =================================================================================================
+// 2. Real-Time 6-Channel Software Mixer (Linear Resampling + Soft Limiting)
+// =================================================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MixGroup {
+    Music,
+    Voice,
+}
+
+pub struct MixChannel {
+    dec: DecoderKind,
+    looped: bool,
+    group: MixGroup,
+    gain: f32,
+    pitch: f32,
+    buf_lr: Vec<f32>,
+    buf_frames: usize,
+    pos_frac: f64,
+    prev_l: f32,
+    prev_r: f32,
+}
+
+impl MixChannel {
+    pub fn new(
+        name_hint: &str,
+        bytes: Vec<u8>,
+        looped: bool,
+        group: MixGroup,
+        gain: f32,
+        pitch: f32,
+    ) -> Option<Self> {
+        let dec = DecoderKind::open(name_hint, bytes)?;
+        Some(Self {
+            dec,
+            looped,
+            group,
+            gain: gain.clamp(0.0, 2.0),
+            pitch: pitch.clamp(0.25, 2.5),
+            buf_lr: Vec::with_capacity(2048),
+            buf_frames: 0,
+            pos_frac: 0.0,
+            prev_l: 0.0,
+            prev_r: 0.0,
+        })
+    }
+
+    fn refill(&mut self) -> bool {
+        let n = self.dec.decode_chunk(&mut self.buf_lr);
+        if n > 0 {
+            self.buf_frames = n;
+            return true;
+        }
+        if self.looped && self.dec.restart() {
+            let n2 = self.dec.decode_chunk(&mut self.buf_lr);
+            if n2 > 0 {
+                self.buf_frames = n2;
+                return true;
+            }
+        }
+        self.buf_frames = 0;
+        false
+    }
+
+    /// Mixes `frames` stereo samples into `accum_lr` (length `frames * 2`), returning `false` at EOF.
+    pub fn mix_into(&mut self, accum_lr: &mut [f32], frames: usize, rate_mult: f32, group_vol: f32) -> bool {
+        let vol = (self.gain * group_vol).clamp(0.0, 2.0);
+        let step = ((self.dec.sample_rate() as f64) * (self.pitch as f64) * (rate_mult as f64))
+            / (OUTPUT_RATE as f64);
+        let step = step.clamp(0.1, 8.0);
+
+        for i in 0..frames {
+            while self.pos_frac >= (self.buf_frames as f64) {
+                if self.buf_frames > 0 {
+                    self.prev_l = self.buf_lr[(self.buf_frames - 1) * 2];
+                    self.prev_r = self.buf_lr[(self.buf_frames - 1) * 2 + 1];
+                    self.pos_frac -= self.buf_frames as f64;
+                } else {
+                    self.pos_frac = 0.0;
+                }
+                if !self.refill() {
+                    return false;
+                }
+            }
+            let idx = self.pos_frac as usize;
+            let frac = (self.pos_frac - (idx as f64)) as f32;
+            let (l0, r0) = if idx == 0 {
+                (self.prev_l, self.prev_r)
+            } else {
+                (self.buf_lr[(idx - 1) * 2], self.buf_lr[(idx - 1) * 2 + 1])
+            };
+            let l1 = self.buf_lr[idx * 2];
+            let r1 = self.buf_lr[idx * 2 + 1];
+            let l = l0 + (l1 - l0) * frac;
+            let r = r0 + (r1 - r0) * frac;
+            accum_lr[i * 2] += l * vol;
+            accum_lr[i * 2 + 1] += r * vol;
+            self.pos_frac += step;
+        }
+        true
+    }
+}
+
+pub struct SoftwareMixer {
+    pub channels: [Option<MixChannel>; MAX_MIX_CHANNELS],
+    pub music_vol: f32,
+    pub voice_vol: f32,
+    pub speed: f32,
+    pub paused: bool,
+    accum: Vec<f32>,
+}
+
+impl SoftwareMixer {
+    pub fn new() -> Self {
+        Self {
+            channels: [None, None, None, None, None, None],
+            music_vol: 0.70,
+            voice_vol: 0.80,
+            speed: 1.0,
+            paused: false,
+            accum: vec![0.0f32; MIX_FRAMES * 2],
+        }
+    }
+
+    pub fn has_active(&self) -> bool {
+        self.channels.iter().any(|c| c.is_some())
+    }
+
+    pub fn stop_all(&mut self) {
+        for c in &mut self.channels {
+            *c = None;
+        }
+    }
+
+    /// Renders `out_i16.len() / 2` stereo 16-bit PCM frames with soft limiting.
+    pub fn render_i16(&mut self, out_i16: &mut [i16]) {
+        let frames = out_i16.len() / 2;
+        if self.paused || !self.has_active() {
+            out_i16.fill(0);
+            return;
+        }
+        if self.accum.len() < frames * 2 {
+            self.accum.resize(frames * 2, 0.0);
+        }
+        for s in &mut self.accum[..frames * 2] {
+            *s = 0.0;
+        }
+        for slot in &mut self.channels {
+            if let Some(ch) = slot.as_mut() {
+                let (gvol, rmult) = match ch.group {
+                    MixGroup::Music => (self.music_vol, self.speed),
+                    MixGroup::Voice => (self.voice_vol, 1.0),
+                };
+                let alive = ch.mix_into(&mut self.accum[..frames * 2], frames, rmult, gvol);
+                if !alive {
+                    *slot = None;
+                }
+            }
+        }
+        for i in 0..(frames * 2) {
+            let x = self.accum[i];
+            // Soft saturating limiter (`|y| < 1.0` smoothly without digital harsh clipping)
+            let ax = if x < 0.0 { -x } else { x };
+            let y = if ax <= 0.80 {
+                x
+            } else {
+                let excess = ax - 0.80;
+                let s = 0.80 + (0.195 * excess) / (0.195 + excess);
+                if x < 0.0 { -s } else { s }
+            };
+            out_i16[i] = (y.clamp(-1.0, 1.0) * 32767.0) as i16;
+        }
+    }
+}
+
+// =================================================================================================
+// 3. VAMMoan v1 & v2 Voice Classification & Timeline Synchronizer
+// =================================================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum VoiceBucket {
+    Breathing = 0,
+    Kissing = 1,
+    Blowjob = 2,
+    Intensity0 = 3,
+    Intensity1 = 4,
+    Intensity2 = 5,
+    Intensity3 = 6,
+    Intensity4 = 7,
+    Orgasm = 8,
+    Squish = 9,
+}
+
+pub const NUM_VOICE_BUCKETS: usize = 10;
+
+impl VoiceBucket {
+    pub fn from_moan_state(st: MoanState) -> Option<Self> {
+        match st {
+            MoanState::Disabled => None,
+            MoanState::Breathing => Some(Self::Breathing),
+            MoanState::Kissing => Some(Self::Kissing),
+            MoanState::Blowjob => Some(Self::Blowjob),
+            MoanState::Intensity0 => Some(Self::Intensity0),
+            MoanState::Intensity1 => Some(Self::Intensity1),
+            MoanState::Intensity2 => Some(Self::Intensity2),
+            MoanState::Intensity3 => Some(Self::Intensity3),
+            MoanState::Intensity4 => Some(Self::Intensity4),
+            MoanState::Orgasm => Some(Self::Orgasm),
+        }
+    }
+
+    pub fn cadence_ms(self) -> u64 {
+        match self {
+            Self::Breathing => 2200,
+            Self::Kissing => 1600,
+            Self::Blowjob => 1350,
+            Self::Intensity0 => 2400,
+            Self::Intensity1 => 1800,
+            Self::Intensity2 => 1350,
+            Self::Intensity3 => 950,
+            Self::Intensity4 => 680,
+            Self::Orgasm => 480,
+            Self::Squish => 580,
+        }
+    }
+}
+
+/// Classifies a voice clip filename / relative path (from `mods\vam_anims\voices\`, `vammoan\`,
+/// or a voice `.var` archive) into a [`VoiceBucket`] (`Breathing`, `Kissing`, `Blowjob`,
+/// `Intensity0..4`, `Orgasm`, or `Squish`).
+pub fn classify_voice_clip(path_or_name: &str) -> Option<VoiceBucket> {
+    let l = path_or_name.replace('\\', "/").to_ascii_lowercase();
+    if l.contains("squish") || l.contains("wet") || l.contains("slap") || l.contains("plap") {
+        return Some(VoiceBucket::Squish);
+    }
+    if l.contains("orgasm") || l.contains("climax") || l.contains("cum") {
+        return Some(VoiceBucket::Orgasm);
+    }
+    if l.contains("blowjob") || l.contains("oral") || l.contains("gag") || l.contains("suck") || l.contains("/bj") || l.contains("_bj") || l.starts_with("bj") {
+        return Some(VoiceBucket::Blowjob);
+    }
+    if l.contains("kiss") {
+        return Some(VoiceBucket::Kissing);
+    }
+    if l.contains("breath") || l.contains("pant") || l.contains("inhale") || l.contains("exhale") {
+        return Some(VoiceBucket::Breathing);
+    }
+    if l.contains("intensity4") || l.contains("intensity_4") || l.contains("int4") || l.contains("heavy") || l.contains("intense") || l.contains("loud") {
+        return Some(VoiceBucket::Intensity4);
+    }
+    if l.contains("intensity3") || l.contains("intensity_3") || l.contains("int3") || l.contains("hard") || l.contains("strong") {
+        return Some(VoiceBucket::Intensity3);
+    }
+    if l.contains("intensity2") || l.contains("intensity_2") || l.contains("int2") || l.contains("med") || l.contains("mid") {
+        return Some(VoiceBucket::Intensity2);
+    }
+    if l.contains("intensity1") || l.contains("intensity_1") || l.contains("int1") || l.contains("soft") || l.contains("light") {
+        return Some(VoiceBucket::Intensity1);
+    }
+    if l.contains("intensity0") || l.contains("intensity_0") || l.contains("int0") || l.contains("subtle") || l.contains("sigh") {
+        return Some(VoiceBucket::Intensity0);
+    }
+    if l.contains("moan") || l.contains("voice") {
+        return Some(VoiceBucket::Intensity2);
+    }
+    None
+}
+
+/// Maps live paired contact mode (`1=Foreplay, 2=Oral, 3=Vaginal, 4=Anal`) to a fallback
+/// `(MoanState, squishes_on)` when a scene doesn't author explicit VAMMoan timeline triggers!
+pub const fn fallback_moan_for_contact_mode(contact_mode: i64, oral_role: i64) -> (MoanState, bool) {
+    match contact_mode {
+        2 if oral_role != 2 => (MoanState::Blowjob, true),
+        2 => (MoanState::Intensity2, true),
+        3 | 4 => (MoanState::Intensity2, true),
+        1 => (MoanState::Breathing, false),
+        _ => (MoanState::Disabled, false),
+    }
+}
+
+/// Scans raw binary bytes (e.g. an uncompressed Unity `.voicebundle` or `.var` blob) for embedded
+/// `OggS` or `RIFF..WAVE` streams. Returns up to `max_streams` slices `(name, bytes)`.
+pub fn carve_embedded_audio_streams(blob: &[u8], prefix: &str, max_streams: usize) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 28 < blob.len() && out.len() < max_streams {
+        if &blob[i..i + 4] == b"RIFF" && &blob[i + 8..i + 12] == b"WAVE" {
+            let riff_sz = u32::from_le_bytes([blob[i + 4], blob[i + 5], blob[i + 6], blob[i + 7]]) as usize;
+            let total = riff_sz.saturating_add(8);
+            if total >= 44 && total <= 4 * 1024 * 1024 && i + total <= blob.len() {
+                out.push((format!("{prefix}_{}.wav", out.len()), blob[i..i + total].to_vec()));
+                i += total;
+                continue;
+            }
+        } else if &blob[i..i + 4] == b"OggS" && blob[i + 4] == 0 && (blob[i + 5] & 0x02) != 0 {
+            // Walk consecutive Ogg pages until EOS (`header_type & 0x04 != 0`) or invalid page.
+            let start = i;
+            let mut p = i;
+            let mut ended = false;
+            let mut pages = 0usize;
+            while p + 27 <= blob.len() && &blob[p..p + 4] == b"OggS" && pages < 512 {
+                let htype = blob[p + 5];
+                let segs = blob[p + 26] as usize;
+                if p + 27 + segs > blob.len() {
+                    break;
+                }
+                let mut body_len = 0usize;
+                for s in 0..segs {
+                    body_len += blob[p + 27 + s] as usize;
+                }
+                let next_p = p + 27 + segs + body_len;
+                if next_p > blob.len() || next_p - start > 4 * 1024 * 1024 {
+                    break;
+                }
+                p = next_p;
+                pages += 1;
+                if (htype & 0x04) != 0 {
+                    ended = true;
+                    break;
+                }
+            }
+            if ended && p - start >= 512 {
+                out.push((format!("{prefix}_{}.ogg", out.len()), blob[start..p].to_vec()));
+                i = p;
+                continue;
+            }
+        }
+        i += 4;
+    }
+    out
+}
+
+/// Pure timeline trigger evaluator: given `clip_t` & `prev_t` (with loop wrap detection), returns
+/// indices into `audio_events` and `moan_events` that fired on this tick!
+pub fn collect_fired_triggers(
+    prev_t: f32,
+    cur_t: f32,
+    audio_events: &[AudioTriggerEvent],
+    moan_events: &[MoanTriggerEvent],
+) -> (Vec<usize>, Vec<usize>, bool) {
+    let wrapped = cur_t + 0.25 < prev_t;
+    let mut fired_a = Vec::new();
+    let mut fired_m = Vec::new();
+
+    for (idx, ev) in audio_events.iter().enumerate() {
+        let hit = if prev_t < 0.0 {
+            ev.start_sec <= cur_t + 0.05
+        } else if wrapped {
+            ev.start_sec <= cur_t + 0.05
+        } else {
+            ev.start_sec > prev_t && ev.start_sec <= cur_t
+        };
+        if hit {
+            fired_a.push(idx);
+        }
+    }
+    for (idx, ev) in moan_events.iter().enumerate() {
+        let hit = if prev_t < 0.0 {
+            ev.time_sec <= cur_t + 0.05
+        } else if wrapped {
+            ev.time_sec <= cur_t + 0.05
+        } else {
+            ev.time_sec > prev_t && ev.time_sec <= cur_t
+        };
+        if hit {
+            fired_m.push(idx);
+        }
+    }
+    (fired_a, fired_m, wrapped)
+}
+
+// =================================================================================================
+// 4. Zero-Import Windows `winmm.dll` `waveOut` Worker Thread & Live Scene Audio Runtime
+// =================================================================================================
+
+static MUSIC_ENABLED: AtomicBool = AtomicBool::new(true);
+static VOICE_ENABLED: AtomicBool = AtomicBool::new(true);
+static MUSIC_VOL_PCT: AtomicU32 = AtomicU32::new(70);
+static VOICE_VOL_PCT: AtomicU32 = AtomicU32::new(80);
+static VOICE_CLIPS_FOUND: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_TRACKS_COUNT: AtomicU32 = AtomicU32::new(0);
+
+#[allow(dead_code)]
+pub fn set_music_enabled(on: bool) {
+    MUSIC_ENABLED.store(on, Ordering::Release);
+    runtime::push_options();
+}
+
+#[allow(dead_code)]
+pub fn set_voice_enabled(on: bool) {
+    VOICE_ENABLED.store(on, Ordering::Release);
+    runtime::push_options();
+}
+
+#[allow(dead_code)]
+pub fn set_music_volume_pct(pct: u32) {
+    MUSIC_VOL_PCT.store(pct.min(100), Ordering::Release);
+    runtime::push_options();
+}
+
+#[allow(dead_code)]
+pub fn set_voice_volume_pct(pct: u32) {
+    VOICE_VOL_PCT.store(pct.min(100), Ordering::Release);
+    runtime::push_options();
+}
+
+#[allow(dead_code)]
+pub fn set_playback_speed(speed: f32) {
+    runtime::set_speed(speed);
+}
+
+#[allow(dead_code)]
+pub fn diagnostics_summary() -> (u32, u32) {
+    (
+        ACTIVE_TRACKS_COUNT.load(Ordering::Relaxed),
+        VOICE_CLIPS_FOUND.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64", not(test)))]
+mod runtime {
+    use super::*;
+    use alloc::string::ToString;
+    use core::cell::UnsafeCell;
+    use core::ffi::c_void;
+    use core::sync::atomic::AtomicUsize;
+    use viper_rt::win32;
+
+    use crate::fs_scan;
+    use crate::vam_parser::{extract_var_all_audio, extract_var_audio_entry};
+
+    const NUM_WAVE_BUFS: usize = 4;
+    const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
+    const WAVE_FORMAT_PCM: u16 = 1;
+    const WHDR_DONE: u32 = 0x0000_0001;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WaveFormatEx {
+        format_tag: u16,
+        channels: u16,
+        samples_per_sec: u32,
+        avg_bytes_per_sec: u32,
+        block_align: u16,
+        bits_per_sample: u16,
+        cb_size: u16,
+    }
+
+    #[repr(C)]
+    struct WaveHdr {
+        data: *mut u8,
+        buffer_length: u32,
+        bytes_recorded: u32,
+        user: usize,
+        flags: u32,
+        loops: u32,
+        next: *mut WaveHdr,
+        reserved: usize,
+    }
+
+    type HWaveOut = *mut c_void;
+    type FnWaveOutOpen = unsafe extern "system" fn(*mut HWaveOut, u32, *const WaveFormatEx, usize, usize, u32) -> u32;
+    type FnWaveOutPrep = unsafe extern "system" fn(HWaveOut, *mut WaveHdr, u32) -> u32;
+    type FnWaveOutWrite = unsafe extern "system" fn(HWaveOut, *mut WaveHdr, u32) -> u32;
+    type FnWaveOutUnprep = unsafe extern "system" fn(HWaveOut, *mut WaveHdr, u32) -> u32;
+    type FnWaveOutReset = unsafe extern "system" fn(HWaveOut) -> u32;
+    type FnWaveOutClose = unsafe extern "system" fn(HWaveOut) -> u32;
+    type FnCreateThread = unsafe extern "system" fn(*mut c_void, usize, unsafe extern "system" fn(*mut c_void) -> u32, *mut c_void, u32, *mut u32) -> *mut c_void;
+    type FnSleep = unsafe extern "system" fn(u32);
+    type FnWaitSingle = unsafe extern "system" fn(*mut c_void, u32) -> u32;
+    type FnCloseHandle = unsafe extern "system" fn(*mut c_void) -> i32;
+    type FnLoadLibraryW = unsafe extern "system" fn(*const u16) -> usize;
+
+    struct WinmmApi {
+        open: FnWaveOutOpen,
+        prep: FnWaveOutPrep,
+        write: FnWaveOutWrite,
+        unprep: FnWaveOutUnprep,
+        reset: FnWaveOutReset,
+        close: FnWaveOutClose,
+        create_thread: FnCreateThread,
+        sleep: FnSleep,
+        wait_single: FnWaitSingle,
+        close_handle: FnCloseHandle,
+    }
+
+    fn resolve_k(name: &str) -> Option<*const c_void> {
+        unsafe {
+            win32::resolve_proc("kernelbase.dll", name)
+                .or_else(|| win32::resolve_proc("kernel32.dll", name))
+        }
+    }
+
+    fn load_winmm_api() -> Option<WinmmApi> {
+        let ll_ptr = resolve_k("LoadLibraryW")?;
+        let load_lib: FnLoadLibraryW = unsafe { core::mem::transmute(ll_ptr) };
+        let wname: [u16; 10] = [
+            b'w' as u16, b'i' as u16, b'n' as u16, b'm' as u16, b'm' as u16,
+            b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ];
+        let hmod = unsafe { load_lib(wname.as_ptr()) };
+        if hmod < 0x1_0000 {
+            return None;
+        }
+        let get_w = |sym: &str| -> Option<*const c_void> {
+            unsafe {
+                win32::find_export(hmod as *const u8, sym)
+                    .or_else(|| win32::resolve_proc("winmm.dll", sym))
+            }
+        };
+        Some(WinmmApi {
+            open: unsafe { core::mem::transmute(get_w("waveOutOpen")?) },
+            prep: unsafe { core::mem::transmute(get_w("waveOutPrepareHeader")?) },
+            write: unsafe { core::mem::transmute(get_w("waveOutWrite")?) },
+            unprep: unsafe { core::mem::transmute(get_w("waveOutUnprepareHeader")?) },
+            reset: unsafe { core::mem::transmute(get_w("waveOutReset")?) },
+            close: unsafe { core::mem::transmute(get_w("waveOutClose")?) },
+            create_thread: unsafe { core::mem::transmute(resolve_k("CreateThread")?) },
+            sleep: unsafe { core::mem::transmute(resolve_k("Sleep")?) },
+            wait_single: unsafe { core::mem::transmute(resolve_k("WaitForSingleObject")?) },
+            close_handle: unsafe { core::mem::transmute(resolve_k("CloseHandle")?) },
+        })
+    }
+
+    enum AudioCmd {
+        Play {
+            slot: usize,
+            name_hint: String,
+            bytes: Vec<u8>,
+            looped: bool,
+            group: MixGroup,
+            gain: f32,
+            pitch: f32,
+        },
+        StopSlot(usize),
+        StopAll,
+        SetSpeed(f32),
+        UpdateOptions {
+            music_vol: f32,
+            voice_vol: f32,
+        },
+        Shutdown,
+    }
+
+    struct CmdQueue {
+        lock: AtomicBool,
+        cmds: UnsafeCell<Vec<AudioCmd>>,
+    }
+    unsafe impl Sync for CmdQueue {}
+
+    impl CmdQueue {
+        const fn new() -> Self {
+            Self {
+                lock: AtomicBool::new(false),
+                cmds: UnsafeCell::new(Vec::new()),
+            }
+        }
+        fn push(&self, cmd: AudioCmd) {
+            while self
+                .lock
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            unsafe {
+                let v = &mut *self.cmds.get();
+                if v.len() < 64 {
+                    v.push(cmd);
+                }
+            }
+            self.lock.store(false, Ordering::Release);
+        }
+        fn drain_into(&self, out: &mut Vec<AudioCmd>) {
+            if self
+                .lock
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                return;
+            }
+            unsafe {
+                let v = &mut *self.cmds.get();
+                out.append(v);
+            }
+            self.lock.store(false, Ordering::Release);
+        }
+    }
+
+    static CMD_Q: CmdQueue = CmdQueue::new();
+    static THREAD_RUNNING: AtomicBool = AtomicBool::new(false);
+    static THREAD_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    static VOICE_SLOT_BUSY: AtomicBool = AtomicBool::new(false);
+    static SQUISH_SLOT_BUSY: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "system" fn audio_worker_main(_param: *mut c_void) -> u32 {
+        let Some(api) = load_winmm_api() else {
+            THREAD_RUNNING.store(false, Ordering::Release);
+            return 0;
+        };
+        let fmt = WaveFormatEx {
+            format_tag: WAVE_FORMAT_PCM,
+            channels: 2,
+            samples_per_sec: OUTPUT_RATE,
+            avg_bytes_per_sec: OUTPUT_RATE * 4,
+            block_align: 4,
+            bits_per_sample: 16,
+            cb_size: 0,
+        };
+        let mut hwo: HWaveOut = core::ptr::null_mut();
+        let rc = (api.open)(&mut hwo, WAVE_MAPPER, &fmt, 0, 0, 0);
+        if rc != 0 || hwo.is_null() {
+            viper::log!("vam-anim: audio waveOutOpen failed (rc={rc})");
+            THREAD_RUNNING.store(false, Ordering::Release);
+            return 0;
+        }
+
+        let mut bufs: [Vec<i16>; NUM_WAVE_BUFS] = [
+            vec![0i16; MIX_FRAMES * 2],
+            vec![0i16; MIX_FRAMES * 2],
+            vec![0i16; MIX_FRAMES * 2],
+            vec![0i16; MIX_FRAMES * 2],
+        ];
+        let mut hdrs: [WaveHdr; NUM_WAVE_BUFS] = core::array::from_fn(|i| WaveHdr {
+            data: bufs[i].as_mut_ptr() as *mut u8,
+            buffer_length: (MIX_FRAMES * 4) as u32,
+            bytes_recorded: 0,
+            user: 0,
+            flags: 0,
+            loops: 0,
+            next: core::ptr::null_mut(),
+            reserved: 0,
+        });
+        let mut prepared = [false; NUM_WAVE_BUFS];
+        let mut in_flight = [false; NUM_WAVE_BUFS];
+        for i in 0..NUM_WAVE_BUFS {
+            if (api.prep)(hwo, &mut hdrs[i], core::mem::size_of::<WaveHdr>() as u32) == 0 {
+                prepared[i] = true;
+            }
+        }
+
+        let mut mixer = SoftwareMixer::new();
+        let mut local_cmds: Vec<AudioCmd> = Vec::with_capacity(16);
+        let mut shutting_down = false;
+
+        while !shutting_down {
+            local_cmds.clear();
+            CMD_Q.drain_into(&mut local_cmds);
+            for cmd in local_cmds.drain(..) {
+                match cmd {
+                    AudioCmd::Play {
+                        slot,
+                        name_hint,
+                        bytes,
+                        looped,
+                        group,
+                        gain,
+                        pitch,
+                    } => {
+                        if slot < MAX_MIX_CHANNELS {
+                            mixer.channels[slot] =
+                                MixChannel::new(&name_hint, bytes, looped, group, gain, pitch);
+                        }
+                    }
+                    AudioCmd::StopSlot(s) => {
+                        if s < MAX_MIX_CHANNELS {
+                            mixer.channels[s] = None;
+                        }
+                    }
+                    AudioCmd::StopAll => {
+                        mixer.stop_all();
+                        let _ = (api.reset)(hwo);
+                        for f in &mut in_flight {
+                            *f = false;
+                        }
+                    }
+                    AudioCmd::SetSpeed(sp) => {
+                        mixer.speed = sp.clamp(0.25, 2.5);
+                    }
+                    AudioCmd::UpdateOptions { music_vol, voice_vol } => {
+                        mixer.music_vol = music_vol;
+                        mixer.voice_vol = voice_vol;
+                    }
+                    AudioCmd::Shutdown => {
+                        shutting_down = true;
+                    }
+                }
+            }
+
+            let active_cnt = mixer.channels.iter().filter(|c| c.is_some()).count() as u32;
+            ACTIVE_TRACKS_COUNT.store(active_cnt, Ordering::Relaxed);
+            VOICE_SLOT_BUSY.store(mixer.channels[CH_VOICE].is_some(), Ordering::Relaxed);
+            SQUISH_SLOT_BUSY.store(mixer.channels[CH_SQUISH].is_some(), Ordering::Relaxed);
+
+            if !mixer.has_active() {
+                (api.sleep)(15);
+                continue;
+            }
+
+            let mut submitted = false;
+            for i in 0..NUM_WAVE_BUFS {
+                if !prepared[i] {
+                    continue;
+                }
+                let done = !in_flight[i] || (hdrs[i].flags & WHDR_DONE) != 0;
+                if done {
+                    mixer.render_i16(&mut bufs[i]);
+                    hdrs[i].flags &= !WHDR_DONE;
+                    if (api.write)(hwo, &mut hdrs[i], core::mem::size_of::<WaveHdr>() as u32) == 0 {
+                        in_flight[i] = true;
+                        submitted = true;
+                    }
+                }
+            }
+            if !submitted {
+                (api.sleep)(6);
+            }
+        }
+
+        let _ = (api.reset)(hwo);
+        for i in 0..NUM_WAVE_BUFS {
+            if prepared[i] {
+                let _ = (api.unprep)(hwo, &mut hdrs[i], core::mem::size_of::<WaveHdr>() as u32);
+            }
+        }
+        let _ = (api.close)(hwo);
+        ACTIVE_TRACKS_COUNT.store(0, Ordering::Relaxed);
+        VOICE_SLOT_BUSY.store(false, Ordering::Relaxed);
+        SQUISH_SLOT_BUSY.store(false, Ordering::Relaxed);
+        THREAD_RUNNING.store(false, Ordering::Release);
+        0
+    }
+
+    fn ensure_worker_started() -> bool {
+        if THREAD_RUNNING.load(Ordering::Acquire) {
+            return true;
+        }
+        let Some(api) = load_winmm_api() else {
+            return false;
+        };
+        if THREAD_RUNNING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return true;
+        }
+        let h = unsafe {
+            (api.create_thread)(
+                core::ptr::null_mut(),
+                0,
+                audio_worker_main,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        if h.is_null() {
+            THREAD_RUNNING.store(false, Ordering::Release);
+            return false;
+        }
+        THREAD_HANDLE.store(h as usize, Ordering::Release);
+        push_options();
+        true
+    }
+
+    pub fn push_options() {
+        let mv = if MUSIC_ENABLED.load(Ordering::Relaxed) {
+            (MUSIC_VOL_PCT.load(Ordering::Relaxed) as f32) * 0.01
+        } else {
+            0.0
+        };
+        let vv = if VOICE_ENABLED.load(Ordering::Relaxed) {
+            (VOICE_VOL_PCT.load(Ordering::Relaxed) as f32) * 0.01
+        } else {
+            0.0
+        };
+        CMD_Q.push(AudioCmd::UpdateOptions {
+            music_vol: mv,
+            voice_vol: vv,
+        });
+    }
+
+    pub fn set_speed(speed: f32) {
+        if THREAD_RUNNING.load(Ordering::Acquire) {
+            CMD_Q.push(AudioCmd::SetSpeed(speed));
+        }
+    }
+
+    /// Cached voice clip entry on disk or pre-extracted from a VAMMoan `.var`.
+    enum VoiceSource {
+        FilePath(String),
+        Memory(String, Vec<u8>),
+    }
+
+    struct VoiceBank {
+        scanned: bool,
+        buckets: [Vec<VoiceSource>; NUM_VOICE_BUCKETS],
+        last_picked: [usize; NUM_VOICE_BUCKETS],
+        rng: u64,
+    }
+
+    impl VoiceBank {
+        const fn new() -> Self {
+            Self {
+                scanned: false,
+                buckets: [
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ],
+                last_picked: [usize::MAX; NUM_VOICE_BUCKETS],
+                rng: 0x9E37_79B9_7F4A_7C15,
+            }
+        }
+
+        fn next_rand(&mut self) -> usize {
+            let mut x = self.rng;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.rng = x;
+            x as usize
+        }
+
+        fn ensure_scanned(&mut self, roots: &[String]) {
+            if self.scanned {
+                return;
+            }
+            self.scanned = true;
+            let mut total = 0usize;
+            for r in roots {
+                let base = r.trim_end_matches(['\\', '/']);
+                for sub in ["voices", "vammoan", "VAMMoan"] {
+                    let dir = format!("{base}\\{sub}");
+                    let mut files = Vec::new();
+                    fs_scan::scan_audio_files_recursive(&dir, 3, &mut files);
+                    for f in files {
+                        if let Some(b) = classify_voice_clip(&f.path) {
+                            self.buckets[b as usize].push(VoiceSource::FilePath(f.path));
+                            total += 1;
+                        }
+                    }
+                }
+                // Also inspect any dropped `*vammoan*.var` or `*voice*.var` archive!
+                let mut vars = Vec::new();
+                fs_scan::scan_var_files_recursive(base, 2, &mut vars);
+                for vf in vars {
+                    let lo = vf.file_name.to_ascii_lowercase();
+                    if !(lo.contains("vammoan") || lo.contains("voice") || lo.contains("moan")) {
+                        continue;
+                    }
+                    if let Some(vb) = fs_scan::read_file_bytes(&vf.path, 96 * 1024 * 1024) {
+                        let mut extracted = extract_var_all_audio(&vb, 128);
+                        if extracted.is_empty() {
+                            extracted = carve_embedded_audio_streams(&vb, &vf.stem, 64);
+                        }
+                        for (ename, bytes) in extracted {
+                            if let Some(b) = classify_voice_clip(&ename) {
+                                self.buckets[b as usize].push(VoiceSource::Memory(ename, bytes));
+                                total += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            VOICE_CLIPS_FOUND.store(total as u32, Ordering::Relaxed);
+            if total > 0 {
+                viper::log!("vam-anim: discovered {total} VAMMoan/voice audio clip(s)");
+            }
+        }
+
+        fn pick_clip(&mut self, bucket: VoiceBucket) -> Option<(String, Vec<u8>)> {
+            let bi = bucket as usize;
+            let n = self.buckets[bi].len();
+            if n == 0 {
+                return None;
+            }
+            let mut idx = self.next_rand() % n;
+            if n > 1 && idx == self.last_picked[bi] {
+                idx = (idx + 1) % n;
+            }
+            self.last_picked[bi] = idx;
+            match &self.buckets[bi][idx] {
+                VoiceSource::FilePath(p) => {
+                    let bytes = fs_scan::read_file_bytes(p, 16 * 1024 * 1024)?;
+                    Some((p.clone(), bytes))
+                }
+                VoiceSource::Memory(name, bytes) => Some((name.clone(), bytes.clone())),
+            }
+        }
+    }
+
+    struct ActiveAudioSession {
+        source_path: String,
+        roots: Vec<String>,
+        url_clips: Vec<UrlAudioClip>,
+        audio_events: Vec<AudioTriggerEvent>,
+        moan_events: Vec<MoanTriggerEvent>,
+        has_explicit_moan: bool,
+        moan_state: MoanState,
+        moan_pitch: f32,
+        squishes_on: bool,
+        prev_t: f32,
+        last_voice_ms: u64,
+        last_squish_ms: u64,
+        receiver_slots: [String; 4],
+        /// Cached `.var` bytes (only loaded lazily if this clip actually triggers audio!).
+        var_bytes_cache: Option<Vec<u8>>,
+        var_cache_attempted: bool,
+        logged_missing: Vec<String>,
+    }
+
+    struct SessionCell {
+        session: UnsafeCell<Option<ActiveAudioSession>>,
+        voices: UnsafeCell<VoiceBank>,
+    }
+    unsafe impl Sync for SessionCell {}
+
+    static SESSION: SessionCell = SessionCell {
+        session: UnsafeCell::new(None),
+        voices: UnsafeCell::new(VoiceBank::new()),
+    };
+
+    fn resolve_audio_bytes(sess: &mut ActiveAudioSession, clip_name: &str) -> Option<(String, Vec<u8>)> {
+        let url_hint = sess
+            .url_clips
+            .iter()
+            .find(|u| u.display_name.eq_ignore_ascii_case(clip_name))
+            .map(|u| u.url.clone());
+
+        // 1. Primary `.var` archive (if source is a `.var` OR sibling `.var` exists next to `.json`!)
+        let is_var = sess.source_path.to_ascii_lowercase().ends_with(".var");
+        if is_var && !sess.var_cache_attempted {
+            sess.var_cache_attempted = true;
+            sess.var_bytes_cache = fs_scan::read_file_bytes(&sess.source_path, 320 * 1024 * 1024);
+        }
+        if let Some(ref vb) = sess.var_bytes_cache {
+            if let Some(found) = extract_var_audio_entry(vb, clip_name, url_hint.as_deref()) {
+                return Some(found);
+            }
+        }
+
+        // 2. Loose audio files under `<root>\Custom\Sounds\`, `<root>\audio\`, `<root>\sounds\`, or next to source
+        let target_base = clip_name
+            .rsplit(['/', '\\', ':'])
+            .next()
+            .unwrap_or(clip_name)
+            .to_ascii_lowercase();
+        let mut search_dirs: Vec<String> = Vec::new();
+        if let Some(slash) = sess.source_path.rfind(['\\', '/']) {
+            search_dirs.push(sess.source_path[..slash].to_string());
+        }
+        for r in &sess.roots {
+            search_dirs.push(r.clone());
+        }
+        for dir in &search_dirs {
+            let mut files = Vec::new();
+            fs_scan::scan_audio_files_recursive(dir, 4, &mut files);
+            for f in files {
+                if f.file_name.to_ascii_lowercase() == target_base {
+                    if let Some(bytes) = fs_scan::read_file_bytes(&f.path, 32 * 1024 * 1024) {
+                        return Some((f.file_name, bytes));
+                    }
+                }
+            }
+        }
+
+        // 3. Sibling `.var` packages (e.g. `CuddleMocap.012-Cyber-Striptease.4.var` next to extracted
+        //    `012 Cyber Striptease.json`, OR external music dependency like `CuddleMocap.CMC-Music*.var`!)
+        let pkg_prefix = url_hint.as_deref().and_then(|u| {
+            let p = u.split(":/").next()?;
+            if p.eq_ignore_ascii_case("SELF") {
+                None
+            } else {
+                // Strip `.latest` / `.3` version suffix to match `Creator.Package.*.var`
+                Some(p.trim_end_matches(".latest").to_ascii_lowercase())
+            }
+        });
+        for r in &sess.roots {
+            let mut vars = Vec::new();
+            fs_scan::scan_var_files_recursive(r, 2, &mut vars);
+            // Prioritize matching dependency package prefix first!
+            if let Some(ref pref) = pkg_prefix {
+                vars.sort_by_key(|v| {
+                    let lo = v.file_name.to_ascii_lowercase();
+                    if lo.starts_with(pref.as_str()) { 0usize } else { 1usize }
+                });
+            }
+            for vf in vars {
+                if vf.path.eq_ignore_ascii_case(&sess.source_path) {
+                    continue;
+                }
+                if let Some(vb) = fs_scan::read_file_bytes(&vf.path, 320 * 1024 * 1024) {
+                    if let Some(found) = extract_var_audio_entry(&vb, clip_name, url_hint.as_deref()) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn slot_for_receiver(sess: &mut ActiveAudioSession, receiver_atom: &str) -> usize {
+        for i in 0..4 {
+            if sess.receiver_slots[i].eq_ignore_ascii_case(receiver_atom) {
+                return i;
+            }
+        }
+        for i in 0..4 {
+            if sess.receiver_slots[i].is_empty() {
+                sess.receiver_slots[i] = receiver_atom.to_string();
+                return i;
+            }
+        }
+        sess.receiver_slots[0] = receiver_atom.to_string();
+        0
+    }
+
+    pub fn start_clip_audio(
+        source_path: &str,
+        roots: &[String],
+        url_clips: &[UrlAudioClip],
+        vammoan: &VamMoanConfig,
+        audio_events: &[AudioTriggerEvent],
+        moan_events: &[MoanTriggerEvent],
+        speed: f32,
+    ) {
+        stop_all();
+        let has_explicit_moan = !moan_events.is_empty();
+        unsafe {
+            let vb = &mut *SESSION.voices.get();
+            vb.ensure_scanned(roots);
+        }
+        let voices_avail = VOICE_CLIPS_FOUND.load(Ordering::Relaxed) > 0;
+        let need_worker = !audio_events.is_empty() || (voices_avail && (has_explicit_moan || vammoan.present || true));
+        if need_worker {
+            let _ = ensure_worker_started();
+            set_speed(speed);
+            push_options();
+        }
+        unsafe {
+            *SESSION.session.get() = Some(ActiveAudioSession {
+                source_path: source_path.to_string(),
+                roots: roots.to_vec(),
+                url_clips: url_clips.to_vec(),
+                audio_events: audio_events.to_vec(),
+                moan_events: moan_events.to_vec(),
+                has_explicit_moan,
+                moan_state: if has_explicit_moan {
+                    MoanState::Disabled
+                } else {
+                    MoanState::Breathing
+                },
+                moan_pitch: if vammoan.pitch.is_finite() && vammoan.pitch > 0.4 {
+                    vammoan.pitch
+                } else {
+                    1.0
+                },
+                squishes_on: vammoan.squishes_enabled,
+                prev_t: -1.0,
+                last_voice_ms: 0,
+                last_squish_ms: 0,
+                receiver_slots: [String::new(), String::new(), String::new(), String::new()],
+                var_bytes_cache: None,
+                var_cache_attempted: false,
+                logged_missing: Vec::new(),
+            });
+        }
+        if !audio_events.is_empty() || !moan_events.is_empty() {
+            viper::log!(
+                "vam-anim: audio session armed ({} music/sfx triggers, {} VAMMoan triggers, {} voice clips)",
+                audio_events.len(),
+                moan_events.len(),
+                VOICE_CLIPS_FOUND.load(Ordering::Relaxed)
+            );
+        }
+    }
+
+    pub fn tick_sync(
+        clip_time_sec: f32,
+        now_ms: u64,
+        paired_active: bool,
+        contact_mode: i64,
+        oral_role: i64,
+    ) {
+        let sess_opt = unsafe { &mut *SESSION.session.get() };
+        let Some(sess) = sess_opt.as_mut() else {
+            return;
+        };
+
+        let (fired_a, fired_m, wrapped) =
+            collect_fired_triggers(sess.prev_t, clip_time_sec, &sess.audio_events, &sess.moan_events);
+        sess.prev_t = clip_time_sec;
+
+        if wrapped {
+            // On clip loop wrap, reset scene music slots so loop restarts cleanly in sync!
+            for s in 0..4 {
+                CMD_Q.push(AudioCmd::StopSlot(s));
+            }
+        }
+
+        // 1. Fire scene music / drums / SFX triggers
+        if MUSIC_ENABLED.load(Ordering::Relaxed) && !fired_a.is_empty() {
+            let events_copy: Vec<AudioTriggerEvent> =
+                fired_a.iter().map(|&i| sess.audio_events[i].clone()).collect();
+            for ev in events_copy {
+                let slot = slot_for_receiver(sess, &ev.receiver_atom);
+                match ev.kind {
+                    AudioTriggerKind::Stop => {
+                        CMD_Q.push(AudioCmd::StopSlot(slot));
+                    }
+                    AudioTriggerKind::PlayNow | AudioTriggerKind::PlayNowLoop => {
+                        if let Some((name, bytes)) = resolve_audio_bytes(sess, &ev.clip_name) {
+                            if ensure_worker_started() {
+                                let looped = ev.kind == AudioTriggerKind::PlayNowLoop;
+                                viper::log!(
+                                    "vam-anim: audio play slot={slot} '{}' ({} KB, loop={looped})",
+                                    ev.clip_name,
+                                    bytes.len() / 1024
+                                );
+                                CMD_Q.push(AudioCmd::Play {
+                                    slot,
+                                    name_hint: name,
+                                    bytes,
+                                    looped,
+                                    group: MixGroup::Music,
+                                    gain: 0.72,
+                                    pitch: 1.0,
+                                });
+                            }
+                        } else if !sess
+                            .logged_missing
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(&ev.clip_name))
+                        {
+                            sess.logged_missing.push(ev.clip_name.clone());
+                            viper::log!(
+                                "vam-anim: audio clip '{}' not found in .var or mods\\vam_anims\\",
+                                ev.clip_name
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Advance VAMMoan state from timeline triggers (or live paired contact fallback)
+        for &mi in &fired_m {
+            let ev = sess.moan_events[mi];
+            if let Some(st) = ev.state {
+                sess.moan_state = st;
+            }
+            if let Some(sq) = ev.set_squishes {
+                sess.squishes_on = sq;
+            }
+        }
+
+        if VOICE_ENABLED.load(Ordering::Relaxed) && VOICE_CLIPS_FOUND.load(Ordering::Relaxed) > 0 {
+            let (eff_state, eff_squish) = if sess.has_explicit_moan {
+                (sess.moan_state, sess.squishes_on)
+            } else if paired_active {
+                fallback_moan_for_contact_mode(contact_mode, oral_role)
+            } else {
+                (MoanState::Disabled, false)
+            };
+
+            if let Some(bucket) = VoiceBucket::from_moan_state(eff_state) {
+                if !VOICE_SLOT_BUSY.load(Ordering::Relaxed)
+                    && now_ms.saturating_sub(sess.last_voice_ms) >= bucket.cadence_ms()
+                {
+                    let vb = unsafe { &mut *SESSION.voices.get() };
+                    // Try exact bucket, falling back to adjacent intensity if user has a minimal pack!
+                    let picked = vb
+                        .pick_clip(bucket)
+                        .or_else(|| vb.pick_clip(VoiceBucket::Intensity2))
+                        .or_else(|| vb.pick_clip(VoiceBucket::Breathing));
+                    if let Some((name, bytes)) = picked {
+                        if ensure_worker_started() {
+                            sess.last_voice_ms = now_ms;
+                            CMD_Q.push(AudioCmd::Play {
+                                slot: CH_VOICE,
+                                name_hint: name,
+                                bytes,
+                                looped: false,
+                                group: MixGroup::Voice,
+                                gain: 0.85,
+                                pitch: sess.moan_pitch,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if eff_squish
+                && !SQUISH_SLOT_BUSY.load(Ordering::Relaxed)
+                && now_ms.saturating_sub(sess.last_squish_ms) >= VoiceBucket::Squish.cadence_ms()
+            {
+                let vb = unsafe { &mut *SESSION.voices.get() };
+                if let Some((name, bytes)) = vb.pick_clip(VoiceBucket::Squish) {
+                    if ensure_worker_started() {
+                        sess.last_squish_ms = now_ms;
+                        CMD_Q.push(AudioCmd::Play {
+                            slot: CH_SQUISH,
+                            name_hint: name,
+                            bytes,
+                            looped: false,
+                            group: MixGroup::Voice,
+                            gain: 0.55,
+                            pitch: 1.0,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn stop_all() {
+        unsafe {
+            *SESSION.session.get() = None;
+        }
+        if THREAD_RUNNING.load(Ordering::Acquire) {
+            CMD_Q.push(AudioCmd::StopAll);
+        }
+    }
+
+    pub fn rescan_voices(roots: &[String]) {
+        unsafe {
+            let vb = &mut *SESSION.voices.get();
+            *vb = VoiceBank::new();
+            vb.ensure_scanned(roots);
+        }
+    }
+
+    pub fn shutdown() {
+        stop_all();
+        if THREAD_RUNNING.load(Ordering::Acquire) {
+            CMD_Q.push(AudioCmd::Shutdown);
+            let h = THREAD_HANDLE.swap(0, Ordering::AcqRel);
+            if h != 0 {
+                if let Some(api) = load_winmm_api() {
+                    unsafe {
+                        let _ = (api.wait_single)(h as *mut c_void, 500);
+                        let _ = (api.close_handle)(h as *mut c_void);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64", not(test))))]
+mod runtime {
+    use super::*;
+    pub fn push_options() {}
+    pub fn set_speed(_speed: f32) {}
+    #[allow(dead_code)]
+    pub fn start_clip_audio(
+        _source_path: &str,
+        _roots: &[String],
+        _url_clips: &[UrlAudioClip],
+        _vammoan: &VamMoanConfig,
+        _audio_events: &[AudioTriggerEvent],
+        _moan_events: &[MoanTriggerEvent],
+        _speed: f32,
+    ) {
+    }
+    #[allow(dead_code)]
+    pub fn tick_sync(
+        _clip_time_sec: f32,
+        _now_ms: u64,
+        _paired_active: bool,
+        _contact_mode: i64,
+        _oral_role: i64,
+    ) {
+    }
+    #[allow(dead_code)]
+    pub fn stop_all() {}
+    #[allow(dead_code)]
+    pub fn rescan_voices(_roots: &[String]) {}
+    #[allow(dead_code)]
+    pub fn shutdown() {}
+}
+
+#[allow(unused_imports)]
+pub use runtime::{rescan_voices, shutdown, start_clip_audio, stop_all, tick_sync};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_test_wav_16bit_mono(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+        let data_bytes = (samples.len() * 2) as u32;
+        let mut out = Vec::with_capacity(44 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn wav_and_ogg_vorbis_decode_and_mix_cleanly() {
+        // 1. Synthetic WAV 44.1 kHz sine tone
+        let mut tone = Vec::with_capacity(2048);
+        for i in 0..2048 {
+            let phase = (i as f32) * 0.08;
+            tone.push((phase.sin() * 16000.0) as i16);
+        }
+        let wav = build_test_wav_16bit_mono(44_100, &tone);
+        assert_eq!(AudioCodec::detect("test.wav", &wav), Some(AudioCodec::Wav));
+
+        let mut mixer = SoftwareMixer::new();
+        mixer.channels[0] = MixChannel::new("test.wav", wav, false, MixGroup::Music, 0.8, 1.0);
+        assert!(mixer.channels[0].is_some());
+
+        // 2. Real Ogg Vorbis stream decoded via `rustb_vorbis` (`#![no_std]` pure Rust!)
+        let tiny_ogg = rustb_vorbis::__doctest_tiny_ogg();
+        assert_eq!(AudioCodec::detect("clip.ogg", &tiny_ogg), Some(AudioCodec::OggVorbis));
+        mixer.channels[1] = MixChannel::new("clip.ogg", tiny_ogg, true, MixGroup::Voice, 0.9, 1.0);
+        assert!(mixer.channels[1].is_some());
+
+        let mut out = vec![0i16; MIX_FRAMES * 2];
+        mixer.render_i16(&mut out);
+        let peak = out.iter().map(|&s| (s as i32).abs()).max().unwrap_or(0);
+        assert!(peak > 2000, "mixed WAV+OGG output must have audible signal, peak={peak}");
+    }
+
+    #[test]
+    fn vammoan_voice_bucket_classifier_and_timeline_sync() {
+        assert_eq!(classify_voice_clip("voices/Skye/breathing_01.ogg"), Some(VoiceBucket::Breathing));
+        assert_eq!(classify_voice_clip("voices/bj_slurp_03.wav"), Some(VoiceBucket::Blowjob));
+        assert_eq!(classify_voice_clip("voices/intensity3_moan_02.ogg"), Some(VoiceBucket::Intensity3));
+        assert_eq!(classify_voice_clip("voices/orgasm_peak.mp3"), Some(VoiceBucket::Orgasm));
+        assert_eq!(classify_voice_clip("voices/wet_squish_04.ogg"), Some(VoiceBucket::Squish));
+
+        let a_evs = vec![
+            AudioTriggerEvent {
+                start_sec: 1.1,
+                end_sec: 238.6,
+                kind: AudioTriggerKind::PlayNowLoop,
+                receiver_atom: String::from("AudioSource"),
+                clip_name: String::from("CMC012R P1.ogg"),
+            },
+            AudioTriggerEvent {
+                start_sec: 1.1,
+                end_sec: 238.6,
+                kind: AudioTriggerKind::PlayNowLoop,
+                receiver_atom: String::from("AudioSourceD"),
+                clip_name: String::from("CMC012R P1 Drums.ogg"),
+            },
+        ];
+        let m_evs = vec![
+            MoanTriggerEvent {
+                time_sec: 0.0,
+                state: Some(MoanState::Disabled),
+                set_squishes: Some(false),
+            },
+            MoanTriggerEvent {
+                time_sec: 15.0,
+                state: Some(MoanState::Intensity3),
+                set_squishes: Some(true),
+            },
+        ];
+        let (fa0, fm0, w0) = collect_fired_triggers(-1.0, 0.2, &a_evs, &m_evs);
+        assert!(fa0.is_empty() && fm0 == vec![0] && !w0);
+        let (fa1, fm1, w1) = collect_fired_triggers(0.2, 1.2, &a_evs, &m_evs);
+        assert_eq!(fa1, vec![0, 1]);
+        assert!(fm1.is_empty() && !w1);
+        let (_, fm2, _) = collect_fired_triggers(14.8, 15.2, &a_evs, &m_evs);
+        assert_eq!(fm2, vec![1]);
+        // Loop wrap back to t=0.05 fires t=0 trigger and flags `wrapped=true`!
+        let (_, fm_wrap, wrapped) = collect_fired_triggers(239.0, 0.05, &a_evs, &m_evs);
+        assert!(wrapped && fm_wrap == vec![0]);
+    }
+
+    #[test]
+    fn real_scenes_parse_audio_and_vammoan_triggers_and_vama_v6_roundtrip() {
+        for (label, rel, expect_audio, expect_moan) in [
+            (
+                "012",
+                "/../inbox/bobinson-vam-anims/cyber-striptease/Saves/scene/CuddleMocap/012 Cyber Striptease.json.gz",
+                true,
+                false,
+            ),
+            (
+                "049",
+                "/../inbox/bobinson-vam-anims/confident-part3/Saves/scene/CuddleMocap/049 Confident - Part 3.json.gz",
+                true,
+                true,
+            ),
+        ] {
+            let path = format!("{}{}", env!("CARGO_MANIFEST_DIR"), rel);
+            if !std::path::Path::new(&path).exists() {
+                continue;
+            }
+            let gz = std::fs::read(&path).expect("read gz");
+            let mut i = 10usize;
+            if (gz[3] & 0x08) != 0 {
+                while i < gz.len() && gz[i] != 0 {
+                    i += 1;
+                }
+                i += 1;
+            }
+            let raw = miniz_oxide::inflate::decompress_to_vec(&gz[i..gz.len() - 8]).expect("gunzip");
+            let arch = crate::vam_parser::parse_vam_scene_json(&raw, label, 123, 456).expect("parse");
+
+            if expect_audio {
+                assert!(!arch.url_audio_clips.is_empty(), "{label} must parse URLAudioClipManager");
+                let total_a: usize = arch.clips.iter().map(|c| c.audio_events.len()).sum();
+                assert!(total_a >= 2, "{label} must parse AudioSource triggers, got {total_a}");
+            }
+            if expect_moan {
+                assert!(arch.vammoan.present, "{label} must detect VAMMoan plugin storable");
+                assert_eq!(arch.vammoan.voice, "Skye");
+                let total_m: usize = arch.clips.iter().map(|c| c.moan_events.len()).sum();
+                assert!(total_m >= 10, "{label} must parse VAMMoan intensity/orgasm triggers, got {total_m}");
+            }
+
+            // Verify VAMA v6 binary round-trip preserves ALL audio & VAMMoan metadata bit-exact!
+            let bin = arch.to_bytes();
+            let rt = crate::vam_parser::VamaArchive::from_bytes(&bin).expect("vama v6 rt");
+            assert_eq!(rt.url_audio_clips, arch.url_audio_clips);
+            assert_eq!(rt.vammoan, arch.vammoan);
+            assert_eq!(rt.clips[0].audio_events, arch.clips[0].audio_events);
+            assert_eq!(rt.clips[0].moan_events, arch.clips[0].moan_events);
+        }
+    }
+}
