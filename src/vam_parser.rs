@@ -15,7 +15,7 @@ use crate::math3d::{abs_f32, atan2_f32, unity_pos_to_rage, unity_quat_to_rage, Q
 
 /// Binary `.vama` magic and format version.
 pub const VAMA_MAGIC: [u8; 4] = *b"VAMA";
-pub const VAMA_VERSION: u32 = 1;
+pub const VAMA_VERSION: u32 = 2;
 
 /// Default uniform bake sample rate (Hz) for `.vama` clips.
 pub const BAKE_FPS: f32 = 30.0;
@@ -1103,6 +1103,7 @@ impl<'a> JsonScanner<'a> {
 
     fn parse_float_param_obj(
         &mut self,
+        person_id: &str,
         fingers: &mut Vec<(usize, Curve)>,
         faces: &mut Vec<RawFaceCurve>,
     ) {
@@ -1110,6 +1111,7 @@ impl<'a> JsonScanner<'a> {
             let _ = self.skip_value();
             return;
         }
+        let mut target_atom: Option<String> = None;
         let mut storable = String::new();
         let mut name = String::new();
         let mut val_curve: Option<Curve> = None;
@@ -1121,6 +1123,7 @@ impl<'a> JsonScanner<'a> {
                     let key = self.read_str_raw().unwrap_or(&[]);
                     if !self.eat(b':') { break; }
                     match key {
+                        b"Atom" => target_atom = self.read_string(),
                         b"Storable" => storable = self.read_string().unwrap_or_default(),
                         b"Name" => name = self.read_string().unwrap_or_default(),
                         b"Value" => {
@@ -1143,6 +1146,11 @@ impl<'a> JsonScanner<'a> {
             }
         }
 
+        if let Some(atom) = target_atom.as_deref() {
+            if !atom.is_empty() && !atom.eq_ignore_ascii_case(person_id) {
+                return;
+            }
+        }
         let Some(curve) = val_curve else { return; };
         if curve.keys.is_empty() {
             return;
@@ -1220,7 +1228,7 @@ impl<'a> JsonScanner<'a> {
                                     match self.peek() {
                                         Some(b']') => { self.i += 1; break; }
                                         Some(b'{') => {
-                                            self.parse_float_param_obj(&mut clip.fingers, &mut clip.faces);
+                                            self.parse_float_param_obj(person_id, &mut clip.fingers, &mut clip.faces);
                                         }
                                         None => break,
                                         _ => { if !self.skip_value() { break; } }

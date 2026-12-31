@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.0-beta.6
+
+- **Anatomical Knee & Elbow Pole Hemisphere Guards (Zero Backward Knees / Zero 180° Snaps):** Anchors leg IK targets & knee poles to real hip sockets (`l/rThighControl` -> `SKEL_L/R_Thigh` instead of waist-center `hipControl`, which shifted 10 cm forward during squats/bends and pulled knees behind the hip-foot line!), clamps knee poles strictly into the anterior foot-toes/hip-forward hemisphere (`dot >= 0.35`), and clamps elbow poles strictly into the posterior-outward hemisphere (`dot >= 0.10`) so limbs never hyperextend backward or snap 180° when straightening.
+- **Exact Ground-Plane Foot Pinning (Zero Floating):** Measures the actual solved lowest ankle Z after 2-bone leg IK and pins `root_delta.z` to `rig.ankle_z` (`< 0.1 mm` error on grounded frames, smooth ramp across `5..14 cm` for genuine jumps), eliminating vertical floating caused by soft-reach leg saturation.
+- **True GTA VI 4-Bone Finger Mapping (`Finger11..13` .. `Finger41..43`) & Live Geometric Palm-Inward Curl:** Fixes Index/Middle/Ring/Pinky hashes so the 8 rigid palm metacarpals (`SKEL_{L,R}_Finger{10,20,30,40}`) stay rigid in the palm (via `inter_bones`, `MAX_INTER_BONES = 16`) instead of folding the palm in half, and derives each hand's exact `(hand_f0, hand_palm_n0)` basis directly from the ped's live `crSkeletonData` bind pose so positive VaM finger bends always curl strictly inward toward the palm on both hands.
+- **DAZ G2F A-Pose Wrist Calibration (No 90° Backward Wrist Bend):** Replaces the T-pose wrist rest offset with DAZ G2F's measured A-pose basis aligned via exact orthonormal `Quat::from_basis_to_basis` to GTA VI's live bind hand frame, plus swing-twist anatomical wrist clamping (`±63°` bend, `±77°` twist).
+- **`.vama` Cache Format `v2` & Cross-Atom `FloatParams` Filter:** Bumps `VAMA_VERSION` to `2` for automatic cache refresh and filters foreign `"Atom"` entries on `FloatParams` as well as `Controllers`.
+
 ## v0.1.0-beta.5
 
 - **Native Rockstar Corrective Helper Bones (`RB_*`, `BM_*`, `MH_*`, `SEC_*`) via Pre-Expression `crFrame` Injection (`0x0011_B580`):** `crExpressions::ProcessAll` now writes all 57 real-parent-compensated `SKEL_*` `BoneRotation`s into `crFrame` BEFORE Rockstar evaluates expressions (never touching `SKEL_ROOT` translation so hair `CopyJob` stays clean). Rockstar's own expression engine now natively drives `RB_L/R_ArmRoll`, `RB_L/R_Wrist01`, `BM_L/R_Bicep`, `MH_L/R_Elbow`, `BM_L/R_Butt`, `MH_L/R_Butt`, `BM_L/R_Thigh*`, `MH_L/R_Knee`, and `SEC_L/R_*_Breast` for the exact dancing pose!

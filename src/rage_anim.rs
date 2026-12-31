@@ -146,7 +146,7 @@ pub(crate) const MAX_PROP_NODES: usize = 2048;
 /// Multi-buffer `crFrameData*` cache capacity (covers double/triple-buffered frames & outfit swaps).
 pub const DESC_CACHE_CAP: usize = 16;
 const MAX_GROOMS: usize = 32;
-pub(crate) const MAX_INTER_BONES: usize = 8;
+pub(crate) const MAX_INTER_BONES: usize = 16;
 
 /// Exact 12-byte channel map record consumed by `crSkeleton::PoseAndUpdateFused(skel, frame_data, map)`.
 /// Float index in `frame_data` is `(raw & 0x7FFF) as usize` (byte offset `* 4`). Bit 15 (`0x8000`)

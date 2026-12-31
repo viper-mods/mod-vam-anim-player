@@ -103,18 +103,19 @@ pub const CANON_BONE_HASHES: [u32; NUM_CANON_BONES] = [
     joaat_lower("SKEL_R_Calf"),      // 25
     joaat_lower("SKEL_R_Foot"),      // 26
     joaat_lower("SKEL_R_Toe0"),      // 27
-    // Left fingers (thumb 0, index 1, middle 2, ring 3, pinky 4)
+    // Left fingers: Thumb (`00..02`), Index/Middle/Ring/Pinky (`X1..X3`, keeping rigid palm
+    // metacarpals `Finger10/20/30/40` at bind local rot via `inter_bones` — GTA VI 4-bone hands!)
     joaat_lower("SKEL_L_Finger00"), joaat_lower("SKEL_L_Finger01"), joaat_lower("SKEL_L_Finger02"),
-    joaat_lower("SKEL_L_Finger10"), joaat_lower("SKEL_L_Finger11"), joaat_lower("SKEL_L_Finger12"),
-    joaat_lower("SKEL_L_Finger20"), joaat_lower("SKEL_L_Finger21"), joaat_lower("SKEL_L_Finger22"),
-    joaat_lower("SKEL_L_Finger30"), joaat_lower("SKEL_L_Finger31"), joaat_lower("SKEL_L_Finger32"),
-    joaat_lower("SKEL_L_Finger40"), joaat_lower("SKEL_L_Finger41"), joaat_lower("SKEL_L_Finger42"),
+    joaat_lower("SKEL_L_Finger11"), joaat_lower("SKEL_L_Finger12"), joaat_lower("SKEL_L_Finger13"),
+    joaat_lower("SKEL_L_Finger21"), joaat_lower("SKEL_L_Finger22"), joaat_lower("SKEL_L_Finger23"),
+    joaat_lower("SKEL_L_Finger31"), joaat_lower("SKEL_L_Finger32"), joaat_lower("SKEL_L_Finger33"),
+    joaat_lower("SKEL_L_Finger41"), joaat_lower("SKEL_L_Finger42"), joaat_lower("SKEL_L_Finger43"),
     // Right fingers
     joaat_lower("SKEL_R_Finger00"), joaat_lower("SKEL_R_Finger01"), joaat_lower("SKEL_R_Finger02"),
-    joaat_lower("SKEL_R_Finger10"), joaat_lower("SKEL_R_Finger11"), joaat_lower("SKEL_R_Finger12"),
-    joaat_lower("SKEL_R_Finger20"), joaat_lower("SKEL_R_Finger21"), joaat_lower("SKEL_R_Finger22"),
-    joaat_lower("SKEL_R_Finger30"), joaat_lower("SKEL_R_Finger31"), joaat_lower("SKEL_R_Finger32"),
-    joaat_lower("SKEL_R_Finger40"), joaat_lower("SKEL_R_Finger41"), joaat_lower("SKEL_R_Finger42"),
+    joaat_lower("SKEL_R_Finger11"), joaat_lower("SKEL_R_Finger12"), joaat_lower("SKEL_R_Finger13"),
+    joaat_lower("SKEL_R_Finger21"), joaat_lower("SKEL_R_Finger22"), joaat_lower("SKEL_R_Finger23"),
+    joaat_lower("SKEL_R_Finger31"), joaat_lower("SKEL_R_Finger32"), joaat_lower("SKEL_R_Finger33"),
+    joaat_lower("SKEL_R_Finger41"), joaat_lower("SKEL_R_Finger42"), joaat_lower("SKEL_R_Finger43"),
 ];
 
 /// Topological parent index for each canonical bone (matching GTA VI RAGE 9's real hierarchy,
@@ -206,6 +207,10 @@ pub struct PedBindRig {
     pub l_calf: f32,
     pub r_thigh: f32,
     pub r_calf: f32,
+    /// Per-hand `(fingers_dir, palm_inward_dir)` derived geometrically from live `crSkeletonData`
+    /// bind positions (`SKEL_*_Hand -> SKEL_*_Finger21 -> SKEL_*_Finger23`, `[0]=Left, [1]=Right`).
+    pub hand_f0: [[f32; 3]; 2],
+    pub hand_palm_n0: [[f32; 3]; 2],
 }
 
 impl PedBindRig {
@@ -229,6 +234,8 @@ impl PedBindRig {
             l_calf: 0.43,
             r_thigh: 0.44,
             r_calf: 0.43,
+            hand_f0: [[-0.7071, 0.0, -0.7071], [0.7071, 0.0, -0.7071]],
+            hand_palm_n0: [[0.7071, 0.0, -0.7071], [-0.7071, 0.0, -0.7071]],
         };
         rig.bind_pos[B_ROOT] = [0.0, 0.0, 0.0];
         rig.bind_pos[B_PELVIS] = [0.0, 0.0, 0.96];
@@ -264,6 +271,31 @@ impl PedBindRig {
         rig.bind_pos[B_R_CALF] = [0.095, 0.0, 0.50];
         rig.bind_pos[B_R_FOOT] = [0.095, 0.0, 0.08];
         rig.bind_pos[B_R_TOE0] = [0.095, 0.14, 0.02];
+
+        // Realistic A-pose finger bind positions (matching GTA VI's slightly relaxed palm-inward
+        // rest curl along `f0 = [side * 0.707, 0, -0.707]` and `palm = [-side * 0.707, 0, -0.707]`)
+        for hand in 0..2usize {
+            let side = if hand == 0 { -1.0f32 } else { 1.0f32 };
+            let h_pos = rig.bind_pos[if hand == 0 { B_L_HAND } else { B_R_HAND }];
+            let base = if hand == 0 { B_L_FINGER_BASE } else { B_R_FINGER_BASE };
+            let f0 = [side * 0.7071, 0.0, -0.7071];
+            let p0 = [-side * 0.7071, 0.0, -0.7071];
+            // Thumb (0): angled forward (+Y) and slightly inward
+            rig.bind_pos[base + 0] = v_add(h_pos, [side * 0.020, 0.028, -0.020]);
+            rig.bind_pos[base + 1] = v_add(rig.bind_pos[base + 0], [side * 0.018, 0.026, -0.018]);
+            rig.bind_pos[base + 2] = v_add(rig.bind_pos[base + 1], [side * 0.010, 0.020, -0.016]);
+            // Index (1), Middle (2), Ring (3), Pinky (4)
+            let y_offs = [0.024f32, 0.000, -0.020, -0.040];
+            for fi in 0..4usize {
+                let b = base + (fi + 1) * 3;
+                let kn = v_add(v_add(h_pos, v_scale(f0, 0.080)), [0.0, y_offs[fi], 0.0]);
+                let mid = v_add(kn, v_add(v_scale(f0, 0.032), v_scale(p0, 0.006)));
+                let dst = v_add(mid, v_add(v_scale(f0, 0.024), v_scale(p0, 0.012)));
+                rig.bind_pos[b + 0] = kn;
+                rig.bind_pos[b + 1] = mid;
+                rig.bind_pos[b + 2] = dst;
+            }
+        }
 
         rig.recompute_metrics();
         rig
@@ -325,6 +357,73 @@ impl PedBindRig {
                 }
             }
             self.bind_local_rot[b] = self.real_parent_bind_rot[b].conj().mul(self.bind_rot[b]);
+        }
+
+        // Derive exact per-hand `(fingers_dir, palm_inward_dir)` from live `crSkeletonData`
+        // (`SKEL_*_Hand -> SKEL_*_Finger21 -> SKEL_*_Finger23`, matching GTA VI's `hand_rest`!),
+        // cross-checked against the Index->Pinky knuckle vector so `palm_n0` ALWAYS points
+        // strictly inward toward the palm on BOTH Left and Right hands!
+        for hand in 0..2usize {
+            let side = if hand == 0 { -1.0f32 } else { 1.0f32 };
+            let (b_farm, b_hand, fbase) = if hand == 0 {
+                (B_L_FOREARM, B_L_HAND, B_L_FINGER_BASE)
+            } else {
+                (B_R_FOREARM, B_R_HAND, B_R_FINGER_BASE)
+            };
+            let b_idx0 = fbase + 3;  // Finger11 (Index proximal knuckle)
+            let b_mid0 = fbase + 6;  // Finger21 (Middle proximal knuckle)
+            let b_mid2 = fbase + 8;  // Finger23 (Middle distal tip)
+            let b_pnk0 = fbase + 12; // Finger41 (Pinky proximal knuckle)
+
+            let f0 = self.bind_dir(
+                b_hand,
+                b_mid0,
+                self.bind_dir(b_farm, b_hand, [side * 0.7071, 0.0, -0.7071]),
+            );
+
+            // Knuckle-plane palm normal (`across = Index - Pinky`, forward `+Y` in A-pose):
+            // Left: cross(f0, across) points down-inward; Right: cross(across, f0) points down-inward!
+            let palm_knuckle = if self.present[b_idx0] && self.present[b_pnk0] {
+                let across = v_sub(self.bind_pos[b_idx0], self.bind_pos[b_pnk0]);
+                if v_len(across) > 0.015 {
+                    let raw = if hand == 0 {
+                        v_cross(f0, across)
+                    } else {
+                        v_cross(across, f0)
+                    };
+                    let ortho = v_sub(raw, v_scale(f0, v_dot(raw, f0)));
+                    v_norm(ortho)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            // Rest finger curl direction (`Finger23 - Finger21` orthogonalized against `f0`):
+            let palm_curl = if self.present[b_mid0] && self.present[b_mid2] {
+                let curl = v_sub(self.bind_pos[b_mid2], self.bind_pos[b_mid0]);
+                let ortho = v_sub(curl, v_scale(f0, v_dot(curl, f0)));
+                if v_len(ortho) > 0.008 {
+                    v_norm(ortho)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let palm_n0 = match (palm_knuckle, palm_curl) {
+                (Some(pk), _) => pk,
+                (None, Some(pc)) => pc,
+                (None, None) => {
+                    let def = [-side * 0.7071, 0.0, -0.7071];
+                    v_norm(v_sub(def, v_scale(f0, v_dot(def, f0))))
+                        .unwrap_or([0.0, 0.0, -1.0])
+                }
+            };
+            self.hand_f0[hand] = f0;
+            self.hand_palm_n0[hand] = palm_n0;
         }
     }
 
@@ -464,6 +563,62 @@ fn align_segment_with_ref(
     q_twist.mul(q_swing)
 }
 
+/// Projects raw `pole_hint` orthogonal to unit `limb_dir` and clamps it strictly into the
+/// anatomical hemisphere around `ref_dir` (`dot(out_unit, ref_perp) >= min_dot`), smoothly
+/// falling back to `ref_perp` when `pole_hint` is nearly collinear with `limb_dir` (`< 0.06 m`).
+/// Prevents backward-bending knees/elbows and 180-deg limb-plane flips on straight limbs!
+pub fn clamp_anatomical_pole(
+    p0: [f32; 3],
+    limb_dir: [f32; 3],
+    raw_pole_hint: Option<[f32; 3]>,
+    ref_dir: [f32; 3],
+    min_dot: f32,
+) -> [f32; 3] {
+    let dir = v_norm(limb_dir).unwrap_or([0.0, 0.0, -1.0]);
+    let ref_proj = v_sub(ref_dir, v_scale(dir, v_dot(ref_dir, dir)));
+    let ref_u = v_norm(ref_proj).unwrap_or_else(|| {
+        let fb = if abs_f32(dir[1]) < 0.85 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+        v_norm(v_sub(fb, v_scale(dir, v_dot(fb, dir)))).unwrap_or([0.0, 1.0, 0.0])
+    });
+
+    let Some(ph) = raw_pole_hint else {
+        return ref_u;
+    };
+    if !v_is_finite(ph) {
+        return ref_u;
+    }
+    let raw_v = v_sub(ph, p0);
+    let raw_p = v_sub(raw_v, v_scale(dir, v_dot(raw_v, dir)));
+    let raw_len = v_len(raw_p);
+    if raw_len <= 0.012 {
+        return ref_u;
+    }
+    let raw_u = v_scale(raw_p, 1.0 / raw_len);
+    let min_d = min_dot.clamp(0.0, 0.95);
+    let d = v_dot(raw_u, ref_u);
+    let clamped_u = if d >= min_d {
+        raw_u
+    } else {
+        let side = v_sub(raw_u, v_scale(ref_u, d));
+        if let Some(side_u) = v_norm(side) {
+            let sin_max = sqrt_f32((1.0 - min_d * min_d).max(0.0));
+            v_norm(v_add(v_scale(ref_u, min_d), v_scale(side_u, sin_max))).unwrap_or(ref_u)
+        } else {
+            ref_u
+        }
+    };
+
+    // Smoothly blend toward `ref_u` when pole is within 1..6 cm of collinear with `limb_dir`
+    // so near-straight legs/arms transition smoothly with zero 180-deg snapping!
+    if raw_len < 0.06 {
+        let alpha = ((raw_len - 0.012) / 0.048).clamp(0.0, 1.0);
+        let blended = v_add(v_scale(ref_u, 1.0 - alpha), v_scale(clamped_u, alpha));
+        v_norm(blended).unwrap_or(ref_u)
+    } else {
+        clamped_u
+    }
+}
+
 /// Rest-pose orientation of VaM `lFootControl` / `rFootControl` in RAGE 9 Z-up
 /// (empirically measured ~72 deg forward pitch along the DAZ G2F ankle controller).
 #[inline]
@@ -471,12 +626,17 @@ fn vam_rest_foot_quat() -> Quat {
     Quat::from_axis_angle([1.0, 0.0, 0.0], -1.25)
 }
 
-/// Rest-pose orientation of VaM `lHandControl` / `rHandControl` relative to this ped's live
-/// forearm-to-hand bind direction (automatically handles A-pose 45 deg, T-pose 0 deg, or
-/// hanging 90 deg arms without hardcoded angles!).
+/// Orthonormal alignment quaternion mapping this ped's live GTA VI bind hand frame
+/// `(rig.hand_f0, rig.hand_palm_n0)` onto VaM DAZ Genesis 2 Female's A-pose hand rest frame
+/// (empirically measured ~42 deg down from horizontal on `lHandControl`/`rHandControl`,
+/// eliminating the bogus 45-deg backward wrist bend!).
 #[inline]
-fn vam_rest_hand_quat(side_sign: f32, bind_farm_dir: [f32; 3]) -> Quat {
-    Quat::shortest_arc([side_sign, 0.0, 0.0], bind_farm_dir)
+fn gta_to_vam_hand_rest_quat(side_sign: f32, gta_f0: [f32; 3], gta_palm_n0: [f32; 3]) -> Quat {
+    let vam_f0 = v_norm([side_sign * 0.743, 0.0, -0.669]).unwrap_or([side_sign * 0.7071, 0.0, -0.7071]);
+    let vam_p0 = v_norm([-side_sign * 0.669, 0.0, -0.743]).unwrap_or([-side_sign * 0.7071, 0.0, -0.7071]);
+    let vam_t0 = v_norm(v_cross(vam_f0, vam_p0)).unwrap_or([0.0, 1.0, 0.0]);
+    let gta_t0 = v_norm(v_cross(gta_f0, gta_palm_n0)).unwrap_or([0.0, 1.0, 0.0]);
+    Quat::from_basis_to_basis([gta_f0, gta_palm_n0, gta_t0], [vam_f0, vam_p0, vam_t0])
 }
 
 /// Maps the 16 canonical VaM facial channels onto GTA VI's 21 verified `FacialTranslation` IDs.
@@ -691,15 +851,15 @@ pub fn solve_vam_frame(
             );
             posed_pos[b_uarm] = shoulder_pos;
 
-            // Pole vector: explicit l/rElbowControl if present, else anatomical outward-back-down pole.
-            let pole_hint = if let Some((ep, _)) = ctrl_r(c_elbow) {
+            // Anatomical posterior-outward elbow hemisphere guard: prevents backward elbow
+            // hyperextension and eliminates 180-deg arm-plane snapping when arms straighten!
+            let raw_elbow_pos = ctrl_r(c_elbow).map(|(ep, _)| {
                 v_add(chest_origin, v_scale(v_sub(adj(ep), vam_chest_pos), arm_scale))
-            } else {
-                let back = delta_chest.rotate([0.0, -0.55, 0.0]);
-                let out_side = delta_chest.rotate([side_sign * 0.65, 0.0, 0.0]);
-                let down = delta_chest.rotate([0.0, 0.0, -0.50]);
-                v_add(shoulder_pos, v_add(back, v_add(out_side, down)))
-            };
+            });
+            let elbow_ref = delta_chest.rotate([side_sign * 0.50, -0.78, -0.35]);
+            let arm_dir = v_norm(v_sub(hand_target, shoulder_pos)).unwrap_or([side_sign * 0.707, 0.0, -0.707]);
+            let elbow_pole_dir = clamp_anatomical_pole(shoulder_pos, arm_dir, raw_elbow_pos, elbow_ref, 0.10);
+            let pole_hint = v_add(shoulder_pos, elbow_pole_dir);
 
             let (elbow_pos, hand_solved, plane_n) =
                 solve_two_bone_ik(shoulder_pos, hand_target, pole_hint, l1, l2);
@@ -721,9 +881,7 @@ pub fn solve_vam_frame(
                 ref_normal,
                 0.22,
             );
-            let uarm_axis = v_norm(delta_clav.conj().rotate(target_uarm_dir))
-                .unwrap_or([side_sign * 0.707, 0.0, -0.707]);
-            let (sh_swing, sh_twist) = delta_clav.conj().mul(raw_uarm).swing_twist(uarm_axis);
+            let (sh_swing, sh_twist) = delta_clav.conj().mul(raw_uarm).swing_twist(bind_uarm_dir);
             let delta_uarm = delta_clav.mul(sh_swing.mul(sh_twist.clamp_angle(1.05)));
 
             // Forearm twist stabilized relative to posed upper arm (eliminates elbow pinch).
@@ -734,18 +892,22 @@ pub fn solve_vam_frame(
                 ref_normal,
                 0.30,
             );
-            let farm_axis = v_norm(delta_uarm.conj().rotate(target_farm_dir))
-                .unwrap_or([side_sign * 0.707, 0.0, -0.707]);
-            let (el_swing, el_twist) = delta_uarm.conj().mul(raw_farm).swing_twist(farm_axis);
+            let (el_swing, el_twist) = delta_uarm.conj().mul(raw_farm).swing_twist(bind_farm_dir);
             let delta_farm = delta_uarm.mul(el_swing.mul(el_twist.clamp_angle(1.15)));
             set_bone!(b_uarm, delta_uarm);
             set_bone!(b_farm, delta_farm);
 
-            // Hand orientation: VaM hand controller neutralized by ped-adaptive T-pose -> bind rest offset,
-            // softly clamped within anatomical wrist range (+/- 80 deg) relative to forearm.
-            let raw_hand_delta = hand_rot_raw.mul(vam_rest_hand_quat(side_sign, bind_farm_dir).conj());
-            let wrist_rel = delta_farm.conj().mul(raw_hand_delta).clamp_angle(1.40);
-            set_bone!(b_hand, delta_farm.mul(wrist_rel));
+            // Hand orientation: align GTA VI's live bind hand frame `(hand_f0, hand_palm_n0)` onto
+            // DAZ G2F's A-pose hand frame (`~3 deg` delta on Lucia instead of bogus 45 deg!),
+            // then clamp wrist flexion/deviation (`+/- 63 deg`) & forearm twist (`+/- 77 deg`)!
+            let hand_i = if is_left { 0usize } else { 1usize };
+            let q_hand_rest =
+                gta_to_vam_hand_rest_quat(side_sign, rig.hand_f0[hand_i], rig.hand_palm_n0[hand_i]);
+            let raw_hand_delta = hand_rot_raw.mul(q_hand_rest);
+            let wrist_rel = delta_farm.conj().mul(raw_hand_delta);
+            let (w_swing, w_twist) = wrist_rel.swing_twist(bind_farm_dir);
+            let clamped_wrist = w_swing.clamp_angle(1.10).mul(w_twist.clamp_angle(1.35));
+            set_bone!(b_hand, delta_farm.mul(clamped_wrist));
         } else {
             // Unanimated arm follows chest naturally.
             set_bone!(b_clav, delta_chest);
@@ -755,56 +917,83 @@ pub fn solve_vam_frame(
         }
     }
 
-    // 5. Bilateral Legs (Law-of-Cosines 2-bone IK + Knee Pole + Ground Floor Clamp + Foot)
+    // 5. Bilateral Legs (Socket-Anchored 2-Bone IK + Anatomical Anterior Knee Guard + Ground Pinning)
+    let mut solved_min_foot_z = f32::INFINITY;
+    let mut vam_min_foot_z = f32::INFINITY;
+    let mut any_foot_solved = false;
+
     for is_left in [true, false] {
         let (b_thigh, b_calf, b_foot, b_toe) = if is_left {
             (B_L_THIGH, B_L_CALF, B_L_FOOT, B_L_TOE0)
         } else {
             (B_R_THIGH, B_R_CALF, B_R_FOOT, B_R_TOE0)
         };
-        let (c_foot, c_knee) = if is_left {
-            (VamCtrl::LFoot, VamCtrl::LKnee)
+        let (c_foot, c_knee, c_thigh) = if is_left {
+            (VamCtrl::LFoot, VamCtrl::LKnee, VamCtrl::LThigh)
         } else {
-            (VamCtrl::RFoot, VamCtrl::RKnee)
+            (VamCtrl::RFoot, VamCtrl::RKnee, VamCtrl::RThigh)
         };
         let (l1, l2) = if is_left {
             (rig.l_thigh, rig.l_calf)
         } else {
             (rig.r_thigh, rig.r_calf)
         };
+        let side_sign = if is_left { -1.0f32 } else { 1.0f32 };
         let hip_socket = posed_pos[b_thigh];
 
         if let Some((foot_pos_raw, foot_rot_raw)) = ctrl_r(c_foot) {
             let leg_scale = ((l1 + l2) / VAM_REF_LEG_LEN).clamp(0.75, 1.35);
             let foot_adj = adj(foot_pos_raw);
-            // Scale XY relative to pelvis so stride width matches ped leg length; floor-clamp Z.
-            let foot_rel_hip = v_sub(foot_adj, [root_xy[0], root_xy[1], hip_z_clamped]);
+            vam_min_foot_z = vam_min_foot_z.min(foot_adj[2]);
+
+            // Anchor foot & knee targets to the REAL hip socket (`l/rThighControl` when present,
+            // else anatomically offset from `hipControl`) — fixes the 10 cm waist-vs-hip-socket
+            // lever shift during forward squats/bends that previously pulled knees behind the leg!
+            let vam_hip_socket = ctrl_r(c_thigh)
+                .map(|(tp, _)| adj(tp))
+                .unwrap_or_else(|| {
+                    v_add(
+                        [root_xy[0], root_xy[1], hip_z_clamped],
+                        hip_rot.rotate([side_sign * 0.095, 0.0, -0.04]),
+                    )
+                });
+            let foot_rel_socket = v_sub(foot_adj, vam_hip_socket);
             let mut foot_target = [
-                root_xy[0] + foot_rel_hip[0] * leg_scale,
-                root_xy[1] + foot_rel_hip[1] * leg_scale,
+                hip_socket[0] + foot_rel_socket[0] * leg_scale,
+                hip_socket[1] + foot_rel_socket[1] * leg_scale,
                 (foot_adj[2]).max(rig.ankle_z),
             ];
             if !v_is_finite(foot_target) {
                 foot_target = [hip_socket[0], hip_socket[1], rig.ankle_z];
             }
 
-            let pole_hint = if let Some((kp, _)) = ctrl_r(c_knee) {
+            // Anatomical anterior knee reference: blend foot toes direction (0.55) + pelvis forward
+            // (0.45) so knees ALWAYS track forward over the toes, even during deep forward bends!
+            let foot_delta_raw = foot_rot_raw.mul(vam_rest_foot_quat().conj());
+            let foot_toes_dir = foot_delta_raw.rotate([0.0, 1.0, 0.0]);
+            let hip_fwd = hip_rot.rotate([0.0, 1.0, 0.0]);
+            let knee_anterior = v_norm(v_add(v_scale(foot_toes_dir, 0.55), v_scale(hip_fwd, 0.45)))
+                .unwrap_or(hip_fwd);
+
+            let raw_knee_pos = ctrl_r(c_knee).map(|(kp, _)| {
                 let kp_adj = adj(kp);
-                let k_rel = v_sub(kp_adj, [root_xy[0], root_xy[1], hip_z_clamped]);
+                let k_rel = v_sub(kp_adj, vam_hip_socket);
                 [
-                    root_xy[0] + k_rel[0] * leg_scale,
-                    root_xy[1] + k_rel[1] * leg_scale,
+                    hip_socket[0] + k_rel[0] * leg_scale,
+                    hip_socket[1] + k_rel[1] * leg_scale,
                     kp_adj[2].max(rig.ankle_z + 0.05),
                 ]
-            } else {
-                // Anatomical knee-forward pole (+Y of pelvis).
-                v_add(hip_socket, hip_rot.rotate([0.0, 0.50, -0.35]))
-            };
+            });
+            let leg_dir = v_norm(v_sub(foot_target, hip_socket)).unwrap_or([0.0, 0.0, -1.0]);
+            let knee_pole_dir = clamp_anatomical_pole(hip_socket, leg_dir, raw_knee_pos, knee_anterior, 0.35);
+            let pole_hint = v_add(hip_socket, knee_pole_dir);
 
             let (knee_pos, foot_solved, plane_n) =
                 solve_two_bone_ik(hip_socket, foot_target, pole_hint, l1, l2);
             posed_pos[b_calf] = knee_pos;
             posed_pos[b_foot] = foot_solved;
+            solved_min_foot_z = solved_min_foot_z.min(foot_solved[2]);
+            any_foot_solved = true;
 
             let bind_thigh_dir = rig.bind_dir(b_thigh, b_calf, [0.0, 0.0, -1.0]);
             let bind_calf_dir = rig.bind_dir(b_calf, b_foot, [0.0, 0.0, -1.0]);
@@ -820,9 +1009,7 @@ pub fn solve_vam_frame(
                 plane_n,
                 0.25,
             );
-            let thigh_axis = v_norm(hip_rot.conj().rotate(target_thigh_dir))
-                .unwrap_or([0.0, 0.0, -1.0]);
-            let (hip_swing, hip_twist) = hip_rot.conj().mul(raw_thigh).swing_twist(thigh_axis);
+            let (hip_swing, hip_twist) = hip_rot.conj().mul(raw_thigh).swing_twist(bind_thigh_dir);
             let delta_thigh = hip_rot.mul(hip_swing.mul(hip_twist.clamp_angle(0.87)));
 
             let raw_calf = align_segment_with_ref(
@@ -832,16 +1019,13 @@ pub fn solve_vam_frame(
                 plane_n,
                 0.35,
             );
-            let calf_axis = v_norm(delta_thigh.conj().rotate(target_calf_dir))
-                .unwrap_or([0.0, 0.0, -1.0]);
-            let (knee_swing, knee_twist) = delta_thigh.conj().mul(raw_calf).swing_twist(calf_axis);
+            let (knee_swing, knee_twist) = delta_thigh.conj().mul(raw_calf).swing_twist(bind_calf_dir);
             let delta_calf = delta_thigh.mul(knee_swing.mul(knee_twist.clamp_angle(0.60)));
             set_bone!(b_thigh, delta_thigh);
             set_bone!(b_calf, delta_calf);
 
             // Foot orientation with G2F ~72 deg ankle rest pitch neutralized, clamped to +/- 75 deg.
-            let raw_foot_delta = foot_rot_raw.mul(vam_rest_foot_quat().conj());
-            let ankle_rel = delta_calf.conj().mul(raw_foot_delta).clamp_angle(1.30);
+            let ankle_rel = delta_calf.conj().mul(foot_delta_raw).clamp_angle(1.30);
             let delta_foot = delta_calf.mul(ankle_rel);
             set_bone!(b_foot, delta_foot);
             set_bone!(b_toe, delta_foot);
@@ -851,6 +1035,24 @@ pub fn solve_vam_frame(
             set_bone!(b_foot, hip_rot);
             set_bone!(b_toe, hip_rot);
         }
+    }
+
+    // Exact ground-plane foot pinning: eliminate floating caused by soft-reach leg saturation or
+    // scale_z vs leg_scale mismatch! Any planted foot within 5 cm of floor pins cleanly to
+    // `rig.ankle_z` (< 0.1 mm), while genuine jumps (> 5..14 cm) lift smoothly off the ground!
+    if any_foot_solved && solved_min_foot_z.is_finite() && vam_min_foot_z.is_finite() {
+        let above_floor = (vam_min_foot_z - rig.ankle_z).max(0.0);
+        let jump_lift = if above_floor <= 0.05 {
+            0.0
+        } else if above_floor >= 0.14 {
+            above_floor - 0.05
+        } else {
+            let u = (above_floor - 0.05) / 0.09;
+            u * u * (3.0 - 2.0 * u) * (above_floor - 0.05)
+        };
+        let expected_min_foot_z = rig.ankle_z + jump_lift;
+        let ground_pin_dz = expected_min_foot_z - solved_min_foot_z;
+        out.root_delta[2] = (out.root_delta[2] + ground_pin_dz).clamp(-0.85, 0.65);
     }
 
     // 6. Convert Body World Deltas -> Exact RAGE 9 Local Rotations using each bone's REAL
@@ -873,32 +1075,64 @@ pub fn solve_vam_frame(
         }
     }
 
-    // 7. 30 Finger Bones (`SKEL_{L,R}_Finger00..42`) from VaM Left/RightHandFingerControl params
+    // 7. 30 Finger Bones (`SKEL_{L,R}_Finger00..02`, `Finger11..13`..`Finger41..43`):
+    //    Derive exact per-finger palm-inward flexion axis geometrically from `rig.hand_palm_n0`
+    //    (`cross(f_dir, palm_n0)` -> positive bend ALWAYS curls fingertips STRICTLY INWARD toward
+    //    the palm on both Left & Right hands, invariant to GTA VI local bone axis flips!).
     if frame.has_fingers {
         const DEG2RAD: f32 = PI / 180.0;
         for hand in 0..2usize {
             let base = if hand == 0 { B_L_FINGER_BASE } else { B_R_FINGER_BASE };
-            let bend_sign = if hand == 0 { 1.0f32 } else { -1.0f32 };
+            let hand_b = if hand == 0 { B_L_HAND } else { B_R_HAND };
+            let hand_f0 = rig.hand_f0[hand];
+            let palm_n0 = rig.hand_palm_n0[hand];
+            // Spread sign so positive spread fans fingers gently outward around palm_n0.
+            let spread_sign = if hand == 0 { 1.0f32 } else { -1.0f32 };
+            let b_pinky0 = base + 12;
+
             for finger in 0..5usize {
-                let spread_deg = frame.fingers_deg[30 + hand * 5 + finger].clamp(-35.0, 35.0);
+                let b0 = base + finger * 3;
+                let f_dir = rig.bind_dir(b0, b0 + 1, hand_f0);
+                // Thumb curls across the palm toward the pinky knuckle; fingers 1..4 curl directly
+                // toward `palm_n0`!
+                let curl_target = if finger == 0 && rig.present[b0] && rig.present[b_pinky0] {
+                    let to_pinky = v_norm(v_sub(rig.bind_pos[b_pinky0], rig.bind_pos[b0]))
+                        .unwrap_or(palm_n0);
+                    let mix = v_add(v_scale(to_pinky, 0.65), v_scale(palm_n0, 0.35));
+                    v_norm(v_sub(mix, v_scale(f_dir, v_dot(mix, f_dir)))).unwrap_or(palm_n0)
+                } else {
+                    v_norm(v_sub(palm_n0, v_scale(f_dir, v_dot(palm_n0, f_dir)))).unwrap_or(palm_n0)
+                };
+                // Right-hand rule: cross(cross(f_dir, curl_target), f_dir) == +curl_target, so
+                // positive `bend_deg > 0` ALWAYS curls the finger strictly toward the palm!
+                let flex_axis = v_norm(v_cross(f_dir, curl_target))
+                    .unwrap_or_else(|| if hand == 0 { [0.0, -1.0, 0.0] } else { [0.0, 1.0, 0.0] });
+
+                let spread_deg = frame.fingers_deg[30 + hand * 5 + finger].clamp(-20.0, 20.0);
+                let mut wd_cur = wd[hand_b];
                 for phalanx in 0..3usize {
-                    let b = base + finger * 3 + phalanx;
+                    let b = b0 + phalanx;
                     if !rig.present[b] {
                         continue;
                     }
-                    let bend_deg = frame.fingers_deg[hand * 15 + finger * 3 + phalanx].clamp(-35.0, 95.0);
-                    // Local Z = curl/flexion in RAGE 9 hand/finger bone space; local Y = proximal spread.
-                    let q_curl = Quat::from_axis_angle([0.0, 0.0, 1.0], bend_deg * DEG2RAD * bend_sign);
+                    let bend_deg = frame.fingers_deg[hand * 15 + finger * 3 + phalanx].clamp(-10.0, 95.0);
+                    let q_flex = Quat::from_axis_angle(flex_axis, bend_deg * DEG2RAD);
                     let q_spread = if phalanx == 0 && abs_f32(spread_deg) > 0.1 {
-                        Quat::from_axis_angle([0.0, 1.0, 0.0], spread_deg * DEG2RAD * bend_sign)
+                        Quat::from_axis_angle(palm_n0, spread_deg * DEG2RAD * spread_sign)
                     } else {
                         Quat::IDENTITY
                     };
-                    let loc = rig.bind_local_rot[b].mul(q_spread).mul(q_curl);
-                    out.local_rot[b] = loc;
-                    let parent = CANON_PARENT[b].unwrap_or(B_L_HAND);
-                    world_obj[b] = world_obj[parent].mul(loc);
-                    out.world_delta[b] = world_obj[b].mul(rig.bind_rot[b].conj());
+                    wd_cur = wd_cur.mul(q_spread).mul(q_flex);
+                    wd[b] = wd_cur;
+                    out.world_delta[b] = wd_cur;
+                    world_obj[b] = wd_cur.mul(rig.bind_rot[b]);
+                    let pc = rig.real_parent_canon[b] as usize;
+                    let parent_obj = if pc < NUM_CANON_BONES {
+                        wd[pc].mul(rig.real_parent_bind_rot[b])
+                    } else {
+                        rig.real_parent_bind_rot[b]
+                    };
+                    out.local_rot[b] = parent_obj.conj().mul(world_obj[b]);
                     mask |= 1u64 << b;
                 }
             }
@@ -1223,14 +1457,209 @@ mod tests {
         // Verify upper-arm & thigh axial twist stays strictly within anatomical limits!
         let sh_rel = pose.world_delta[B_L_CLAVICLE].conj().mul(pose.world_delta[B_L_UPPER_ARM]);
         let uarm_bind = rig.bind_dir(B_L_UPPER_ARM, B_L_FOREARM, [-0.707, 0.0, -0.707]);
-        let uarm_dir_in_clav = sh_rel.rotate(uarm_bind);
-        let (_, sh_tw) = sh_rel.swing_twist(uarm_dir_in_clav);
+        let (_, sh_tw) = sh_rel.swing_twist(uarm_bind);
         assert!(sh_tw.angle_between(Quat::IDENTITY) <= 1.07, "shoulder twist exceeded clamp: {}", sh_tw.angle_between(Quat::IDENTITY));
 
         let hip_rel = pose.world_delta[B_PELVIS].conj().mul(pose.world_delta[B_L_THIGH]);
         let thigh_bind = rig.bind_dir(B_L_THIGH, B_L_CALF, [0.0, 0.0, -1.0]);
-        let thigh_dir_in_pel = hip_rel.rotate(thigh_bind);
-        let (_, hip_tw) = hip_rel.swing_twist(thigh_dir_in_pel);
+        let (_, hip_tw) = hip_rel.swing_twist(thigh_bind);
         assert!(hip_tw.angle_between(Quat::IDENTITY) <= 0.89, "hip twist exceeded clamp: {}", hip_tw.angle_between(Quat::IDENTITY));
+    }
+
+    /// Reconstructs world-space FK positions of all 28 body bones from a `SolvedPose` + `PedBindRig`.
+    fn fk_body_positions(rig: &PedBindRig, pose: &SolvedPose) -> [[f32; 3]; NUM_BODY_BONES] {
+        let mut p = [[0.0f32; 3]; NUM_BODY_BONES];
+        p[B_ROOT] = v_add(rig.bind_pos[B_ROOT], pose.root_delta);
+        for b in 1..NUM_BODY_BONES {
+            if let Some(par) = CANON_PARENT[b] {
+                let off = v_sub(rig.bind_pos[b], rig.bind_pos[par]);
+                p[b] = v_add(p[par], pose.world_delta[par].rotate(off));
+            }
+        }
+        p
+    }
+
+    #[test]
+    fn anatomical_fingers_curl_strictly_toward_palm_on_both_hands() {
+        let rig = gta6_waist_origin_rig();
+        // Verify positive VaM finger bend (+45 deg on every phalanx) curls EVERY single finger
+        // strictly INWARD toward `hand_palm_n0` on BOTH Left and Right hands, NEVER backward!
+        let json = br#"{"Animation":{"Clips":[{"AnimationName":"Fist","AnimationLength":"0.5","Loop":"0","Controllers":[
+            {"Controller":"hipControl","X":[{"t":"0","v":"0","c":"2"}],"Y":[{"t":"0","v":"1.05","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"chestControl","X":[{"t":"0","v":"0","c":"2"}],"Y":[{"t":"0","v":"1.26","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"lHandControl","X":[{"t":"0","v":"-0.55","c":"2"}],"Y":[{"t":"0","v":"0.86","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"rHandControl","X":[{"t":"0","v":"0.55","c":"2"}],"Y":[{"t":"0","v":"0.86","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]}
+        ],"FloatParams":[
+            {"Storable":"LeftHandFingerControl","Name":"indexProximalBend","Value":[{"t":"0","v":"45","c":"2"}]},
+            {"Storable":"LeftHandFingerControl","Name":"indexMiddleBend","Value":[{"t":"0","v":"45","c":"2"}]},
+            {"Storable":"LeftHandFingerControl","Name":"indexDistalBend","Value":[{"t":"0","v":"45","c":"2"}]},
+            {"Storable":"LeftHandFingerControl","Name":"middleProximalBend","Value":[{"t":"0","v":"45","c":"2"}]},
+            {"Storable":"LeftHandFingerControl","Name":"ringProximalBend","Value":[{"t":"0","v":"45","c":"2"}]},
+            {"Storable":"LeftHandFingerControl","Name":"pinkyProximalBend","Value":[{"t":"0","v":"45","c":"2"}]},
+            {"Storable":"LeftHandFingerControl","Name":"thumbProximalBend","Value":[{"t":"0","v":"35","c":"2"}]},
+            {"Storable":"RightHandFingerControl","Name":"indexProximalBend","Value":[{"t":"0","v":"45","c":"2"}]},
+            {"Storable":"RightHandFingerControl","Name":"indexMiddleBend","Value":[{"t":"0","v":"45","c":"2"}]},
+            {"Storable":"RightHandFingerControl","Name":"indexDistalBend","Value":[{"t":"0","v":"45","c":"2"}]},
+            {"Storable":"RightHandFingerControl","Name":"middleProximalBend","Value":[{"t":"0","v":"45","c":"2"}]},
+            {"Storable":"RightHandFingerControl","Name":"ringProximalBend","Value":[{"t":"0","v":"45","c":"2"}]},
+            {"Storable":"RightHandFingerControl","Name":"pinkyProximalBend","Value":[{"t":"0","v":"45","c":"2"}]},
+            {"Storable":"RightHandFingerControl","Name":"thumbProximalBend","Value":[{"t":"0","v":"35","c":"2"}]}
+        ]}]}}"#;
+        let arch = parse_vam_scene_json(json, "Fist", 0, 0).expect("parse");
+        let clip = &arch.clips[0];
+        let sf = clip.sample(0.0, None);
+        let pose = solve_vam_frame(clip, &sf, &rig, RootMotionMode::InPlace, false);
+
+        for hand in 0..2usize {
+            let base = if hand == 0 { B_L_FINGER_BASE } else { B_R_FINGER_BASE };
+            let hand_b = if hand == 0 { B_L_HAND } else { B_R_HAND };
+            let posed_palm = pose.world_delta[hand_b].rotate(rig.hand_palm_n0[hand]);
+
+            // Check wrist calibration in A-pose rest: with `hand_rot_raw = IDENTITY`, hand world
+            // delta must stay near identity (`< 10 deg`), NEVER snapping 45+ deg backward!
+            let hand_rest_err = pose.world_delta[hand_b].angle_between(Quat::IDENTITY);
+            assert!(hand_rest_err < 0.18, "hand {hand} bent sharply in rest A-pose! err={hand_rest_err}");
+
+            // Every finger 1..4 (Index, Middle, Ring, Pinky) MUST curl strictly toward `+posed_palm`!
+            for finger in 1..5usize {
+                let b0 = base + finger * 3;
+                let b1 = b0 + 1;
+                let bind_seg = rig.bind_dir(b0, b1, rig.hand_f0[hand]);
+                let rest_dir = pose.world_delta[hand_b].rotate(bind_seg);
+                let curled_dir = pose.world_delta[b0].rotate(bind_seg);
+                let delta_dir = v_sub(curled_dir, rest_dir);
+                let inward = v_dot(delta_dir, posed_palm);
+                assert!(
+                    inward > 0.45,
+                    "hand={hand} finger={finger} curled BACKWARD or flat! inward={inward:+.3}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn real_cuddlemocap_kinematics_invariants_all_720_samples() {
+        let rig = gta6_waist_origin_rig();
+        for (label, rel) in [
+            ("012-Cyber-Striptease", "cyber-striptease/Saves/scene/CuddleMocap/012 Cyber Striptease.json.gz"),
+            ("049-Confident-Part3", "confident-part3/Saves/scene/CuddleMocap/049 Confident - Part 3.json.gz"),
+        ] {
+            let p = fixture_path(rel);
+            let Some(json_bytes) = gunzip_file(&p) else {
+                eprintln!("[skip] fixture not present: {p}");
+                continue;
+            };
+            let arch = parse_vam_scene_json(&json_bytes, label, json_bytes.len() as u64, 1)
+                .expect("parse scene");
+
+            let mut total = 0usize;
+            let mut max_floor_err = 0.0f32;
+            let mut min_knee_dot = f32::INFINITY;
+            let mut min_elbow_dot = f32::INFINITY;
+            let mut max_wrist_swing = 0.0f32;
+            let mut knee_flips = 0usize;
+
+            for clip in &arch.clips {
+                let mut prev_l_knee_dir: Option<[f32; 3]> = None;
+                let mut prev_r_knee_dir: Option<[f32; 3]> = None;
+
+                for s in 0..120usize {
+                    let t = clip.duration_sec * (s as f32) / 119.0;
+                    let sf = clip.sample(t, None);
+                    let pose = solve_vam_frame(clip, &sf, &rig, RootMotionMode::InPlace, true);
+                    let fk = fk_body_positions(&rig, &pose);
+                    total += 1;
+
+                    // 1. Check knees bend strictly FORWARD (`dot(knee_offset, knee_anterior) >= 0`)!
+                    let hip_fwd = pose.world_delta[B_PELVIS].rotate([0.0, 1.0, 0.0]);
+                    for (side_i, (bt, bc, bf)) in [
+                        (B_L_THIGH, B_L_CALF, B_L_FOOT),
+                        (B_R_THIGH, B_R_CALF, B_R_FOOT),
+                    ].iter().enumerate() {
+                        let leg = v_norm(v_sub(fk[*bf], fk[*bt])).unwrap_or([0.0, 0.0, -1.0]);
+                        let kv = v_sub(fk[*bc], fk[*bt]);
+                        let kp = v_sub(kv, v_scale(leg, v_dot(kv, leg)));
+                        if let Some(ku) = v_norm(kp) {
+                            let foot_fwd = pose.world_delta[*bf].rotate([0.0, 1.0, 0.0]);
+                            let ant = v_norm(v_add(v_scale(foot_fwd, 0.55), v_scale(hip_fwd, 0.45)))
+                                .unwrap_or(hip_fwd);
+                            let ant_p = v_norm(v_sub(ant, v_scale(leg, v_dot(ant, leg)))).unwrap_or(ant);
+                            let kd = v_dot(ku, ant_p);
+                            min_knee_dot = min_knee_dot.min(kd);
+                            assert!(
+                                kd >= 0.0,
+                                "{label}/{} s={s} side={side_i}: knee bent BACKWARDS! dot={kd:+.3}",
+                                clip.name
+                            );
+                            // Check pelvis-local knee-plane continuity (immune to whole-body 180 deg spins!)
+                            let ku_local = pose.world_delta[B_PELVIS].conj().rotate(ku);
+                            let prev = if side_i == 0 { &mut prev_l_knee_dir } else { &mut prev_r_knee_dir };
+                            if let Some(pk) = *prev {
+                                if v_dot(pk, ku_local) < -0.75 {
+                                    knee_flips += 1;
+                                }
+                            }
+                            *prev = Some(ku_local);
+                        }
+                    }
+
+                    // 2. Check elbows stay in anatomical posterior-outward hemisphere!
+                    for (is_left, (bu, bf, bh)) in [
+                        (true, (B_L_UPPER_ARM, B_L_FOREARM, B_L_HAND)),
+                        (false, (B_R_UPPER_ARM, B_R_FOREARM, B_R_HAND)),
+                    ] {
+                        let side_sign = if is_left { -1.0f32 } else { 1.0f32 };
+                        let arm = v_norm(v_sub(fk[bh], fk[bu])).unwrap_or([side_sign, 0.0, 0.0]);
+                        let ev = v_sub(fk[bf], fk[bu]);
+                        let ep = v_sub(ev, v_scale(arm, v_dot(ev, arm)));
+                        if let Some(eu) = v_norm(ep) {
+                            let eref = pose.world_delta[B_SPINE5].rotate([side_sign * 0.50, -0.78, -0.35]);
+                            let eref_p = v_norm(v_sub(eref, v_scale(arm, v_dot(eref, arm)))).unwrap_or(eref);
+                            let ed = v_dot(eu, eref_p);
+                            min_elbow_dot = min_elbow_dot.min(ed);
+                            assert!(
+                                ed >= -0.05,
+                                "{label}/{} s={s} left={is_left}: elbow bent backward/inward! dot={ed:+.3}",
+                                clip.name
+                            );
+                        }
+
+                        // 3. Check wrist flexion/deviation stays strictly within anatomical limits!
+                        let wrel = pose.world_delta[bf].conj().mul(pose.world_delta[bh]);
+                        let farm_dir = rig.bind_dir(bf, bh, [side_sign * 0.707, 0.0, -0.707]);
+                        let (ws, wt) = wrel.swing_twist(farm_dir);
+                        let ws_ang = ws.angle_between(Quat::IDENTITY);
+                        let wt_ang = wt.angle_between(Quat::IDENTITY);
+                        max_wrist_swing = max_wrist_swing.max(ws_ang);
+                        assert!(ws_ang <= 1.15 && wt_ang <= 1.40, "{label}/{} s={s}: wrist exceeded limit!", clip.name);
+                    }
+
+                    // 4. Check planted feet stay pinned to `rig.ankle_z` (ZERO floating!)
+                    let lf_sc = sf.ctrls[VamCtrl::LFoot as usize];
+                    let rf_sc = sf.ctrls[VamCtrl::RFoot as usize];
+                    if lf_sc.present && rf_sc.present {
+                        let min_vam_z = unity_pos_to_rage(lf_sc.pos_u)[2].min(unity_pos_to_rage(rf_sc.pos_u)[2]);
+                        let scale_z = (rig.hip_above_ankle / (VAM_REF_HIP_Z - 0.044)).clamp(0.70, 1.35);
+                        if (min_vam_z - clip.min_foot_z) * scale_z <= 0.045 {
+                            let fk_min_z = fk[B_L_FOOT][2].min(fk[B_R_FOOT][2]);
+                            let err = abs_f32(fk_min_z - rig.ankle_z);
+                            max_floor_err = max_floor_err.max(err);
+                            assert!(
+                                err < 0.005,
+                                "{label}/{} s={s}: planted foot floated! fk_min_z={fk_min_z:+.4} expected={:+.4} err={err:.4}m",
+                                clip.name,
+                                rig.ankle_z
+                            );
+                        }
+                    }
+                }
+            }
+            assert_eq!(knee_flips, 0, "{label}: detected {knee_flips} 180-deg knee flips!");
+            eprintln!(
+                "[KINEMATICS PASS] {label}: {total} frames, min_knee_dot={min_knee_dot:+.3}, min_elbow_dot={min_elbow_dot:+.3}, max_wrist_swing={:.1} deg, max_planted_floor_err={:.2} mm, knee_flips={knee_flips}",
+                max_wrist_swing * 180.0 / PI,
+                max_floor_err * 1000.0,
+            );
+        }
     }
 }

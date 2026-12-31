@@ -369,6 +369,55 @@ impl Quat {
         (swing, twist)
     }
 
+    /// Exact rotation quaternion mapping right-handed orthonormal basis `src = [x0, y0, z0]`
+    /// onto right-handed orthonormal basis `dst = [x1, y1, z1]` (`R = dst * src^T`, Shepperd's method).
+    pub fn from_basis_to_basis(src: [[f32; 3]; 3], dst: [[f32; 3]; 3]) -> Self {
+        // Entry r[row][col] = sum_k dst[k][row] * src[k][col]
+        let mut r = [[0.0f32; 3]; 3];
+        for row in 0..3 {
+            for col in 0..3 {
+                r[row][col] = dst[0][row] * src[0][col]
+                    + dst[1][row] * src[1][col]
+                    + dst[2][row] * src[2][col];
+            }
+        }
+        let tr = r[0][0] + r[1][1] + r[2][2];
+        let q = if tr > 0.0 {
+            let s = sqrt_f32(tr + 1.0) * 2.0;
+            Self {
+                x: (r[2][1] - r[1][2]) / s,
+                y: (r[0][2] - r[2][0]) / s,
+                z: (r[1][0] - r[0][1]) / s,
+                w: 0.25 * s,
+            }
+        } else if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
+            let s = sqrt_f32((1.0 + r[0][0] - r[1][1] - r[2][2]).max(1e-12)) * 2.0;
+            Self {
+                x: 0.25 * s,
+                y: (r[0][1] + r[1][0]) / s,
+                z: (r[0][2] + r[2][0]) / s,
+                w: (r[2][1] - r[1][2]) / s,
+            }
+        } else if r[1][1] > r[2][2] {
+            let s = sqrt_f32((1.0 + r[1][1] - r[0][0] - r[2][2]).max(1e-12)) * 2.0;
+            Self {
+                x: (r[0][1] + r[1][0]) / s,
+                y: 0.25 * s,
+                z: (r[1][2] + r[2][1]) / s,
+                w: (r[0][2] - r[2][0]) / s,
+            }
+        } else {
+            let s = sqrt_f32((1.0 + r[2][2] - r[0][0] - r[1][1]).max(1e-12)) * 2.0;
+            Self {
+                x: (r[0][2] + r[2][0]) / s,
+                y: (r[1][2] + r[2][1]) / s,
+                z: 0.25 * s,
+                w: (r[1][0] - r[0][1]) / s,
+            }
+        };
+        q.canonical()
+    }
+
     /// Packs a unit quaternion into `i16` (`q * 32767.0`, canonical `w >= 0`).
     #[inline]
     pub fn pack_i16(self) -> [i16; 4] {
@@ -451,6 +500,15 @@ mod tests {
         let q = Quat::from_axis_angle([0.3, -0.7, 0.6], 1.42);
         let unpacked = Quat::unpack_i16(q.pack_i16());
         assert!(q.angle_between(unpacked) < 1e-3);
+    }
+
+    #[test]
+    fn basis_to_basis_rotation_exact() {
+        let q_ref = Quat::from_axis_angle([0.4, -0.6, 0.7], 1.15);
+        let src = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let dst = [q_ref.rotate(src[0]), q_ref.rotate(src[1]), q_ref.rotate(src[2])];
+        let q_got = Quat::from_basis_to_basis(src, dst);
+        assert!(q_got.angle_between(q_ref) < 1e-4, "basis rotation mismatch");
     }
 
     #[test]
