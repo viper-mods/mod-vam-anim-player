@@ -389,7 +389,7 @@ pub(crate) fn compute_blend_weight(
 
 fn format_diag_detail(d: &AnimHookDiagnostics, pb: Option<&ActivePlayback>) -> String {
     let hs = rage_anim::hook_state().label();
-    let hits = d.expr_hits + d.skel_hits;
+    let hits = d.pose_hits + d.upd_hits;
     if let Some(p) = pb {
         format!("{hs} | {} | {hits} hits", format_mmss(p.clip_time_sec))
     } else {
@@ -413,15 +413,17 @@ fn format_diag_description(
         _ => String::from("None"),
     };
     format!(
-        "Hook={} (expr={}/{} skel={}/{} fb={}) | Clip={} | DOFs: body={}/58 face={}/21 written={}",
+        "Hook={} (pose={}/{} upd={} hair={}/{} face={}/{} descs={}) | Clip={} | FaceDOFs={}/21 written={}",
         rage_anim::hook_state().label(),
-        d.expr_hits,
-        d.expr_calls,
-        d.skel_hits,
-        d.skel_calls,
-        if d.using_skel_fallback { "YES" } else { "NO" },
+        if d.pose_hooked { "ON" } else { "OFF" },
+        d.pose_hits,
+        d.upd_hits,
+        if d.hair_hooked { "ON" } else { "OFF" },
+        d.hair_hits,
+        if d.face_hooked { "ON" } else { "OFF" },
+        d.face_hits,
+        d.cached_descs,
         clip_info,
-        d.body_dofs_found,
         d.face_dofs_found,
         d.dofs_written,
     )
@@ -806,7 +808,7 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             begin_blend_out(&mut st, now_ms);
         }
 
-        rage_anim::publish_pose(skel, weight, &solved);
+        rage_anim::publish_pose(ped.address(), skel, weight, &solved);
         Ok(Flow::Continue)
     });
     state.borrow_mut().tick_task = Some(id);
@@ -1164,7 +1166,11 @@ impl MenuHandler for VamAnimMenu {
         let refresh = {
             let mut st = self.state.borrow_mut();
             st.menu_open = is_open;
-            if on_main && now.saturating_sub(st.last_menu_refresh_ms) >= MENU_REFRESH_MS {
+            // Only refresh menu rows on tick while actively playing (zero idle UI churn!).
+            if on_main
+                && st.playback.is_some()
+                && now.saturating_sub(st.last_menu_refresh_ms) >= MENU_REFRESH_MS
+            {
                 st.last_menu_refresh_ms = now;
                 true
             } else {
@@ -1210,7 +1216,7 @@ fn register(m: &mut Mod) {
         });
     }
 
-    // Initialize defaults, scan `mods\vam_anims\`, and probe/arm the RAGE 9 pre-expression hook.
+    // Initialize defaults and scan `mods\vam_anims\` (zero game hooks installed until first Play!).
     {
         let st = Rc::clone(&state);
         m.on_start(move |g| {
@@ -1221,12 +1227,11 @@ fn register(m: &mut Mod) {
                 s.rescan();
                 let redacted: Vec<String> = s.roots.iter().map(|r| fs_scan::redact_user_path(r)).collect();
                 viper::log!(
-                    "vam-anim: v{MOD_VERSION} ready ({} files in {:?})",
+                    "vam-anim: v{MOD_VERSION} ready ({} files in {:?}; hooks install lazily on Play)",
                     s.sources.len(),
                     redacted
                 );
             }
-            let _ = rage_anim::install_hooks();
             Ok(())
         });
     }

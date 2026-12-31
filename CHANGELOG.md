@@ -1,11 +1,18 @@
 # Changelog
 
+## v0.1.0-beta.3
+
+- **Full-Body + 30-Finger Skeleton Pose Driver (`0x04DA_5740` + `0x04DA_4DB0`):** Moved full-body & finger playback directly onto chained post-hooks of `crSkeleton::PoseAndUpdateFused` (`0x04DA_5740`) and `crSkeleton::Update` (`0x04DA_4DB0`), writing exact local rotations (`m_Local[].rot`) and idempotent root displacement while preserving 100% of live bone scales (`m_Local[].scale`, keeping Appearance Menu & VI CBBE morphs intact) and rebuilding all `part0` + `part1+` `m_Object[]` transforms (up to 2,048 bones). Eliminates idle-animation fighting and alternating-frame body flashing.
+- **Strand Hair Sync (`smhGroomInstance` @ `0x04ED_DD90` + `0x051F_C540`):** Added chained `UpdateBBox` & `BuildSimDispatch` hooks so the dancing ped's strand-hair quantization AABB tracks the posed `SKEL_Head` and hair runs cleanly through Rockstar's skinned `smh_pose` path while dancing (with a clean one-shot sim reset on stop) — eliminating hair detachment & flashing.
+- **Multi-Buffer 16-Slot `crFrameData*` Cache (`0x0011_B580`, facial-only):** Replaced the single-slot descriptor cache with a wait-free 16-entry table so double-buffered `crFrameData*` descriptors stay permanently cached with zero per-frame misses and zero repeated log spam; restricted `crExpressions::ProcessAll` strictly to sentinel-safe `FacialTranslation` + `GenericControl` switches so it never conflicts with body/hair `CopyJob` frames.
+- **Zero Startup Overhead & Zero Idle Contention:** Hooks now install lazily only when you first press Play, every detour uses a 1-instruction read-only `PLAYING_ACTIVE` fast-path (zero `fetch_add` / cache-line contention across worker threads when idle or on non-target peds), and the phone menu no longer rebuilds rows on idle ticks.
+
 ## v0.1.0-beta.2
 
 - **ZIP64 & Bit-3 `.var` Support:** Fixed `ZIP entry truncated` when loading VaM `.var` archives built with SharpZipLib ZIP64 (`0xFFFFFFFF` size sentinels + `0x0001` ZIP64 extra fields) and Bit-3 data descriptors (`LFH comp_size = 0`).
 - **Safe `E9 rel32` / `FF 25` Hook Chaining:** Chains cleanly on top of existing `crExpressions::ProcessAll` (`0x0011_B580`) and `crSkeleton::UpdateObjects` (`0x04DA_5740`) hooks installed by Appearance Menu, Spicy Manager, Hot-CofVIe, or VISF — verifying intact prologue tails and target memory via `VirtualQuery`, with full topological child-bone propagation in the `0x04DA_5740` fallback and safe `rel32` restoration on unload.
 - **Gamepad & Timer Reliability:** Fixed Xbox controller `A` (`INPUT_JUMP`) immediately triggering `Cancel on Move` on tick 1 when clicking Play (added a `600 ms` startup grace period and suppressed cancel while the menu is open), switched playback timing to monotonic `sys::now_us()`, and refreshed the live `MM:SS` timer on `Event::Back` and every `250 ms`.
-- **Privacy-Safe Menu & Log Paths:** Never displays local Windows usernames (`C:\Users\<name>\...`) in menu hover descriptions or logs — formats user paths generically as `<game>\mods\vam_anims\` and `%LOCALAPPDATA%\VIper\vam_anims\`.
+- **Privacy-Safe Menu & Log Paths:** Never displays local Windows profile usernames in menu hover descriptions or logs — formats user paths generically as `<game>\mods\vam_anims\` and `%LOCALAPPDATA%\VIper\vam_anims\`.
 
 ## v0.1.0-beta.1
 
