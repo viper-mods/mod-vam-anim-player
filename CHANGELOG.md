@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.0-beta.5
+
+- **Fixed 400–900 ms `DESC_CACHE` Wipe Loop & Joint Spasms (`rage_anim.rs`):** Removed worker-thread `DESC_CACHE.clear_rotate()` from `crExpressions::ProcessAll` (`0x0011_B580`) and upgraded `MultiDescCache` to lock-free per-entry `valid: AtomicBool` + exact `(desc_ptr, entries_ptr, dof_count)` lookup with compacting 2-bank rotation (`PENDING_DESC_CAP = 16`). When RAGE 9's motion-tree pool refreshes ONE `crFrameData`'s `entries_ptr`, ONLY that single slot updates silently in isolation — all sibling descriptors for Lucia & Jason stay 100% hot with ZERO wipes, ZERO `RB_*`/`BM_*`/`MH_*` joint spasms, and ZERO 345 KB log spam!
+- **Fixed Seated Partner Floor-Clipping & Vertical Compression (`ik_solver.rs`, `lib.rs`, `.ui.html`):**
+  - Auto-detects per-clip foot rest pitch (`clip_foot_rest_quat`) from frame 0 so flat/seated VaM foot controllers (`TheDUDE` with `rot_x = 1°..18°`) are NO LONGER pitched `72°` straight down into the pavement by DAZ G2F's high-heel rest offset!
+  - Updated `compute_paired_scale_z` to anchor to `max(rig_a.span, rig_b.span) / 0.96` (`1.000x` exact 1:1 VaM meters for Lucia `0.89 m` + Jason `0.96 m`, instead of `0.918x` which compressed Jason by `-4.3 cm`!) and removed the `-0.018 m` downward entity-origin sink on Jason (`0.00 m` ground-aligned sole plane -> raising Jason `+6.1 cm` out of the floor!).
+  - Added live **`Partner Height`** menu & launcher UI fine-tune (`-0.16 m .. +0.16 m` in `2 cm` steps, updates live mid-playback alongside `Partner Spacing`).
+
 ## v0.2.0-beta.4
 
 - **Fixed Exact 2-Level VaM `AtomRoot * TimelineControlLocal * Body` Alignment (`vam_parser.rs`, `VAMA_VERSION = 5`):** Parses each `Person` atom's top-level Unity root `position` + `rotation` (`atom["position"]`, `atom["rotation"]`) and composes `VamTimeline`'s `Controller = "control"` track in local AtomRoot space before composing body controllers — fixing the `12.164°` yaw rotation & `20–30 cm` lateral offset in `012 Cyber Striptease` across ALL 3 segments (`Seg 1: rel=(-0.180,-1.731)m yaw=-7.0°`, `Seg 2: rel=(-0.027,+0.891)m yaw=+155.6°`, `Seg 3: rel=(+0.345,+0.892)m yaw=+137.6°`, `< 1.5 cm` hand-to-partner accuracy!).

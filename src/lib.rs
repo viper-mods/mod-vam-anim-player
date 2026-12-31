@@ -77,6 +77,8 @@ const DEFAULT_BLEND_MS: u32 = 250;
 const SPEED_PRESETS: &[f32] = &[0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00];
 const SPACING_PRESETS: &[f32] = &[-0.20, -0.15, -0.10, -0.05, 0.00, 0.05, 0.10, 0.15, 0.20];
 const DEFAULT_SPACING_IDX: usize = 4; // 0.00 m
+const HEIGHT_PRESETS: &[f32] = &[-0.16, -0.12, -0.08, -0.04, -0.02, 0.00, 0.02, 0.04, 0.06, 0.08, 0.12, 0.16];
+const DEFAULT_HEIGHT_IDX: usize = 5; // 0.00 m
 
 // Persistent store keys
 const K_PLAYBACK_MODE: &str = "vam_anim.playback_mode";
@@ -84,6 +86,7 @@ const K_TARGET: &str = "vam_anim.target";
 const K_PARTNER_MODE: &str = "vam_anim.partner_mode";
 const K_SWAP_ROLES: &str = "vam_anim.swap_roles";
 const K_SPACING_IDX: &str = "vam_anim.spacing_idx";
+const K_HEIGHT_IDX: &str = "vam_anim.height_idx";
 const K_PARTNER_ERECTION: &str = "vam_anim.partner_erection";
 const K_LOOP: &str = "vam_anim.loop";
 const K_SPEED_IDX: &str = "vam_anim.speed_idx";
@@ -103,14 +106,15 @@ const ROW_PLAYBACK_MODE: usize = 2;
 const ROW_TARGET: usize = 3;
 const ROW_SWAP_ROLES: usize = 4;
 const ROW_SPACING: usize = 5;
-const ROW_PARTNER_ERECTION: usize = 6;
-const ROW_LOOP: usize = 7;
-const ROW_SPEED: usize = 8;
-const ROW_ROOT_MOTION: usize = 9;
-const ROW_FACIAL: usize = 10;
-const ROW_CANCEL_MOVE: usize = 11;
-const ROW_RESCAN: usize = 12;
-const ROW_DIAGNOSTICS: usize = 13;
+const ROW_HEIGHT: usize = 6;
+const ROW_PARTNER_ERECTION: usize = 7;
+const ROW_LOOP: usize = 8;
+const ROW_SPEED: usize = 9;
+const ROW_ROOT_MOTION: usize = 10;
+const ROW_FACIAL: usize = 11;
+const ROW_CANCEL_MOVE: usize = 12;
+const ROW_RESCAN: usize = 13;
+const ROW_DIAGNOSTICS: usize = 14;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackMode {
@@ -302,17 +306,16 @@ pub fn compute_paired_world_placement(
     }
 }
 
-/// Computes the vertical teleport Z offset applied to the non-player Partner NPC so BOTH peds'
-/// ankles share the exact same world Z floor plane (`rig_a.ankle_z - rig_b.ankle_z`, e.g. `-0.02 m`
-/// for Lucia `-0.92 m` + Jason `-0.90 m`), flipping sign automatically when roles are swapped!
-pub fn compute_partner_ankle_z_offset(
-    rig_a: &PedBindRig,
-    rig_b: &PedBindRig,
-    swap_roles: bool,
-) -> f32 {
-    let raw = rig_a.ankle_z - rig_b.ankle_z;
-    let dz = if raw.is_finite() { raw.clamp(-0.25, 0.25) } else { 0.0 };
-    if swap_roles { -dz } else { dz }
+/// Computes the vertical teleport Z offset applied to the non-player Partner NPC:
+/// In GTA VI, Lucia (`ankle_z=-0.92`, 8 cm sole) and Jason (`ankle_z=-0.90`, 10 cm boots)
+/// ALREADY share the same sole/ground plane at equal entity-origin Z (`0.00 m` base — never
+/// pushing Jason -2 cm into the pavement!), plus any user-chosen `Partner Height` fine-tune.
+pub fn compute_partner_z_offset(user_height_m: f32) -> f32 {
+    if user_height_m.is_finite() {
+        user_height_m.clamp(-0.30, 0.30)
+    } else {
+        0.0
+    }
 }
 
 /// Schedules debounced mid-animation rebind(s) on `am:wardrobe_changed` / `mr:body_pack_changed`.
@@ -725,6 +728,7 @@ struct ModState {
     partner_mode: PartnerMode,
     swap_roles: bool,
     spacing_idx: usize,
+    height_idx: usize,
     partner_erection: bool,
     loop_anim: bool,
     speed_idx: usize,
@@ -755,6 +759,7 @@ impl Default for ModState {
             partner_mode: PartnerMode::Auto,
             swap_roles: false,
             spacing_idx: DEFAULT_SPACING_IDX,
+            height_idx: DEFAULT_HEIGHT_IDX,
             partner_erection: true,
             loop_anim: true,
             speed_idx: 3, // 1.00x
@@ -783,6 +788,11 @@ impl ModState {
     #[inline]
     fn spacing_m(&self) -> f32 {
         SPACING_PRESETS[self.spacing_idx.min(SPACING_PRESETS.len() - 1)]
+    }
+
+    #[inline]
+    fn height_m(&self) -> f32 {
+        HEIGHT_PRESETS[self.height_idx.min(HEIGHT_PRESETS.len() - 1)]
     }
 
     fn total_loaded_clips(&self) -> usize {
@@ -989,6 +999,18 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
         }
         st.spacing_idx = best_i;
     }
+    if let Some(h_m) = cfg.get_f32("default_partner_height") {
+        let mut best_i = DEFAULT_HEIGHT_IDX;
+        let mut best_d = f32::MAX;
+        for (i, &v) in HEIGHT_PRESETS.iter().enumerate() {
+            let d = abs_f32(v - h_m);
+            if d < best_d {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        st.height_idx = best_i;
+    }
     if let Some(sp) = cfg.get_f32("default_speed") {
         let mut best_i = 3usize;
         let mut best_d = f32::MAX;
@@ -1041,6 +1063,11 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
     if let Some(idx) = store.get_i64(K_SPACING_IDX) {
         if idx >= 0 && (idx as usize) < SPACING_PRESETS.len() {
             st.spacing_idx = idx as usize;
+        }
+    }
+    if let Some(idx) = store.get_i64(K_HEIGHT_IDX) {
+        if idx >= 0 && (idx as usize) < HEIGHT_PRESETS.len() {
+            st.height_idx = idx as usize;
         }
     }
     if let Some(b) = store.get_bool(K_LOOP) {
@@ -1285,20 +1312,24 @@ fn sync_live_render_options(g: &Game<'_>, st: &ModState) {
     }
 }
 
-/// Applies live Partner Spacing nudge directly to the non-player partner ped during Paired playback!
+/// Applies live Partner Spacing & Partner Height nudges directly to the non-player partner ped
+/// during Paired playback!
 #[cfg(not(test))]
-fn apply_live_partner_spacing(g: &Game<'_>, st: &ModState) {
-    let Some(pb) = st.playback.as_ref() else { return };
+fn apply_live_partner_offset(g: &Game<'_>, st: &mut ModState) {
+    let h_off = compute_partner_z_offset(st.height_m());
+    let sp_m = st.spacing_m();
+    let Some(pb) = st.playback.as_mut() else { return };
     if !pb.paired_active {
         return;
     }
+    pb.partner_z_offset = h_off;
     let (p0, h0, p1, h1) = compute_paired_world_placement(
         pb.anchor_pos,
         pb.anchor_heading_rad,
         pb.partner_rel_pos_r,
         pb.partner_rel_yaw_rad,
         pb.swap_roles,
-        st.spacing_m(),
+        sp_m,
     );
     let (npc_addr, target_p, target_h) = if pb.swap_roles {
         (pb.slot0_ped_addr, p0, h0)
@@ -1342,6 +1373,7 @@ fn start_clip_playback(
         partner_mode,
         swap_roles,
         spacing_m,
+        height_m,
         partner_erection,
         scene_title,
         clip_label,
@@ -1377,6 +1409,7 @@ fn start_clip_playback(
             st.partner_mode,
             st.swap_roles,
             st.spacing_m(),
+            st.height_m(),
             st.partner_erection,
             scene_title,
             lbl,
@@ -1459,11 +1492,10 @@ fn start_clip_playback(
             return Ok(());
         };
 
-        let partner_z_offset = compute_partner_ankle_z_offset(&rig_a, &rig_b, swap_roles);
+        let partner_z_offset = compute_partner_z_offset(height_m);
         let paired_scale_z = ik_solver::compute_paired_scale_z(&rig_a, &rig_b);
 
-        // Move & orient only the partner NPC (player stays cleanly anchored in place), aligning
-        // Partner B's world Z so BOTH peds' ankles share the exact same floor plane!
+        // Move & orient only the partner NPC (player stays cleanly anchored in place).
         let (npc_pos, npc_hdg) = if swap_roles { (p0, h0) } else { (p1, h1) };
         let npc_ped = if swap_roles { &ped_a } else { &ped_b };
         let _ = npc_ped.teleport(Vec3::new(npc_pos[0], npc_pos[1], npc_pos[2] + partner_z_offset));
@@ -1965,6 +1997,7 @@ impl VamAnimMenu {
         };
 
         let spacing_str = format!("{:+.2} m", st.spacing_m());
+        let height_str = format!("{:+.2} m", st.height_m());
 
         vec![
             Row::submenu("Browse Animations")
@@ -1986,6 +2019,9 @@ impl VamAnimMenu {
             Row::action("Partner Spacing")
                 .detail(spacing_str)
                 .description("Fine-tune Paired partner distance (-0.20 m to +0.20 m) for height/body-pack differences. Updates live during playback!"),
+            Row::action("Partner Height")
+                .detail(height_str)
+                .description("Fine-tune Paired partner vertical height (-0.16 m to +0.16 m) for heels/seats/terrain. Updates live during playback!"),
             Row::toggle("Partner Erection", st.partner_erection)
                 .description("Paired mode: notifies Spicy Manager via VIper Bus (vam:scene_state) to enable male erection + Penis Magnet during paired scenes."),
             Row::toggle("Loop Animation", st.loop_anim)
@@ -2264,11 +2300,24 @@ impl MenuHandler for VamAnimMenu {
                     let (idx, sp) = {
                         let mut st = self.state.borrow_mut();
                         st.spacing_idx = (st.spacing_idx + 1) % SPACING_PRESETS.len();
-                        apply_live_partner_spacing(g, &st);
+                        apply_live_partner_offset(g, &mut st);
                         (st.spacing_idx, st.spacing_m())
                     };
                     let _ = g.store().set(K_SPACING_IDX, idx);
                     let _ = g.notify(&format!("Partner Spacing: {sp:+.2} m"));
+                    if let Some(p) = menu.page_mut() {
+                        p.set_rows(self.build_main_rows());
+                    }
+                }
+                ROW_HEIGHT => {
+                    let (idx, hm) = {
+                        let mut st = self.state.borrow_mut();
+                        st.height_idx = (st.height_idx + 1) % HEIGHT_PRESETS.len();
+                        apply_live_partner_offset(g, &mut st);
+                        (st.height_idx, st.height_m())
+                    };
+                    let _ = g.store().set(K_HEIGHT_IDX, idx);
+                    let _ = g.notify(&format!("Partner Height: {hm:+.2} m"));
                     if let Some(p) = menu.page_mut() {
                         p.set_rows(self.build_main_rows());
                     }
@@ -2629,21 +2678,13 @@ mod tests {
     }
 
     #[test]
-    fn partner_ankle_z_offset_aligns_floor_plane_both_roles() {
-        let mut rig_lucia = PedBindRig::default_humanoid();
-        rig_lucia.ankle_z = -0.92;
-        let mut rig_jason = PedBindRig::default_humanoid();
-        rig_jason.ankle_z = -0.90;
-
-        // Normal (Player=Lucia @ z=10.0, NPC=Jason): Jason gets -0.02 m so both ankles sit at 9.08 m!
-        let dz_norm = compute_partner_ankle_z_offset(&rig_lucia, &rig_jason, false);
-        assert!((dz_norm - (-0.02)).abs() < 1e-6);
-        assert!(((10.0 + rig_lucia.ankle_z) - (10.0 + dz_norm + rig_jason.ankle_z)).abs() < 1e-6);
-
-        // Swapped (Player=Jason @ z=10.0, NPC=Lucia): Lucia gets +0.02 m so both ankles sit at 9.10 m!
-        let dz_swap = compute_partner_ankle_z_offset(&rig_lucia, &rig_jason, true);
-        assert!((dz_swap - 0.02).abs() < 1e-6);
-        assert!(((10.0 + rig_jason.ankle_z) - (10.0 + dz_swap + rig_lucia.ankle_z)).abs() < 1e-6);
+    fn partner_z_offset_defaults_ground_aligned_and_clamps_fine_tune() {
+        assert_eq!(compute_partner_z_offset(0.0), 0.0);
+        assert!((compute_partner_z_offset(0.06) - 0.06).abs() < 1e-6);
+        assert!((compute_partner_z_offset(-0.08) - (-0.08)).abs() < 1e-6);
+        assert!((compute_partner_z_offset(2.0) - 0.30).abs() < 1e-6);
+        assert!((compute_partner_z_offset(-2.0) - (-0.30)).abs() < 1e-6);
+        assert_eq!(compute_partner_z_offset(f32::NAN), 0.0);
     }
 
     #[test]

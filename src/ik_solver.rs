@@ -718,11 +718,38 @@ pub fn resolve_smooth_pole(
     final_u
 }
 
-/// Rest-pose orientation of VaM `lFootControl` / `rFootControl` in RAGE 9 Z-up
-/// (empirically measured ~72 deg forward pitch along the DAZ G2F ankle controller).
+/// Rest-pose orientation of a VaM foot controller in RAGE 9 Z-up:
+/// - DAZ G2F standing/high-heel foot controllers (`Girl` in CuddleMocap `012`/`049`) are pitched
+///   ~72 deg forward (`+65..75 deg` Unity X -> `-1.25 rad` RAGE X, so raw `+Y` points downward `z < -0.55`).
+/// - Flat/seated foot controllers (`TheDUDE` in `012`/`049` with `rot_x = 1..18 deg`) are ALREADY
+///   horizontal (`z > -0.45`) — applying `-1.25 rad` to them would pitch the character's shoes
+///   72 deg straight down into the pavement!
+/// Auto-detects the clip's convention directly from frame 0's un-yawed `LFoot`/`RFoot` rotation.
 #[inline]
-fn vam_rest_foot_quat() -> Quat {
-    Quat::from_axis_angle([1.0, 0.0, 0.0], -1.25)
+fn clip_foot_rest_quat(clip: &VamaClip) -> Quat {
+    let Some(f0) = clip.frames.first() else {
+        return Quat::from_axis_angle([1.0, 0.0, 0.0], -1.25);
+    };
+    let q_unyaw = Quat::from_rot_z(-clip.anchor_yaw_rad);
+    let mut sum_z = 0.0f32;
+    let mut n = 0u32;
+    for ctrl in [VamCtrl::LFoot, VamCtrl::RFoot] {
+        if let Some(slot) = clip.ctrl_slot(ctrl) {
+            if let Some(p) = f0.ctrls.get(slot) {
+                let rq = q_unyaw.mul(unity_quat_to_rage(Quat::unpack_i16(p.rot_q16).to_array()));
+                let fwd = rq.rotate([0.0, 1.0, 0.0]);
+                if fwd[2].is_finite() {
+                    sum_z += fwd[2];
+                    n += 1;
+                }
+            }
+        }
+    }
+    if n > 0 && (sum_z / (n as f32)) < -0.55 {
+        Quat::from_axis_angle([1.0, 0.0, 0.0], -1.25)
+    } else {
+        Quat::IDENTITY
+    }
 }
 
 /// Orthonormal alignment quaternion mapping this ped's live GTA VI bind hand frame
@@ -785,13 +812,12 @@ fn build_face_writes(face: &[f32; 16]) -> [RageFaceWrite; NUM_RAGE_FACE_OUTPUTS]
 }
 
 /// Computes the unified vertical scale factor shared by BOTH actors during Paired 2-Person
-/// playback (mean of both rigs' natural vertical scales, keeping both peds within ~3% of their
-/// natural proportions while preserving 1:1 vertical contact alignment!).
+/// playback. Anchors to the taller ped's natural standing leg span against `0.96 m` (standard
+/// standing hip-above-ankle — giving `1.000x` exact 1:1 VaM meters for Lucia 0.89m + Jason 0.96m
+/// with ZERO vertical compression on seated/standing partners!).
 pub fn compute_paired_scale_z(rig_a: &PedBindRig, rig_b: &PedBindRig) -> f32 {
-    let vam_hip_above_foot = (VAM_REF_HIP_Z - 0.044).max(0.50);
-    let sa = (rig_a.hip_above_ankle / vam_hip_above_foot).clamp(0.70, 1.35);
-    let sb = (rig_b.hip_above_ankle / vam_hip_above_foot).clamp(0.70, 1.35);
-    0.5 * (sa + sb)
+    let max_span = rig_a.hip_above_ankle.max(rig_b.hip_above_ankle);
+    (max_span / 0.96).clamp(0.92, 1.15)
 }
 
 /// Solves a full-body GTA VI pose (`SolvedPose`) statelessly from a sampled VaM Timeline frame.
@@ -1116,6 +1142,7 @@ pub fn solve_vam_frame_full(
     let mut solved_min_foot_z = f32::INFINITY;
     let mut vam_min_foot_z = f32::INFINITY;
     let mut any_foot_solved = false;
+    let foot_rest_q_conj = clip_foot_rest_quat(clip).conj();
 
     for is_left in [true, false] {
         let (b_thigh, b_calf, b_foot, b_toe) = if is_left {
@@ -1164,7 +1191,7 @@ pub fn solve_vam_frame_full(
 
             // Anatomical anterior knee reference: blend foot toes direction (0.55) + pelvis forward
             // (0.45) so knees ALWAYS track forward over the toes, even during deep forward bends!
-            let foot_delta_raw = foot_rot_raw.mul(vam_rest_foot_quat().conj());
+            let foot_delta_raw = foot_rot_raw.mul(foot_rest_q_conj);
             let foot_toes_dir = foot_delta_raw.rotate([0.0, 1.0, 0.0]);
             let hip_fwd = hip_rot.rotate([0.0, 1.0, 0.0]);
             let knee_anterior = v_norm(v_add(v_scale(foot_toes_dir, 0.55), v_scale(hip_fwd, 0.45)))

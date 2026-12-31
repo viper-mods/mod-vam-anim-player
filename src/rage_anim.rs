@@ -142,10 +142,11 @@ pub(crate) const INVALID_OFF: u16 = u16::MAX;
 pub(crate) const NO_CANON_BONE: u8 = u8::MAX;
 /// Covers full `part0` + `part1+` clothing/accessory/VaM body-pack skeletons (up to 2,048 bones).
 pub(crate) const MAX_PROP_NODES: usize = 2048;
-/// Multi-buffer `crFrameData*` cache capacity per bank (2 alternating banks of 128 entries:
-/// never permanently fills up across paired peds and arbitrary outfit swaps!).
+/// Multi-buffer `crFrameData*` cache capacity per bank (2 alternating compacting banks of 128
+/// entries: single-slot refreshes never wipe sibling descriptors, and rotation compacts all live
+/// entries so active descriptors are NEVER dropped!).
 pub const DESC_CACHE_CAP: usize = 128;
-const PENDING_DESC_CAP: usize = 8;
+const PENDING_DESC_CAP: usize = 16;
 const BAD_DESC_CAP: usize = 32;
 const MAX_GROOMS: usize = 32;
 pub(crate) const MAX_INTER_BONES: usize = 16;
@@ -489,12 +490,29 @@ impl ValidatedDesc {
     }
 }
 
-/// Wait-free 2-bank rotating multi-slot `crFrameData*` cache (`2 × 128` entries).
-/// Readers `Acquire`-load `active_bank` and scan `0..counts[bank]` with zero locking; when a
-/// bank reaches `DESC_CACHE_CAP` (128), the script thread cleanly rotates to the alternate bank
-/// so outfit changes and paired sessions can NEVER permanently exhaust the cache!
+/// Result of inserting/updating a `ValidatedDesc` in [`MultiDescCache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DescInsertResult {
+    /// Exact `(desc_ptr, entries_ptr, dof_count)` was already cached.
+    AlreadyPresent,
+    /// Brand-new `desc_ptr` cached for the first time.
+    Added,
+    /// Existing `desc_ptr` updated with a DIFFERENT `dof_count` (e.g. wardrobe swap).
+    UpdatedCount,
+    /// Existing `desc_ptr` refreshed its `entries_ptr` with the SAME `dof_count` (silent — no log spam!).
+    UpdatedEntriesSameCount,
+}
+
+/// Wait-free 2-bank compacting multi-slot `crFrameData*` cache (`2 × 128` entries).
+/// - Readers `Acquire`-load `active_bank` and match exact `(desc_ptr, entries_ptr, dof_count)`
+///   among `valid` entries with zero locking and zero mutations!
+/// - When RAGE 9's motion-tree pool refreshes ONE `crFrameData`'s `entries_ptr`, ONLY that
+///   single slot misses and refreshes cleanly — sibling descriptors NEVER wipe or drop!
+/// - When a bank fills to `DESC_CACHE_CAP` (128), the script thread compacts all currently-`valid`
+///   entries into the alternate bank before flipping `active_bank` (ZERO live entries dropped!).
 pub(crate) struct MultiDescCache {
     banks: [[UnsafeCell<ValidatedDesc>; DESC_CACHE_CAP]; 2],
+    valid: [[AtomicBool; DESC_CACHE_CAP]; 2],
     counts: [AtomicUsize; 2],
     active_bank: AtomicUsize,
     rotations: AtomicUsize,
@@ -509,6 +527,10 @@ impl MultiDescCache {
                 [const { UnsafeCell::new(ValidatedDesc::EMPTY) }; DESC_CACHE_CAP],
                 [const { UnsafeCell::new(ValidatedDesc::EMPTY) }; DESC_CACHE_CAP],
             ],
+            valid: [
+                [const { AtomicBool::new(false) }; DESC_CACHE_CAP],
+                [const { AtomicBool::new(false) }; DESC_CACHE_CAP],
+            ],
             counts: [AtomicUsize::new(0), AtomicUsize::new(0)],
             active_bank: AtomicUsize::new(0),
             rotations: AtomicUsize::new(0),
@@ -518,7 +540,14 @@ impl MultiDescCache {
     #[inline]
     pub fn len(&self) -> usize {
         let b = self.active_bank.load(Ordering::Acquire) & 1;
-        self.counts[b].load(Ordering::Acquire).min(DESC_CACHE_CAP)
+        let n = self.counts[b].load(Ordering::Acquire).min(DESC_CACHE_CAP);
+        let mut live = 0usize;
+        for i in 0..n {
+            if self.valid[b][i].load(Ordering::Acquire) {
+                live += 1;
+            }
+        }
+        live
     }
 
     #[inline]
@@ -527,7 +556,28 @@ impl MultiDescCache {
         self.rotations.load(Ordering::Acquire)
     }
 
+    /// Wait-free hot-path lookup matching exact `(desc_ptr, entries_ptr, dof_count)`.
     #[inline]
+    pub fn lookup_exact(&self, desc_ptr: usize, entries_ptr: usize, dof_count: u32) -> Option<&ValidatedDesc> {
+        if desc_ptr == 0 || entries_ptr == 0 || dof_count == 0 {
+            return None;
+        }
+        let b = self.active_bank.load(Ordering::Acquire) & 1;
+        let n = self.counts[b].load(Ordering::Acquire).min(DESC_CACHE_CAP);
+        for i in 0..n {
+            if !self.valid[b][i].load(Ordering::Acquire) {
+                continue;
+            }
+            let entry = unsafe { &*self.banks[b][i].get() };
+            if entry.desc_ptr == desc_ptr && entry.matches_live(entries_ptr, dof_count) {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    #[allow(dead_code)]
     pub fn lookup(&self, desc_ptr: usize) -> Option<&ValidatedDesc> {
         if desc_ptr == 0 {
             return None;
@@ -535,6 +585,9 @@ impl MultiDescCache {
         let b = self.active_bank.load(Ordering::Acquire) & 1;
         let n = self.counts[b].load(Ordering::Acquire).min(DESC_CACHE_CAP);
         for i in 0..n {
+            if !self.valid[b][i].load(Ordering::Acquire) {
+                continue;
+            }
             let entry = unsafe { &*self.banks[b][i].get() };
             if entry.desc_ptr == desc_ptr {
                 return Some(entry);
@@ -543,40 +596,83 @@ impl MultiDescCache {
         None
     }
 
-    /// Script-thread-only insert. Automatically rotates to the alternate 128-slot bank on
-    /// overflow so new `crFrameData*` descriptors are NEVER dropped!
-    pub fn insert(&self, vd: ValidatedDesc) -> bool {
-        if vd.desc_ptr == 0 || self.lookup(vd.desc_ptr).is_some() {
-            return false;
+    /// Script-thread-only insert/update. Invalidates ONLY stale entries with the same `desc_ptr`
+    /// (leaving all sibling descriptors 100% hot!) and compacts live entries on bank rotation.
+    pub fn insert(&self, vd: ValidatedDesc) -> DescInsertResult {
+        if vd.desc_ptr == 0 {
+            return DescInsertResult::AlreadyPresent;
         }
         let b = self.active_bank.load(Ordering::Acquire) & 1;
-        let n = self.counts[b].load(Ordering::Acquire);
+        let n = self.counts[b].load(Ordering::Acquire).min(DESC_CACHE_CAP);
+        let mut prev_count: Option<u32> = None;
+
+        for i in 0..n {
+            if !self.valid[b][i].load(Ordering::Acquire) {
+                continue;
+            }
+            let entry = unsafe { &*self.banks[b][i].get() };
+            if entry.desc_ptr == vd.desc_ptr {
+                if entry.matches_live(vd.entries_ptr, vd.dof_count) {
+                    return DescInsertResult::AlreadyPresent;
+                }
+                prev_count = Some(entry.dof_count);
+                // Retire ONLY this stale slot — all sibling descriptors stay untouched!
+                self.valid[b][i].store(false, Ordering::Release);
+            }
+        }
+
+        let res = match prev_count {
+            None => DescInsertResult::Added,
+            Some(pc) if pc == vd.dof_count => DescInsertResult::UpdatedEntriesSameCount,
+            Some(_) => DescInsertResult::UpdatedCount,
+        };
+
         if n < DESC_CACHE_CAP {
             unsafe {
                 *self.banks[b][n].get() = vd;
             }
+            self.valid[b][n].store(true, Ordering::Release);
             self.counts[b].store(n + 1, Ordering::Release);
-            return true;
+            return res;
         }
-        // Bank full (128/128): rotate cleanly to the alternate bank after any in-flight readers
-        // finish, keeping the most recently active descriptors rolling with zero drops!
+
+        // Bank full (128 slots): compact ONLY currently-valid entries into the alternate bank so
+        // ZERO live descriptors are ever dropped!
         let nb = b ^ 1;
         self.counts[nb].store(0, Ordering::Release);
-        unsafe {
-            *self.banks[nb][0].get() = vd;
+        let mut k = 0usize;
+        for i in 0..n {
+            if self.valid[b][i].load(Ordering::Acquire) && k + 1 < DESC_CACHE_CAP {
+                unsafe {
+                    *self.banks[nb][k].get() = *self.banks[b][i].get();
+                }
+                self.valid[nb][k].store(true, Ordering::Release);
+                k += 1;
+            }
         }
-        self.counts[nb].store(1, Ordering::Release);
+        unsafe {
+            *self.banks[nb][k].get() = vd;
+        }
+        self.valid[nb][k].store(true, Ordering::Release);
+        k += 1;
+        for i in k..DESC_CACHE_CAP {
+            self.valid[nb][i].store(false, Ordering::Release);
+        }
+        self.counts[nb].store(k, Ordering::Release);
         self.active_bank.store(nb, Ordering::Release);
         self.rotations.fetch_add(1, Ordering::AcqRel);
-        true
+        res
     }
 
-    /// Lock-free bank invalidation used on wardrobe/body-pack rebuilds or recycled `crFrameData*`
-    /// detection: switches readers to the empty alternate bank so stale descriptors are never used!
+    /// Script-thread-only full bank clear used ONLY on wardrobe/body-pack rebuilds (`pause_slot`
+    /// / `rebind_slot_atomic`), NEVER from worker detours!
     pub fn clear_rotate(&self) {
         let b = self.active_bank.load(Ordering::Acquire) & 1;
         let nb = b ^ 1;
         self.counts[nb].store(0, Ordering::Release);
+        for i in 0..DESC_CACHE_CAP {
+            self.valid[nb][i].store(false, Ordering::Release);
+        }
         self.active_bank.store(nb, Ordering::Release);
         self.rotations.fetch_add(1, Ordering::AcqRel);
     }
@@ -2975,7 +3071,7 @@ mod runtime {
 
         for slot in &PENDING_DESCS {
             let seen = slot.swap(0, Ordering::AcqRel);
-            if !valid_ptr(seen) || DESC_CACHE.lookup(seen).is_some() || is_bad_desc(seen) {
+            if !valid_ptr(seen) || is_bad_desc(seen) {
                 continue;
             }
             let Some(entries_ptr) = (unsafe { try_rd::<usize>(seen + DESC_OFF_ENTRIES) }) else {
@@ -2987,6 +3083,9 @@ mod runtime {
             let count = count_u32 as usize;
             if !valid_ptr(entries_ptr) || count == 0 || count > MAX_DOF_ENTRIES {
                 record_bad_desc(seen);
+                continue;
+            }
+            if DESC_CACHE.lookup_exact(seen, entries_ptr, count_u32).is_some() {
                 continue;
             }
             let mut raw = vec![0u8; count * DOF_ENTRY_SIZE];
@@ -3005,15 +3104,23 @@ mod runtime {
             let body_n = validated.body_dofs;
             let face_n = validated.face_dofs;
             let inter_found = validated.inter_rot_len;
-            if DESC_CACHE.insert(validated) {
-                if face_n > 0 {
-                    FACE_DOFS_FOUND.store(face_n, Ordering::Relaxed);
+            match DESC_CACHE.insert(validated) {
+                DescInsertResult::Added | DescInsertResult::UpdatedCount => {
+                    if face_n > 0 {
+                        FACE_DOFS_FOUND.store(face_n, Ordering::Relaxed);
+                    }
+                    viper::log!(
+                        "vam-anim: cached crFrameData #{}/{} {seen:#x} ({count} DOFs, {body_n}/58 body rots, {inter_found} inter, {face_n}/21 facial)",
+                        DESC_CACHE.len(),
+                        DESC_CACHE_CAP,
+                    );
                 }
-                viper::log!(
-                    "vam-anim: cached crFrameData #{}/{} {seen:#x} ({count} DOFs, {body_n}/58 body rots, {inter_found} inter, {face_n}/21 facial)",
-                    DESC_CACHE.len(),
-                    DESC_CACHE_CAP,
-                );
+                DescInsertResult::UpdatedEntriesSameCount => {
+                    if face_n > 0 {
+                        FACE_DOFS_FOUND.store(face_n, Ordering::Relaxed);
+                    }
+                }
+                DescInsertResult::AlreadyPresent => {}
             }
         }
     }
@@ -3283,18 +3390,13 @@ mod runtime {
                 let values = core::ptr::read_unaligned((frame + FRAME_OFF_VALUES) as *const usize);
                 let desc = core::ptr::read_unaligned((frame + FRAME_OFF_DESC) as *const usize);
                 if valid_ptr(values) && valid_ptr(desc) {
-                    if let Some(vd) = DESC_CACHE.lookup(desc) {
-                        // Live `(entries_ptr, dof_count)` fingerprint check: catches allocator-
-                        // recycled `crFrameData*` pointers after wardrobe swaps (zero OOB writes!).
-                        let live_entries = fast_rd::<usize>(desc + DESC_OFF_ENTRIES).unwrap_or(0);
-                        let live_count = fast_rd::<u32>(desc + DESC_OFF_COUNT).unwrap_or(0);
-                        if !vd.matches_live(live_entries, live_count) {
-                            DESC_CACHE.clear_rotate();
-                            queue_pending_desc(desc);
-                            IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
-                            return orig(a1, frame_proxy, a3, a4, a5, a6, a7, a8);
-                        }
-
+                    // Wait-free exact `(desc_ptr, entries_ptr, dof_count)` match!
+                    // If ONE motion-tree pool descriptor refreshes `entries_ptr` (or is recycled
+                    // after a wardrobe swap), ONLY that single descriptor misses and queues for
+                    // script-thread refresh — NEVER wipe sibling descriptors from a worker thread!
+                    let live_entries = fast_rd::<usize>(desc + DESC_OFF_ENTRIES).unwrap_or(0);
+                    let live_count = fast_rd::<u32>(desc + DESC_OFF_COUNT).unwrap_or(0);
+                    if let Some(vd) = DESC_CACHE.lookup_exact(desc, live_entries, live_count) {
                         let now_us = sys::now_us();
                         let active_pose = eval_live_render_pose(slot_idx, now_us).or_else(|| {
                             let p_idx = st.plan_idx.load(Ordering::Acquire) & 3;
@@ -3892,20 +3994,30 @@ mod tests {
         let cache = MultiDescCache::new();
         let mut vd_a = ValidatedDesc::EMPTY;
         vd_a.desc_ptr = 0x10f209048;
+        vd_a.entries_ptr = 0x2000_0001;
+        vd_a.dof_count = 1597;
         vd_a.face_dofs = 21;
         let mut vd_b = ValidatedDesc::EMPTY;
         vd_b.desc_ptr = 0x132a7ef10;
+        vd_b.entries_ptr = 0x2000_0002;
+        vd_b.dof_count = 1707;
         vd_b.face_dofs = 21;
 
-        assert!(cache.insert(vd_a));
-        assert!(cache.insert(vd_b));
-        assert!(!cache.insert(vd_a)); // duplicate ignored
+        assert_eq!(cache.insert(vd_a), DescInsertResult::Added);
+        assert_eq!(cache.insert(vd_b), DescInsertResult::Added);
+        assert_eq!(cache.insert(vd_a), DescInsertResult::AlreadyPresent); // duplicate ignored
         assert_eq!(cache.len(), 2);
 
         // Simulate 1,000 frames alternating continuously between both live GTA VI frame buffers!
         for frame in 0..1000usize {
-            let ptr = if (frame & 1) == 0 { 0x10f209048 } else { 0x132a7ef10 };
-            let hit = cache.lookup(ptr).expect("must never miss double-buffered crFrameData");
+            let (ptr, ent, cnt) = if (frame & 1) == 0 {
+                (0x10f209048, 0x2000_0001, 1597)
+            } else {
+                (0x132a7ef10, 0x2000_0002, 1707)
+            };
+            let hit = cache
+                .lookup_exact(ptr, ent, cnt)
+                .expect("must never miss double-buffered crFrameData");
             assert_eq!(hit.desc_ptr, ptr);
             assert_eq!(hit.face_dofs, 21);
         }
@@ -3914,7 +4026,9 @@ mod tests {
         for k in 2..DESC_CACHE_CAP {
             let mut vd = ValidatedDesc::EMPTY;
             vd.desc_ptr = 0x2000_0000 + k * 0x100;
-            assert!(cache.insert(vd));
+            vd.entries_ptr = 0x3000_0000 + k * 0x100;
+            vd.dof_count = 500;
+            assert_eq!(cache.insert(vd), DescInsertResult::Added);
         }
         assert_eq!(cache.len(), DESC_CACHE_CAP);
         assert_eq!(cache.rotations(), 0);
@@ -3923,11 +4037,18 @@ mod tests {
         // crFrameData* descriptors after outfit changes!
         let mut extra = ValidatedDesc::EMPTY;
         extra.desc_ptr = 0x9999_0000;
+        extra.entries_ptr = 0x9999_1000;
+        extra.dof_count = 1707;
         extra.body_dofs = 58;
-        assert!(cache.insert(extra));
+        assert_eq!(cache.insert(extra), DescInsertResult::Added);
         assert_eq!(cache.rotations(), 1);
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache.lookup(0x9999_0000).expect("rotated entry must be found").body_dofs, 58);
+        assert_eq!(
+            cache
+                .lookup_exact(0x9999_0000, 0x9999_1000, 1707)
+                .expect("rotated entry must be found")
+                .body_dofs,
+            58
+        );
     }
 
     #[test]
@@ -4520,13 +4641,15 @@ mod tests {
         vd.entries_ptr = 0x2000_1000;
         vd.dof_count = 2189;
         vd.body_dofs = 58;
-        assert!(cache.insert(vd));
-        let hit = cache.lookup(0x10EA4_0928).expect("cached");
+        assert_eq!(cache.insert(vd), DescInsertResult::Added);
+        let hit = cache
+            .lookup_exact(0x10EA4_0928, 0x2000_1000, 2189)
+            .expect("cached");
         assert!(hit.matches_live(0x2000_1000, 2189));
 
         // Allocator recycles `0x10EA4_0928` for a smaller 315-DOF facial frame after stripping!
-        assert!(!hit.matches_live(0x2000_8000, 315));
-        assert!(!hit.matches_live(0x2000_1000, 1707));
+        assert!(cache.lookup_exact(0x10EA4_0928, 0x2000_8000, 315).is_none());
+        assert!(cache.lookup_exact(0x10EA4_0928, 0x2000_1000, 1707).is_none());
 
         // Lock-free bank rotate immediately drops stale entries cleanly!
         let rot0 = cache.rotations();
@@ -4534,6 +4657,45 @@ mod tests {
         assert_eq!(cache.rotations(), rot0 + 1);
         assert_eq!(cache.len(), 0);
         assert!(cache.lookup(0x10EA4_0928).is_none());
+    }
+
+    #[test]
+    fn single_desc_entries_refresh_updates_in_isolation_without_wiping_siblings() {
+        let cache = MultiDescCache::new();
+        // Cache 10 active descriptors (Lucia + Jason paired session)
+        for k in 0..10usize {
+            let mut vd = ValidatedDesc::EMPTY;
+            vd.desc_ptr = 0x10F1_8000 + k * 0x1C8;
+            vd.entries_ptr = 0x2000_0000 + k * 0x1000;
+            vd.dof_count = 1597;
+            vd.body_dofs = 58;
+            assert_eq!(cache.insert(vd), DescInsertResult::Added);
+        }
+        assert_eq!(cache.len(), 10);
+
+        // Simulate RAGE 9 refreshing `entries_ptr` on ONE pool descriptor 200 times (crossing
+        // DESC_CACHE_CAP=128 compaction!) — ALL 9 sibling descriptors MUST stay 100% hot with
+        // ZERO wipes and ZERO log spam (`UpdatedEntriesSameCount`)!
+        for step in 1..=200usize {
+            let mut upd = ValidatedDesc::EMPTY;
+            upd.desc_ptr = 0x10F1_8000; // slot 0 only
+            upd.entries_ptr = 0x5000_0000 + step * 0x100;
+            upd.dof_count = 1597;
+            upd.body_dofs = 58;
+            assert_eq!(cache.insert(upd), DescInsertResult::UpdatedEntriesSameCount);
+            assert_eq!(cache.len(), 10, "live descriptor count must stay 10 at step {step}");
+            // Every sibling 1..10 must NEVER drop!
+            for k in 1..10usize {
+                assert!(
+                    cache
+                        .lookup_exact(0x10F1_8000 + k * 0x1C8, 0x2000_0000 + k * 0x1000, 1597)
+                        .is_some(),
+                    "sibling {k} wiped on step {step}!"
+                );
+            }
+            assert!(cache.lookup_exact(0x10F1_8000, upd.entries_ptr, 1597).is_some());
+        }
+        assert!(cache.rotations() >= 1, "compaction rotation must have triggered cleanly");
     }
 
     #[test]

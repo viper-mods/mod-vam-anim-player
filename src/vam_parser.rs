@@ -2797,6 +2797,13 @@ mod tests {
             rig_jason.recompute_metrics();
 
             let paired_sz = crate::ik_solver::compute_paired_scale_z(&rig_lucia, &rig_jason);
+            assert!(
+                (paired_sz - 1.0).abs() < 0.02,
+                "Lucia+Jason paired_scale_z should be ~1.00 (uncompressed 1:1 VaM meters), got {paired_sz:.3}"
+            );
+            // In GTA VI, Lucia (ankle=-0.92, 8cm sole) and Jason (ankle=-0.90, 10cm boots) already
+            // stand on the same sole plane at equal entity Z, so base partner Z offset is 0.00m
+            // (leaving only the 2cm sole-thickness difference in ankle_z).
             let ankle_dz = rig_lucia.ankle_z - rig_jason.ankle_z; // -0.02 m
 
             for (si, cl) in arch.clips.iter().enumerate() {
@@ -2851,6 +2858,15 @@ mod tests {
                     185.0,
                     Some(paired_sz),
                 );
+                // Verify Jason's seated feet stay FLAT (never pitched ~72 deg down into the floor!).
+                let j_lfoot_fwd = pb.world_delta[crate::ik_solver::B_L_FOOT].rotate([0.0, 1.0, 0.0]);
+                let j_rfoot_fwd = pb.world_delta[crate::ik_solver::B_R_FOOT].rotate([0.0, 1.0, 0.0]);
+                assert!(
+                    j_lfoot_fwd[2].abs() < 0.45 && j_rfoot_fwd[2].abs() < 0.45,
+                    "Segment {} Jason seated feet must stay flat (not pitched 72deg into floor!): L={j_lfoot_fwd:?} R={j_rfoot_fwd:?}",
+                    si + 1
+                );
+
                 let lucia_world_hip_z = rig_lucia.pelvis_z + pa.root_delta[2];
                 let jason_world_hip_z = ankle_dz + rig_jason.pelvis_z + pb.root_delta[2];
                 let gta_dz = lucia_world_hip_z - jason_world_hip_z;
