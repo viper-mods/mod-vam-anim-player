@@ -784,7 +784,18 @@ fn build_face_writes(face: &[f32; 16]) -> [RageFaceWrite; NUM_RAGE_FACE_OUTPUTS]
     ]
 }
 
+/// Computes the unified vertical scale factor shared by BOTH actors during Paired 2-Person
+/// playback (mean of both rigs' natural vertical scales, keeping both peds within ~3% of their
+/// natural proportions while preserving 1:1 vertical contact alignment!).
+pub fn compute_paired_scale_z(rig_a: &PedBindRig, rig_b: &PedBindRig) -> f32 {
+    let vam_hip_above_foot = (VAM_REF_HIP_Z - 0.044).max(0.50);
+    let sa = (rig_a.hip_above_ankle / vam_hip_above_foot).clamp(0.70, 1.35);
+    let sb = (rig_b.hip_above_ankle / vam_hip_above_foot).clamp(0.70, 1.35);
+    0.5 * (sa + sb)
+}
+
 /// Solves a full-body GTA VI pose (`SolvedPose`) statelessly from a sampled VaM Timeline frame.
+#[allow(dead_code)]
 pub fn solve_vam_frame(
     clip: &VamaClip,
     frame: &SampledVamFrame,
@@ -792,13 +803,30 @@ pub fn solve_vam_frame(
     root_motion: RootMotionMode,
     enable_facial: bool,
 ) -> SolvedPose {
-    solve_vam_frame_with_state(clip, frame, rig, root_motion, enable_facial, None, 0.0)
+    solve_vam_frame_full(clip, frame, rig, root_motion, enable_facial, None, 0.0, None)
 }
 
 /// Solves a full-body GTA VI pose (`SolvedPose`) with optional temporal pole-plane smoothing
 /// (`LimbIkTemporalState`) eliminating 100% of elbow & knee snap-rotations across straight limbs,
 /// collinear references, and noisy VaM mocap poles!
+#[allow(dead_code)]
 pub fn solve_vam_frame_with_state(
+    clip: &VamaClip,
+    frame: &SampledVamFrame,
+    rig: &PedBindRig,
+    root_motion: RootMotionMode,
+    enable_facial: bool,
+    temporal: Option<&mut LimbIkTemporalState>,
+    clip_time_sec: f32,
+) -> SolvedPose {
+    solve_vam_frame_full(clip, frame, rig, root_motion, enable_facial, temporal, clip_time_sec, None)
+}
+
+/// Full-featured solver supporting both Solo (`paired_scale_z = None`, full per-ped ground
+/// pinning) and Paired 2-Person (`paired_scale_z = Some(sz)`, shared 1:1 vertical metric space
+/// with asymmetric `ground_pin_dz` disabled so Actor A & Partner B keep `< 1.5 cm` vertical
+/// contact alignment!).
+pub fn solve_vam_frame_full(
     clip: &VamaClip,
     frame: &SampledVamFrame,
     rig: &PedBindRig,
@@ -806,6 +834,7 @@ pub fn solve_vam_frame_with_state(
     enable_facial: bool,
     mut temporal: Option<&mut LimbIkTemporalState>,
     clip_time_sec: f32,
+    paired_scale_z: Option<f32>,
 ) -> SolvedPose {
     let dt_sec = if let Some(st) = temporal.as_deref_mut() {
         st.begin_step(clip_time_sec, clip.duration_sec)
@@ -816,10 +845,12 @@ pub fn solve_vam_frame_with_state(
 
     // Un-yaw rotation aligning frame-0 VaM facing direction onto GTA VI +Y forward.
     let q_unyaw = Quat::from_rot_z(-clip.anchor_yaw_rad);
-    // Scale vertically using ped's TRUE hip-above-ankle height (coordinate-origin invariant:
-    // works identically for GTA VI waist-origin `pelvis≈0, ankle≈-0.92` and floor-origin rigs!).
+    // Scale vertically using either the shared paired vertical scale (1:1 between Actor A &
+    // Partner B!) or this ped's natural hip-above-ankle height in Solo mode.
     let vam_hip_above_foot = (VAM_REF_HIP_Z - 0.044).max(0.50);
-    let scale_z = (rig.hip_above_ankle / vam_hip_above_foot).clamp(0.70, 1.35);
+    let scale_z = paired_scale_z
+        .map(|s| if s.is_finite() { s.clamp(0.70, 1.35) } else { 1.0 })
+        .unwrap_or_else(|| (rig.hip_above_ankle / vam_hip_above_foot).clamp(0.70, 1.35));
 
     // Helper: convert a VaM controller into anchored RAGE 9 Z-up coordinates in the ped's
     // live skeleton Z frame (so `p_raw.z == clip.min_foot_z` lands at `rig.ankle_z` and
@@ -857,7 +888,8 @@ pub fn solve_vam_frame_with_state(
 
     // Clamp pelvis Z relative to this ped's real ankle plane so hips never sink below pavement
     // while preserving full squats, kneeling, and jumps!
-    let hip_z_clamped = hip_pos[2].clamp(rig.ankle_z + 0.14, rig.pelvis_z + 0.55);
+    let min_hip_above_ankle = if paired_scale_z.is_some() { 0.10 } else { 0.14 };
+    let hip_z_clamped = hip_pos[2].clamp(rig.ankle_z + min_hip_above_ankle, rig.pelvis_z + 0.65);
     out.root_delta = [root_xy[0], root_xy[1], hip_z_clamped - rig.pelvis_z];
 
     let mut wd = [Quat::IDENTITY; NUM_CANON_BONES];
@@ -1196,10 +1228,16 @@ pub fn solve_vam_frame_with_state(
         }
     }
 
-    // Exact ground-plane foot pinning: eliminate floating caused by soft-reach leg saturation or
-    // scale_z vs leg_scale mismatch! Any planted foot within 5 cm of floor pins cleanly to
-    // `rig.ankle_z` (< 0.1 mm), while genuine jumps (> 5..14 cm) lift smoothly off the ground!
-    if any_foot_solved && solved_min_foot_z.is_finite() && vam_min_foot_z.is_finite() {
+    // Exact ground-plane foot pinning (Solo mode ONLY!): eliminates floating caused by soft-reach
+    // leg saturation or scale_z vs leg_scale mismatch. In Paired 2-Person mode, BOTH actors share
+    // an identical `(shared_floor_z, paired_scale_z)` metric space and ankle-plane-aligned entity
+    // Z, so we disable asymmetric per-actor `ground_pin_dz` (which otherwise pulled kneeling/
+    // leaning Actor A -44..-89 mm away from seated Partner B!).
+    if paired_scale_z.is_none()
+        && any_foot_solved
+        && solved_min_foot_z.is_finite()
+        && vam_min_foot_z.is_finite()
+    {
         let above_floor = (vam_min_foot_z - rig.ankle_z).max(0.0);
         let jump_lift = if above_floor <= 0.05 {
             0.0

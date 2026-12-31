@@ -64,6 +64,13 @@ const MENU_REFRESH_MS: u64 = 250;
 /// Grace window after pressing Play so holding controller `A` (`INPUT_JUMP`) or `Enter` never
 /// immediately triggers `Cancel on Move` on tick 1!
 const CANCEL_GRACE_MS: u64 = 600;
+/// Debounce window (ms) after `am:wardrobe_changed` / `mr:body_pack_changed` before atomically
+/// rebinding the ped's rebuilt `crSkeleton` mid-animation.
+const WARDROBE_REBIND_DEBOUNCE_MS: u64 = 250;
+#[cfg(not(test))]
+const SILENT_REBIND_DEBOUNCE_MS: u64 = 100;
+#[cfg(not(test))]
+const REBIND_RETRY_MS: u64 = 50;
 const MAX_SOURCE_READ_BYTES: usize = 320 * 1024 * 1024;
 const DEFAULT_BLEND_MS: u32 = 250;
 
@@ -293,6 +300,41 @@ pub fn compute_paired_world_placement(
         ];
         (p0, h0, p1, h1)
     }
+}
+
+/// Computes the vertical teleport Z offset applied to the non-player Partner NPC so BOTH peds'
+/// ankles share the exact same world Z floor plane (`rig_a.ankle_z - rig_b.ankle_z`, e.g. `-0.02 m`
+/// for Lucia `-0.92 m` + Jason `-0.90 m`), flipping sign automatically when roles are swapped!
+pub fn compute_partner_ankle_z_offset(
+    rig_a: &PedBindRig,
+    rig_b: &PedBindRig,
+    swap_roles: bool,
+) -> f32 {
+    let raw = rig_a.ankle_z - rig_b.ankle_z;
+    let dz = if raw.is_finite() { raw.clamp(-0.25, 0.25) } else { 0.0 };
+    if swap_roles { -dz } else { dz }
+}
+
+/// Schedules debounced mid-animation rebind(s) on `am:wardrobe_changed` / `mr:body_pack_changed`.
+/// Returns `[pause_slot0, pause_slot1]` indicating which active slot(s) must pause immediately!
+pub fn schedule_wardrobe_rebind(
+    slot_rebind_after_ms: &mut [u64; 2],
+    slot0_ped: usize,
+    slot1_ped: usize,
+    paired: bool,
+    ped_addr: usize,
+    now_ms: u64,
+) -> [bool; 2] {
+    let mut hit = [false; 2];
+    if slot0_ped != 0 && (ped_addr == 0 || ped_addr == slot0_ped) {
+        slot_rebind_after_ms[0] = now_ms.saturating_add(WARDROBE_REBIND_DEBOUNCE_MS);
+        hit[0] = true;
+    }
+    if paired && slot1_ped != 0 && (ped_addr == 0 || ped_addr == slot1_ped) {
+        slot_rebind_after_ms[1] = now_ms.saturating_add(WARDROBE_REBIND_DEBOUNCE_MS);
+        hit[1] = true;
+    }
+    hit
 }
 
 /// Live GTA VI 64-bit archetype hashes for Jason (`LEAD_MAN`) & Lucia (`LEAD_WOMAN`).
@@ -659,6 +701,11 @@ struct ActivePlayback {
     anchor_heading_rad: f32,
     partner_rel_pos_r: [f32; 3],
     partner_rel_yaw_rad: f32,
+    /// Ankle-plane vertical Z offset applied to the non-player Partner NPC so both peds stand on
+    /// the exact same world Z floor plane.
+    partner_z_offset: f32,
+    /// Per-slot debounced rebind deadline (`0` = live & bound, non-zero = paused awaiting rebuild).
+    slot_rebind_after_ms: [u64; 2],
     /// Script handles locked (frozen + collision disabled) during Paired playback;
     /// unconditionally restored on stop/cancel/death/vehicle/unload!
     #[cfg(not(test))]
@@ -1259,7 +1306,7 @@ fn apply_live_partner_spacing(g: &Game<'_>, st: &ModState) {
         (pb.slot1_ped_addr, p1, h1)
     };
     if let Some(npc) = find_ped_by_addr(g, npc_addr) {
-        let _ = npc.teleport(Vec3::new(target_p[0], target_p[1], target_p[2]));
+        let _ = npc.teleport(Vec3::new(target_p[0], target_p[1], target_p[2] + pb.partner_z_offset));
         let _ = npc.set_heading(target_h);
     }
 }
@@ -1386,11 +1433,6 @@ fn start_clip_playback(
             spacing_m,
         );
 
-        // Move & orient only the partner NPC (player stays cleanly anchored in place).
-        let (npc_pos, npc_hdg) = if swap_roles { (p0, h0) } else { (p1, h1) };
-        let _ = partner_ped.teleport(Vec3::new(npc_pos[0], npc_pos[1], npc_pos[2]));
-        let _ = partner_ped.set_heading(npc_hdg);
-
         let (ped_a, ped_b) = if swap_roles {
             (partner_ped, player_ped)
         } else {
@@ -1406,6 +1448,27 @@ fn start_clip_playback(
             return Ok(());
         };
 
+        // Pure rig reads FIRST (zero mutation while hooks could be running!) so we know both peds'
+        // live `ankle_z` and `hip_above_ankle` BEFORE teleporting Partner B!
+        let Some((rig_a, cache_a, root_a)) = rage_anim::try_read_ped_bind_rig(0, skel_a) else {
+            let _ = g.notify("Actor A bind skeleton not ready yet (try again).");
+            return Ok(());
+        };
+        let Some((rig_b, cache_b, root_b)) = rage_anim::try_read_ped_bind_rig(1, skel_b) else {
+            let _ = g.notify("Partner B bind skeleton not ready yet (try again).");
+            return Ok(());
+        };
+
+        let partner_z_offset = compute_partner_ankle_z_offset(&rig_a, &rig_b, swap_roles);
+        let paired_scale_z = ik_solver::compute_paired_scale_z(&rig_a, &rig_b);
+
+        // Move & orient only the partner NPC (player stays cleanly anchored in place), aligning
+        // Partner B's world Z so BOTH peds' ankles share the exact same floor plane!
+        let (npc_pos, npc_hdg) = if swap_roles { (p0, h0) } else { (p1, h1) };
+        let npc_ped = if swap_roles { &ped_a } else { &ped_b };
+        let _ = npc_ped.teleport(Vec3::new(npc_pos[0], npc_pos[1], npc_pos[2] + partner_z_offset));
+        let _ = npc_ped.set_heading(npc_hdg);
+
         let h_a = ped_a.handle().ok();
         let h_b = ped_b.handle().ok();
         {
@@ -1419,8 +1482,11 @@ fn start_clip_playback(
             }
         }
 
-        let rig_a = rage_anim::read_ped_bind_rig_for_slot(0, skel_a);
-        let rig_b = rage_anim::read_ped_bind_rig_for_slot(1, skel_b);
+        // Safely drain any previous clip before committing fresh SkelPoseCaches!
+        rage_anim::clear_pose();
+        rage_anim::commit_slot_bind_rig(0, cache_a, root_a);
+        rage_anim::commit_slot_bind_rig(1, cache_b, root_b);
+
         let now_us = monotonic_now_us(g);
         let addr_a = ped_a.address();
         let addr_b = ped_b.address();
@@ -1428,7 +1494,7 @@ fn start_clip_playback(
         let male_b = detect_ped_is_male(&ped_b, &partner_actor_name);
         let (bus_a0, bus_a1) = resolve_bus_actors(true, addr_a, male_a, addr_b, male_b);
 
-        // Paired scenes always use Full root motion so Actor A travels into Partner B cleanly!
+        // Paired scenes always use Full root motion + shared 1:1 `paired_scale_z`!
         rage_anim::start_paired_render_playback(
             addr_a,
             skel_a,
@@ -1444,6 +1510,7 @@ fn start_clip_playback(
             RootMotionMode::Full,
             facial,
             blend_ms,
+            paired_scale_z,
         );
 
         {
@@ -1478,6 +1545,8 @@ fn start_clip_playback(
                 anchor_heading_rad: anchor_hdg,
                 partner_rel_pos_r: rel_pos_r,
                 partner_rel_yaw_rad: rel_yaw_rad,
+                partner_z_offset,
+                slot_rebind_after_ms: [0, 0],
                 locked_handles: [h_a, h_b],
                 peds_unlocked: false,
             });
@@ -1496,7 +1565,7 @@ fn start_clip_playback(
 
         ensure_tick_running(g, state);
         viper::log!(
-            "vam-anim: playing PAIRED '{clip_label}' [{actors_label}] (A={addr_a:#x}/{skel_a:#x} B={addr_b:#x}/{skel_b:#x} rel=({:.2},{:.2}) yaw={:.1}deg spacing={:+.2}m hook={})",
+            "vam-anim: playing PAIRED '{clip_label}' [{actors_label}] (A={addr_a:#x}/{skel_a:#x} B={addr_b:#x}/{skel_b:#x} rel=({:.2},{:.2}) yaw={:.1}deg spacing={:+.2}m sz={paired_scale_z:.3} ank_dz={partner_z_offset:+.3}m hook={})",
             rel_pos_r[0],
             rel_pos_r[1],
             rel_yaw_rad.to_degrees(),
@@ -1524,7 +1593,12 @@ fn start_clip_playback(
         let _ = g.notify("Target ped skeleton not ready yet.");
         return Ok(());
     };
-    let rig = rage_anim::read_ped_bind_rig_for_slot(0, skel);
+    let Some((rig, cache, root_obj)) = rage_anim::try_read_ped_bind_rig(0, skel) else {
+        let _ = g.notify("Target ped bind skeleton not ready yet (try again).");
+        return Ok(());
+    };
+    rage_anim::clear_pose();
+    rage_anim::commit_slot_bind_rig(0, cache, root_obj);
     let now_us = monotonic_now_us(g);
     let ped_addr = ped.address();
     let actors_label = format!("{} ({})", clip_clone.actor_name, target_mode.label());
@@ -1574,6 +1648,8 @@ fn start_clip_playback(
             anchor_heading_rad: 0.0,
             partner_rel_pos_r: [0.0; 3],
             partner_rel_yaw_rad: 0.0,
+            partner_z_offset: 0.0,
+            slot_rebind_after_ms: [0, 0],
             locked_handles: [None, None],
             peds_unlocked: true,
         });
@@ -1700,26 +1776,77 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             begin_blend_out(g, &mut st, now_ms);
         }
 
-        // Refresh bind rig(s) if GTA VI rebuilt either ped's skeleton mid-dance.
-        let Some(skel0) = rage_anim::ped_skel_ptr(&ped0) else {
-            return Ok(Flow::Continue);
-        };
-        if let Some(pb) = st.playback.as_mut() {
-            if pb.slot0_skel_ptr != skel0 {
-                pb.slot0_skel_ptr = skel0;
-                let new_rig = rage_anim::read_ped_bind_rig_for_slot(0, skel0);
-                pb.slot0_rig = new_rig;
-                rage_anim::update_slot_rig(0, ped0.address(), skel0, new_rig);
-            }
-        }
-        if let Some(ref p1) = ped1 {
-            if let Some(skel1) = rage_anim::ped_skel_ptr(p1) {
-                if let Some(pb) = st.playback.as_mut() {
-                    if pb.slot1_skel_ptr != skel1 {
-                        pb.slot1_skel_ptr = skel1;
-                        let new_rig = rage_anim::read_ped_bind_rig_for_slot(1, skel1);
-                        pb.slot1_rig = new_rig;
-                        rage_anim::update_slot_rig(1, p1.address(), skel1, new_rig);
+        // Mid-animation wardrobe / outfit / body-pack safe live rebind:
+        // Detects BOTH pointer swaps (`skel != cached`) AND in-place `crSkeleton` shrinks
+        // (`812 -> 660` via `SkelFingerprint` or detour `rebind_needed`), pauses immediately,
+        // waits for the debounce window to settle, and atomically rebinds with a 150 ms fade-in!
+        let live_slots: [(usize, Option<&Ped<'_>>); 2] = [(0, Some(&ped0)), (1, ped1.as_ref())];
+        for (s, maybe_ped) in live_slots {
+            let Some(ped) = maybe_ped else { continue };
+            let live_skel = rage_anim::ped_skel_ptr(ped).unwrap_or(0);
+            let cached_fp = rage_anim::current_slot_fingerprint(s);
+            let live_fp = if live_skel != 0 {
+                rage_anim::read_live_skel_fingerprint(live_skel)
+            } else {
+                None
+            };
+            let detour_flagged = rage_anim::take_slot_rebind_needed(s);
+            let layout_changed = live_skel == 0
+                || !live_fp.is_some_and(|fp| cached_fp.matches_live(fp));
+
+            if let Some(pb) = st.playback.as_mut() {
+                if (detour_flagged || layout_changed) && pb.slot_rebind_after_ms[s] == 0 {
+                    rage_anim::pause_slot_for_wardrobe(s);
+                    pb.slot_rebind_after_ms[s] = now_ms.saturating_add(SILENT_REBIND_DEBOUNCE_MS);
+                    viper::log!(
+                        "vam-anim: paused slot={s} (skeleton layout changed: cached={:#x}/{} live={:#x}/{:?}); rebinding cleanly",
+                        cached_fp.skel_ptr,
+                        cached_fp.total_bones,
+                        live_skel,
+                        live_fp.map(|f| f.total_bones),
+                    );
+                }
+
+                if pb.slot_rebind_after_ms[s] != 0 && now_ms >= pb.slot_rebind_after_ms[s] {
+                    if live_skel != 0 {
+                        if let Some((new_rig, new_cache, new_root)) =
+                            rage_anim::try_read_ped_bind_rig(s, live_skel)
+                        {
+                            if s == 0 {
+                                pb.slot0_skel_ptr = live_skel;
+                                pb.slot0_rig = new_rig;
+                            } else {
+                                pb.slot1_skel_ptr = live_skel;
+                                pb.slot1_rig = new_rig;
+                            }
+                            let paired_sz = if pb.paired_active {
+                                Some(ik_solver::compute_paired_scale_z(&pb.slot0_rig, &pb.slot1_rig))
+                            } else {
+                                None
+                            };
+                            rage_anim::rebind_slot_atomic(
+                                s,
+                                ped.address(),
+                                live_skel,
+                                new_rig,
+                                new_cache,
+                                new_root,
+                                paired_sz,
+                                now_us,
+                            );
+                            pb.slot_rebind_after_ms[s] = 0;
+                            viper::log!(
+                                "vam-anim: live-rebound slot={s} mid-animation (skel={live_skel:#x} part0={} total={} active={})",
+                                new_cache.fp.part0_bones,
+                                new_cache.fp.total_bones,
+                                new_cache.fp.active_bones,
+                            );
+                        } else {
+                            // Still mid-rebuild: stay safely paused and retry next tick!
+                            pb.slot_rebind_after_ms[s] = now_ms.saturating_add(REBIND_RETRY_MS);
+                        }
+                    } else {
+                        pb.slot_rebind_after_ms[s] = now_ms.saturating_add(REBIND_RETRY_MS);
                     }
                 }
             }
@@ -2318,6 +2445,38 @@ fn register(m: &mut Mod) {
         });
     }
 
+    // Subscribe to Appearance Menu & Model Replacement rebuild events so stripping/changing
+    // clothes or VaM body packs mid-animation immediately pauses that slot (0 hook writes during
+    // drawable/skeleton/crFrameData reconstruction) and atomically rebinds after 250 ms debounce!
+    for ev_name in ["am:wardrobe_changed", "mr:body_pack_changed"] {
+        let st = Rc::clone(&state);
+        m.on(ev_name, move |g, ev| {
+            let ped_addr = ev.args.int(0).unwrap_or(0).max(0) as usize;
+            let now_ms = g.now_ms();
+            if let Ok(mut s) = st.try_borrow_mut() {
+                if let Some(pb) = s.playback.as_mut() {
+                    let hits = schedule_wardrobe_rebind(
+                        &mut pb.slot_rebind_after_ms,
+                        pb.slot0_ped_addr,
+                        pb.slot1_ped_addr,
+                        pb.paired_active,
+                        ped_addr,
+                        now_ms,
+                    );
+                    for slot_idx in 0..2 {
+                        if hits[slot_idx] {
+                            rage_anim::pause_slot_for_wardrobe(slot_idx);
+                            viper::log!(
+                                "vam-anim: paused slot={slot_idx} on {ev_name} (ped={ped_addr:#x}); rebinding in {WARDROBE_REBIND_DEBOUNCE_MS}ms"
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+
     // Clean teardown for hot reload & exit (always unfreeze & restore collision on paired peds!).
     {
         let st = Rc::clone(&state);
@@ -2467,5 +2626,58 @@ mod tests {
         assert!(is_companion_model_hash(HASH_LEAD_WOMAN));
         assert!(is_male_actor_name("TheDUDE"));
         assert!(!is_male_actor_name("Girl"));
+    }
+
+    #[test]
+    fn partner_ankle_z_offset_aligns_floor_plane_both_roles() {
+        let mut rig_lucia = PedBindRig::default_humanoid();
+        rig_lucia.ankle_z = -0.92;
+        let mut rig_jason = PedBindRig::default_humanoid();
+        rig_jason.ankle_z = -0.90;
+
+        // Normal (Player=Lucia @ z=10.0, NPC=Jason): Jason gets -0.02 m so both ankles sit at 9.08 m!
+        let dz_norm = compute_partner_ankle_z_offset(&rig_lucia, &rig_jason, false);
+        assert!((dz_norm - (-0.02)).abs() < 1e-6);
+        assert!(((10.0 + rig_lucia.ankle_z) - (10.0 + dz_norm + rig_jason.ankle_z)).abs() < 1e-6);
+
+        // Swapped (Player=Jason @ z=10.0, NPC=Lucia): Lucia gets +0.02 m so both ankles sit at 9.10 m!
+        let dz_swap = compute_partner_ankle_z_offset(&rig_lucia, &rig_jason, true);
+        assert!((dz_swap - 0.02).abs() < 1e-6);
+        assert!(((10.0 + rig_jason.ankle_z) - (10.0 + dz_swap + rig_lucia.ankle_z)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wardrobe_and_body_pack_events_debounce_and_target_correct_slot() {
+        let mut deadlines = [0u64; 2];
+        let ped_lucia = 0x26248_86C0usize;
+        let ped_jason = 0x26248_85C0usize;
+
+        // Unrelated background NPC wardrobe event must be ignored!
+        assert_eq!(
+            schedule_wardrobe_rebind(&mut deadlines, ped_lucia, ped_jason, true, 0x9999_0000, 1000),
+            [false, false]
+        );
+        assert_eq!(deadlines, [0, 0]);
+
+        // Lucia strips mid-animation -> only Slot 0 pauses & debounces +250 ms; Slot 1 keeps dancing!
+        assert_eq!(
+            schedule_wardrobe_rebind(&mut deadlines, ped_lucia, ped_jason, true, ped_lucia, 1000),
+            [true, false]
+        );
+        assert_eq!(deadlines, [1250, 0]);
+
+        // 80 ms later Model Replacement emits `mr:body_pack_changed(ped_lucia)` -> refreshes debounce!
+        assert_eq!(
+            schedule_wardrobe_rebind(&mut deadlines, ped_lucia, ped_jason, true, ped_lucia, 1080),
+            [true, false]
+        );
+        assert_eq!(deadlines, [1330, 0]);
+
+        // Broadcast `ped_addr == 0` pauses BOTH active slots!
+        assert_eq!(
+            schedule_wardrobe_rebind(&mut deadlines, ped_lucia, ped_jason, true, 0, 2000),
+            [true, true]
+        );
+        assert_eq!(deadlines, [2250, 2250]);
     }
 }

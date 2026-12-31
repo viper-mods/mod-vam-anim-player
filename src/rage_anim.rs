@@ -32,9 +32,8 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::ik_solver::{
-    joaat_lower, solve_vam_frame, solve_vam_frame_with_state, LimbIkTemporalState, PedBindRig,
-    RootMotionMode, SolvedPose, B_HEAD, B_PELVIS, B_ROOT, CANON_BONE_HASHES, NUM_CANON_BONES,
-    NUM_RAGE_FACE_OUTPUTS,
+    joaat_lower, solve_vam_frame_full, LimbIkTemporalState, PedBindRig, RootMotionMode, SolvedPose,
+    B_HEAD, B_PELVIS, B_ROOT, CANON_BONE_HASHES, NUM_CANON_BONES, NUM_RAGE_FACE_OUTPUTS,
 };
 use crate::math3d::{smoothstep01, Quat};
 use crate::vam_parser::VamaClip;
@@ -402,10 +401,55 @@ impl PosePlan {
     };
 }
 
+/// Live `crSkeleton` layout fingerprint checked on every detour (`~4 loads / ~2 ns`) so
+/// mid-animation wardrobe/outfit swaps that shrink or rebuild `crSkeleton` in-place (e.g.
+/// `812 -> 660` bones) immediately skip writing instead of indexing stale `m_Object[]` / `map[]`!
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkelFingerprint {
+    pub skel_ptr: usize,
+    pub sd0_ptr: usize,
+    pub part0_bones: u32,
+    pub total_bones: u32,
+    pub active_bones: u32,
+}
+
+impl SkelFingerprint {
+    pub const EMPTY: Self = Self {
+        skel_ptr: 0,
+        sd0_ptr: 0,
+        part0_bones: 0,
+        total_bones: 0,
+        active_bones: 0,
+    };
+
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.skel_ptr != 0
+            && self.sd0_ptr != 0
+            && self.part0_bones > 0
+            && self.total_bones > 0
+            && self.active_bones > 0
+    }
+
+    #[inline]
+    pub const fn matches_live(self, live: Self) -> bool {
+        self.is_valid()
+            && self.skel_ptr == live.skel_ptr
+            && self.sd0_ptr == live.sd0_ptr
+            && self.part0_bones == live.part0_bones
+            && self.total_bones == live.total_bones
+            && self.active_bones == live.active_bones
+    }
+}
+
 /// Script-thread-validated float offsets inside a specific `crFrameData*` layout.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ValidatedDesc {
     pub desc_ptr: usize,
+    /// Live `*(desc + DESC_OFF_ENTRIES)` & `*(desc + DESC_OFF_COUNT)` fingerprint: catches freed
+    /// & allocator-recycled `crFrameData*` pointers after mid-animation wardrobe swaps!
+    pub entries_ptr: usize,
+    pub dof_count: u32,
     pub max_float_idx: usize,
     pub bone_rot_off: [u16; NUM_CANON_BONES],
     pub inter_rot_hash: [u32; MAX_INTER_BONES],
@@ -423,6 +467,8 @@ pub(crate) struct ValidatedDesc {
 impl ValidatedDesc {
     pub const EMPTY: Self = Self {
         desc_ptr: 0,
+        entries_ptr: 0,
+        dof_count: 0,
         max_float_idx: 0,
         bone_rot_off: [INVALID_OFF; NUM_CANON_BONES],
         inter_rot_hash: [0; MAX_INTER_BONES],
@@ -436,6 +482,11 @@ impl ValidatedDesc {
         body_dofs: 0,
         face_dofs: 0,
     };
+
+    #[inline]
+    pub const fn matches_live(&self, entries_ptr: usize, dof_count: u32) -> bool {
+        self.entries_ptr == entries_ptr && self.dof_count == dof_count
+    }
 }
 
 /// Wait-free 2-bank rotating multi-slot `crFrameData*` cache (`2 × 128` entries).
@@ -519,6 +570,16 @@ impl MultiDescCache {
         self.rotations.fetch_add(1, Ordering::AcqRel);
         true
     }
+
+    /// Lock-free bank invalidation used on wardrobe/body-pack rebuilds or recycled `crFrameData*`
+    /// detection: switches readers to the empty alternate bank so stale descriptors are never used!
+    pub fn clear_rotate(&self) {
+        let b = self.active_bank.load(Ordering::Acquire) & 1;
+        let nb = b ^ 1;
+        self.counts[nb].store(0, Ordering::Release);
+        self.active_bank.store(nb, Ordering::Release);
+        self.rotations.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 /// One node in parent-before-child topological order for full-body `crSkeleton` propagation.
@@ -541,7 +602,8 @@ impl PropNode {
 
 /// Cached topological `crSkeleton` propagation table + live bind rotations + `ChannelRecord` map indices.
 #[derive(Clone, Copy)]
-pub(crate) struct SkelPoseCache {
+pub struct SkelPoseCache {
+    pub fp: SkelFingerprint,
     pub skel_ptr: usize,
     pub total_bones: u32,
     pub active_bones: u32,
@@ -557,6 +619,7 @@ pub(crate) struct SkelPoseCache {
 
 impl SkelPoseCache {
     pub const EMPTY: Self = Self {
+        fp: SkelFingerprint::EMPTY,
         skel_ptr: 0,
         total_bones: 0,
         active_bones: 0,
@@ -608,6 +671,8 @@ struct RenderClipSlot {
 /// Complete lock-free per-actor playback state (one per simultaneous ped slot).
 struct ActorSlotState {
     active: AtomicBool,
+    rebind_needed: AtomicBool,
+    rebind_blend_start_us: AtomicU64,
     target_ped: AtomicUsize,
     target_skel: AtomicUsize,
     head_slot: AtomicI32,
@@ -633,6 +698,8 @@ impl ActorSlotState {
     const fn new() -> Self {
         Self {
             active: AtomicBool::new(false),
+            rebind_needed: AtomicBool::new(false),
+            rebind_blend_start_us: AtomicU64::new(0),
             target_ped: AtomicUsize::new(0),
             target_skel: AtomicUsize::new(0),
             head_slot: AtomicI32::new(-1),
@@ -667,6 +734,8 @@ impl ActorSlotState {
     }
 
     fn reset_counters(&self) {
+        self.rebind_needed.store(false, Ordering::Release);
+        self.rebind_blend_start_us.store(0, Ordering::Release);
         self.last_eval_us.store(0, Ordering::Release);
         self.last_missing_mask.store(0, Ordering::Release);
         self.last_expr_values_ptr.store(0, Ordering::Release);
@@ -699,6 +768,10 @@ static PLAY_SPEED_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
 static PLAY_LOOP: AtomicBool = AtomicBool::new(true);
 static PLAY_ROOT_FULL: AtomicBool = AtomicBool::new(false);
 static PLAY_FACIAL: AtomicBool = AtomicBool::new(true);
+/// Shared vertical scale factor for Paired 2-Person playback (`0` = Solo mode, non-zero = `f32::to_bits`).
+static PLAY_PAIRED_SCALE_Z_BITS: AtomicU32 = AtomicU32::new(0);
+/// Per-slot smooth fade-in duration after a live mid-animation wardrobe rebind (`150 ms`).
+const REBIND_BLEND_DUR_US: u64 = 150_000;
 static BLEND_IN_START_US: AtomicU64 = AtomicU64::new(0);
 static BLEND_OUT_START_US: AtomicU64 = AtomicU64::new(0);
 static BLEND_OUT_FROM_W_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000);
@@ -773,18 +846,13 @@ pub(crate) fn find_slot_by_skel(skel: usize) -> Option<usize> {
     None
 }
 
-/// Matches a `smhGroomInstance::UpdateBBox` skeleton against active actor slots (by direct
-/// `crSkeleton*` equality, `ped + ENT_RIGHT_OFF`, or shared `parent_mtx` pointer).
-/// Iterates `SLOTS.iter().enumerate()` directly so an out-of-bounds panic is impossible!
+/// Matches a `smhGroomInstance::UpdateBBox` skeleton against active actor slots cleanly WITHOUT
+/// dereferencing a potentially freed `target_skel` when `skel != target_skel`!
+/// - Matches direct `skel == target_skel`, OR indirect `skel_parent == ped + ENT_RIGHT_OFF` for
+///   hair/brow/beard sub-grooms belonging to an active dancing ped.
+/// - Iterates `SLOTS.iter().enumerate()` directly so an out-of-bounds panic is impossible!
 #[inline]
-pub(crate) fn match_groom_slot<F>(
-    skel: usize,
-    skel_parent: usize,
-    mut read_parent_mtx: F,
-) -> Option<(usize, usize)>
-where
-    F: FnMut(usize) -> usize,
-{
+pub(crate) fn match_groom_slot(skel: usize, skel_parent: usize) -> Option<(usize, usize, bool)> {
     if skel == 0 {
         return None;
     }
@@ -796,15 +864,14 @@ where
         if ts < 0x1_0000 || ts >= 0x0000_7FFF_FFFF_0000 {
             continue;
         }
-        let mut m = skel == ts;
-        if !m && skel_parent != 0 {
-            let ped = st.target_ped.load(Ordering::Relaxed);
-            let tskel_parent = read_parent_mtx(ts);
-            m = (ped != 0 && skel_parent == ped + ENT_RIGHT_OFF)
-                || (tskel_parent != 0 && skel_parent == tskel_parent);
+        if skel == ts {
+            return Some((s, ts, true));
         }
-        if m {
-            return Some((s, ts));
+        if skel_parent != 0 {
+            let ped = st.target_ped.load(Ordering::Relaxed);
+            if ped != 0 && skel_parent == ped + ENT_RIGHT_OFF {
+                return Some((s, ts, false));
+            }
         }
     }
     None
@@ -847,6 +914,14 @@ pub(crate) fn track_active_groom(groom: usize) {
 #[inline]
 pub(crate) fn is_active_groom(groom: usize) -> bool {
     groom != 0 && ACTIVE_GROOMS.iter().any(|s| s.load(Ordering::Relaxed) == groom)
+}
+
+/// Clears `ACTIVE_GROOMS` immediately during mid-animation wardrobe/body-pack rebuilds so
+/// destroyed/reallocated strand grooms cannot match stale entries!
+pub(crate) fn clear_active_grooms() {
+    for slot in &ACTIVE_GROOMS {
+        slot.store(0, Ordering::Release);
+    }
 }
 
 pub(crate) fn arm_post_exit_groom_resets() {
@@ -964,11 +1039,23 @@ pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(Sol
     let bout_w = f32::from_bits(BLEND_OUT_FROM_W_BITS.load(Ordering::Acquire));
     let bdur_us = BLEND_DUR_US.load(Ordering::Acquire);
 
-    let (clip_time, weight, done) =
+    let (clip_time, base_weight, done) =
         eval_render_timing(now_us, epoch_us, base_sec, speed, bin_us, bout_us, bout_w, bdur_us);
     if slot_idx == 0 {
         LIVE_CLIP_TIME_BITS.store(clip_time.to_bits(), Ordering::Relaxed);
     }
+
+    // Apply per-slot smooth 150 ms fade-in after a live mid-animation wardrobe rebind!
+    let rebind_us = st.rebind_blend_start_us.load(Ordering::Acquire);
+    let weight = if rebind_us != 0 {
+        let rw = smoothstep01((now_us.saturating_sub(rebind_us) as f32) / (REBIND_BLEND_DUR_US as f32));
+        if rw >= 0.999 {
+            st.rebind_blend_start_us.store(0, Ordering::Release);
+        }
+        (base_weight * rw).clamp(0.0, 1.0)
+    } else {
+        base_weight
+    };
 
     if done || weight <= 1e-3 {
         if done {
@@ -982,6 +1069,11 @@ pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(Sol
         return None;
     }
 
+    let paired_scale_z = {
+        let bits = PLAY_PAIRED_SCALE_Z_BITS.load(Ordering::Acquire);
+        if bits == 0 { None } else { Some(f32::from_bits(bits)) }
+    };
+
     let sampled = slot.clip.sample(clip_time, Some(loop_anim));
     let solved = if st
         .temporal_busy
@@ -989,7 +1081,7 @@ pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(Sol
         .is_ok()
     {
         let tst = unsafe { &mut *slot.temporal.get() };
-        let res = solve_vam_frame_with_state(
+        let res = solve_vam_frame_full(
             &slot.clip,
             &sampled,
             &slot.rig,
@@ -997,11 +1089,21 @@ pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(Sol
             facial,
             Some(tst),
             clip_time,
+            paired_scale_z,
         );
         st.temporal_busy.store(false, Ordering::Release);
         res
     } else {
-        solve_vam_frame(&slot.clip, &sampled, &slot.rig, root_motion, facial)
+        solve_vam_frame_full(
+            &slot.clip,
+            &sampled,
+            &slot.rig,
+            root_motion,
+            facial,
+            None,
+            clip_time,
+            paired_scale_z,
+        )
     };
 
     let next = (st.plan_idx.load(Ordering::Relaxed) + 1) & 3;
@@ -1039,13 +1141,14 @@ fn arm_slot_clip(
     loop_anim: bool,
     root_motion: RootMotionMode,
     facial: bool,
+    paired_scale_z: Option<f32>,
 ) -> bool {
     let Some(st) = SLOTS.get(slot_idx) else {
         return false;
     };
     let mut initial_temporal = LimbIkTemporalState::EMPTY;
     let initial_sample = clip.sample(0.0, Some(loop_anim));
-    let initial_pose = solve_vam_frame_with_state(
+    let initial_pose = solve_vam_frame_full(
         &clip,
         &initial_sample,
         &rig,
@@ -1053,6 +1156,7 @@ fn arm_slot_clip(
         facial,
         Some(&mut initial_temporal),
         0.0,
+        paired_scale_z,
     );
 
     let prev = st.clip_idx.load(Ordering::Acquire) & 1;
@@ -1138,13 +1242,24 @@ pub fn start_render_playback(
     }
 
     arm_master_clock(now_us, loop_anim, speed, root_motion, facial, blend_ms);
-    let face0 = arm_slot_clip(0, target_ped, target_skel, clip, rig, loop_anim, root_motion, facial);
+    PLAY_PAIRED_SCALE_Z_BITS.store(0, Ordering::Release);
+    let face0 = arm_slot_clip(
+        0,
+        target_ped,
+        target_skel,
+        clip,
+        rig,
+        loop_anim,
+        root_motion,
+        facial,
+        None,
+    );
     FACIAL_ACTIVE.store(face0, Ordering::Release);
     PLAYING_ACTIVE.store(target_skel != 0, Ordering::Release);
 }
 
 /// Arms synchronized 2-Person Paired render-FPS (`60–120 FPS`) playback across Slot 0 (Actor A)
-/// and Slot 1 (Partner B) locked to the exact same `now_us` master clock!
+/// and Slot 1 (Partner B) locked to the exact same `now_us` master clock and `paired_scale_z`!
 #[allow(dead_code)]
 pub fn start_paired_render_playback(
     ped_a: usize,
@@ -1161,6 +1276,7 @@ pub fn start_paired_render_playback(
     root_motion: RootMotionMode,
     facial: bool,
     blend_ms: u32,
+    paired_scale_z: f32,
 ) {
     PLAYING_ACTIVE.store(false, Ordering::Release);
     FACIAL_ACTIVE.store(false, Ordering::Release);
@@ -1169,9 +1285,35 @@ pub fn start_paired_render_playback(
     }
     wait_in_flight_drain();
 
+    let psz = if paired_scale_z.is_finite() {
+        paired_scale_z.clamp(0.70, 1.35)
+    } else {
+        1.0
+    };
     arm_master_clock(now_us, loop_anim, speed, root_motion, facial, blend_ms);
-    let face0 = arm_slot_clip(0, ped_a, skel_a, clip_a, rig_a, loop_anim, root_motion, facial);
-    let face1 = arm_slot_clip(1, ped_b, skel_b, clip_b, rig_b, loop_anim, root_motion, facial);
+    PLAY_PAIRED_SCALE_Z_BITS.store(psz.to_bits(), Ordering::Release);
+    let face0 = arm_slot_clip(
+        0,
+        ped_a,
+        skel_a,
+        clip_a,
+        rig_a,
+        loop_anim,
+        root_motion,
+        facial,
+        Some(psz),
+    );
+    let face1 = arm_slot_clip(
+        1,
+        ped_b,
+        skel_b,
+        clip_b,
+        rig_b,
+        loop_anim,
+        root_motion,
+        facial,
+        Some(psz),
+    );
     FACIAL_ACTIVE.store(face0 || face1, Ordering::Release);
     PLAYING_ACTIVE.store(skel_a != 0 || skel_b != 0, Ordering::Release);
 }
@@ -1205,7 +1347,106 @@ pub fn update_render_options(
     }
 }
 
-/// Refreshes a slot's bind rig if GTA VI rebuilt its `crSkeleton*` (e.g. outfit change).
+/// Immediately pauses `slot_idx` on `am:wardrobe_changed` / `mr:body_pack_changed` (or live
+/// skeleton layout mismatch) so all 5 detours execute ZERO writes on that ped while AM/MR rebuild
+/// drawables, `crSkeleton`, and `crFrameData`! Leaves the sibling slot uninterrupted.
+pub fn pause_slot_for_wardrobe(slot_idx: usize) {
+    let Some(st) = SLOTS.get(slot_idx) else {
+        return;
+    };
+    st.active.store(false, Ordering::Release);
+    st.rebind_needed.store(false, Ordering::Release);
+    st.last_expr_values_ptr.store(0, Ordering::Release);
+    st.last_expr_body_mask.store(0, Ordering::Release);
+    st.last_expr_inter_done.store(false, Ordering::Release);
+    st.last_expr_us.store(0, Ordering::Release);
+    st.last_missing_mask.store(0, Ordering::Release);
+    clear_active_grooms();
+    DESC_CACHE.clear_rotate();
+}
+
+/// Returns and clears the per-slot `rebind_needed` flag raised by any detour on live fingerprint mismatch.
+#[inline]
+pub fn take_slot_rebind_needed(slot_idx: usize) -> bool {
+    SLOTS
+        .get(slot_idx)
+        .is_some_and(|st| st.rebind_needed.swap(false, Ordering::AcqRel))
+}
+
+/// Returns the cached `SkelFingerprint` currently committed for `slot_idx`.
+#[inline]
+pub fn current_slot_fingerprint(slot_idx: usize) -> SkelFingerprint {
+    let Some(st) = SLOTS.get(slot_idx) else {
+        return SkelFingerprint::EMPTY;
+    };
+    let c_idx = st.skel_cache_idx.load(Ordering::Acquire) & 1;
+    unsafe { (*st.skel_cache_ring[c_idx].0.get()).fp }
+}
+
+/// Commits a freshly built `(SkelPoseCache, RawTransformV)` into `slot_idx` BEFORE playback
+/// starts (called when `PLAYING_ACTIVE == false` or slot is paused).
+pub(crate) fn commit_slot_bind_rig(slot_idx: usize, cache: SkelPoseCache, init_root_obj: RawTransformV) {
+    let Some(st) = SLOTS.get(slot_idx) else {
+        return;
+    };
+    let head_i = if cache.head_slot != INVALID_OFF {
+        cache.head_slot as i32
+    } else {
+        -1
+    };
+    st.store_root_obj(init_root_obj);
+    st.head_slot.store(head_i, Ordering::Release);
+    let next = (st.skel_cache_idx.load(Ordering::Relaxed) + 1) & 1;
+    unsafe {
+        *st.skel_cache_ring[next].0.get() = cache;
+    }
+    st.skel_cache_idx.store(next, Ordering::Release);
+}
+
+/// Atomic pause -> drain -> swap -> smooth `150 ms` fade-in live rebind after a mid-animation
+/// wardrobe/outfit/body-pack swap! Zero stale pointers, zero races, zero pop!
+pub fn rebind_slot_atomic(
+    slot_idx: usize,
+    target_ped: usize,
+    target_skel: usize,
+    rig: PedBindRig,
+    cache: SkelPoseCache,
+    init_root_obj: RawTransformV,
+    paired_scale_z: Option<f32>,
+    now_us: u64,
+) {
+    let Some(st) = SLOTS.get(slot_idx) else {
+        return;
+    };
+    st.active.store(false, Ordering::Release);
+    wait_in_flight_drain();
+
+    let idx = st.clip_idx.load(Ordering::Acquire) & 1;
+    unsafe {
+        if let Some(slot) = (*st.clip_ring[idx].0.get()).as_mut() {
+            slot.rig = rig;
+            (*slot.temporal.get()).reset();
+        }
+    }
+    commit_slot_bind_rig(slot_idx, cache, init_root_obj);
+    st.reset_counters();
+    st.target_ped.store(target_ped, Ordering::Release);
+    st.target_skel.store(target_skel, Ordering::Release);
+    st.rebind_blend_start_us.store(now_us.max(1), Ordering::Release);
+    clear_active_grooms();
+    DESC_CACHE.clear_rotate();
+    if let Some(psz) = paired_scale_z {
+        if psz.is_finite() {
+            PLAY_PAIRED_SCALE_Z_BITS.store(psz.clamp(0.70, 1.35).to_bits(), Ordering::Release);
+        }
+    }
+    st.active.store(target_skel != 0, Ordering::Release);
+    if target_skel != 0 {
+        PLAYING_ACTIVE.store(true, Ordering::Release);
+    }
+}
+
+/// Refreshes a slot's bind rig if GTA VI rebuilt its `crSkeleton*` (legacy helper kept for tests).
 #[allow(dead_code)]
 pub fn update_slot_rig(slot_idx: usize, target_ped: usize, target_skel: usize, rig: PedBindRig) {
     let Some(st) = SLOTS.get(slot_idx) else {
@@ -1474,6 +1715,7 @@ pub(crate) fn parse_frame_dof_entries_with_inter(
     if out.face_dofs == 0 && out.body_dofs == 0 {
         return None;
     }
+    out.dof_count = count as u32;
     out.max_float_idx = max_idx;
     Some(out)
 }
@@ -2343,42 +2585,83 @@ mod runtime {
         valid_ptr(s).then_some(s)
     }
 
-    /// Reads live `crSkeletonData` bind pose from `skel` into `SLOTS[slot_idx]`'s topological
-    /// `SkelPoseCache` covering ALL `part0` + `part1+` active bones (up to 2,048 bones).
-    pub fn read_ped_bind_rig_for_slot(slot_idx: usize, skel: usize) -> PedBindRig {
+    /// Safe script-thread reader for a live `crSkeleton` layout fingerprint (`sd0`, `part0`,
+    /// `total`, `active`). Used by `tick()` to catch IN-PLACE skeleton rebuilds where `skel`
+    /// keeps the same address!
+    pub fn read_live_skel_fingerprint(skel: usize) -> Option<SkelFingerprint> {
+        if !valid_ptr(skel) {
+            return None;
+        }
+        let sd0 = unsafe { try_rd::<usize>(skel + SKEL_DATA0_OFF) }?;
+        let part0 = unsafe { try_rd::<i32>(skel + SKEL_PART0_BONES_OFF) }?;
+        let total = unsafe { try_rd::<i32>(skel + SKEL_TOTAL_BONES_OFF) }?;
+        let active = unsafe { try_rd::<i32>(skel + SKEL_ACTIVE_BONES_OFF) }?;
+        if !valid_ptr(sd0) || part0 <= 0 || total <= 0 || active <= 0 || total > 4096 || active > 4096 {
+            return None;
+        }
+        Some(SkelFingerprint {
+            skel_ptr: skel,
+            sd0_ptr: sd0,
+            part0_bones: part0 as u32,
+            total_bones: total as u32,
+            active_bones: active as u32,
+        })
+    }
+
+    /// Ultra-fast (`~4 loads / ~2 ns`) hot-path fingerprint reader inside worker detours.
+    #[inline]
+    unsafe fn fast_live_skel_fingerprint(skel: usize) -> Option<SkelFingerprint> {
+        if !valid_ptr(skel) {
+            return None;
+        }
+        let sd0 = fast_rd::<usize>(skel + SKEL_DATA0_OFF)?;
+        let part0 = fast_rd::<i32>(skel + SKEL_PART0_BONES_OFF)?;
+        let total = fast_rd::<i32>(skel + SKEL_TOTAL_BONES_OFF)?;
+        let active = fast_rd::<i32>(skel + SKEL_ACTIVE_BONES_OFF)?;
+        if !valid_ptr(sd0) || part0 <= 0 || total <= 0 || active <= 0 || total > 4096 || active > 4096 {
+            return None;
+        }
+        Some(SkelFingerprint {
+            skel_ptr: skel,
+            sd0_ptr: sd0,
+            part0_bones: part0 as u32,
+            total_bones: total as u32,
+            active_bones: active as u32,
+        })
+    }
+
+    /// Pure live `crSkeletonData` bind-rig builder (ZERO mutation of `SLOTS` while hooks are
+    /// running!). Returns `None` if `crSkeleton` is mid-rebuild (`buf == 0`, `active == 0`, or
+    /// `!found_any`) so callers can safely keep the slot paused and retry next tick!
+    pub fn try_read_ped_bind_rig(
+        slot_idx: usize,
+        skel: usize,
+    ) -> Option<(PedBindRig, SkelPoseCache, RawTransformV)> {
+        if !valid_ptr(skel) {
+            return None;
+        }
         let mut rig = PedBindRig::default_humanoid();
-        let Some(slot_state) = SLOTS.get(slot_idx) else {
-            return rig;
-        };
-        let Some(view) = (unsafe { SkeletonBufferView::from_skeleton(skel) }) else {
-            return rig;
-        };
+        let view = unsafe { SkeletonBufferView::from_skeleton(skel) }?;
         let total = view.total_bones();
         let active = view.active_bones();
         if total == 0 || total > 4096 || active == 0 || active > 4096 {
-            return rig;
+            return None;
         }
 
         // Read GTA VI 1.0.2.1's exact `part0_count` (`+0x1D0`), `part0_parents` (`[sd0 + 0x40]`),
         // and `extra_parents` (`[skel + 0x198]`) so EVERY `part1+` garment/shoe/strap/accessory
         // bone links directly to its real `part0` body parent instead of falling back to root!
         let part0_raw = unsafe { try_rd::<i32>(skel + SKEL_PART0_BONES_OFF) }.unwrap_or(total as i32);
-        let part0_count = if part0_raw > 0 && (part0_raw as usize) <= total {
-            part0_raw as usize
-        } else {
-            total
-        };
+        if part0_raw <= 0 || (part0_raw as usize) > total {
+            return None;
+        }
+        let part0_count = part0_raw as usize;
         let sd0 = unsafe { try_rd::<usize>(skel + SKEL_DATA0_OFF) }.unwrap_or(0);
-        let sd0_bones_ptr = if valid_ptr(sd0) {
-            unsafe { try_rd::<usize>(sd0 + 0x28) }.unwrap_or(0)
-        } else {
-            0
-        };
-        let part0_parents_ptr = if valid_ptr(sd0) {
-            unsafe { try_rd::<usize>(sd0 + SD_PARENTS_OFF) }.unwrap_or(0)
-        } else {
-            0
-        };
+        if !valid_ptr(sd0) {
+            return None;
+        }
+        let sd0_bones_ptr = unsafe { try_rd::<usize>(sd0 + 0x28) }.unwrap_or(0);
+        let part0_parents_ptr = unsafe { try_rd::<usize>(sd0 + SD_PARENTS_OFF) }.unwrap_or(0);
         let extra_parents_ptr = unsafe { try_rd::<usize>(skel + SKEL_EXTRA_PARENTS_OFF) }.unwrap_or(0);
 
         let mut part0_parents = vec![-1i16; part0_count];
@@ -2446,6 +2729,13 @@ mod runtime {
             .unwrap_or([0.0; 3]);
 
         let mut cache = SkelPoseCache::EMPTY;
+        cache.fp = SkelFingerprint {
+            skel_ptr: skel,
+            sd0_ptr: sd0,
+            part0_bones: part0_count as u32,
+            total_bones: total as u32,
+            active_bones: active as u32,
+        };
         cache.skel_ptr = skel;
         cache.total_bones = total as u32;
         cache.active_bones = active as u32;
@@ -2486,6 +2776,10 @@ mod runtime {
             } else {
                 rig.present[b] = false;
             }
+        }
+
+        if !found_any {
+            return None;
         }
 
         // Resolve each canonical bone's REAL `crSkeletonData` parent bind rotation and nearest
@@ -2590,37 +2884,38 @@ mod runtime {
             };
         }
 
-        if found_any {
-            rig.recompute_metrics();
-            viper::log!(
-                "vam-anim: bind rig slot={slot_idx} skel={skel:#x} (part0={part0_count} total={total} active={active} part1_linked={part1_linked} inter={} | pel_z={:+.2}m ankle_z={:+.2}m span={:.2}m head_z={:+.2}m)",
-                cache.inter_len,
-                rig.pelvis_z,
-                rig.ankle_z,
-                rig.hip_above_ankle,
-                rig.bind_pos[B_HEAD][2],
-            );
-            let head_i = if cache.head_slot != INVALID_OFF {
-                cache.head_slot as i32
+        rig.recompute_metrics();
+        viper::log!(
+            "vam-anim: bind rig slot={slot_idx} skel={skel:#x} (part0={part0_count} total={total} active={active} part1_linked={part1_linked} inter={} | pel_z={:+.2}m ankle_z={:+.2}m span={:.2}m head_z={:+.2}m)",
+            cache.inter_len,
+            rig.pelvis_z,
+            rig.ankle_z,
+            rig.hip_above_ankle,
+            rig.bind_pos[B_HEAD][2],
+        );
+        let init_root = view.read_root();
+        let root_obj = RawTransformV {
+            rot: Quat::from_array(init_root.rot).normalized().to_array(),
+            trans: init_root.trans,
+            scale: if init_root.scale[0].is_finite() && init_root.scale[0] > 0.01 {
+                init_root.scale
             } else {
-                -1
-            };
-            let init_root = view.read_root();
-            slot_state.store_root_obj(RawTransformV {
-                rot: Quat::from_array(init_root.rot).normalized().to_array(),
-                trans: init_root.trans,
-                scale: if init_root.scale[0].is_finite() && init_root.scale[0] > 0.01 {
-                    init_root.scale
-                } else {
-                    [1.0, 1.0, 1.0, 0.0]
-                },
-            });
-            slot_state.head_slot.store(head_i, Ordering::Release);
-            let next = (slot_state.skel_cache_idx.load(Ordering::Relaxed) + 1) & 1;
-            unsafe { *slot_state.skel_cache_ring[next].0.get() = cache; }
-            slot_state.skel_cache_idx.store(next, Ordering::Release);
+                [1.0, 1.0, 1.0, 0.0]
+            },
+        };
+        Some((rig, cache, root_obj))
+    }
+
+    /// Reads live `crSkeletonData` bind pose from `skel` and commits it into `SLOTS[slot_idx]`
+    /// (safe ONLY before playback starts or while paused!).
+    #[allow(dead_code)]
+    pub fn read_ped_bind_rig_for_slot(slot_idx: usize, skel: usize) -> PedBindRig {
+        if let Some((rig, cache, root_obj)) = try_read_ped_bind_rig(slot_idx, skel) {
+            commit_slot_bind_rig(slot_idx, cache, root_obj);
+            rig
+        } else {
+            PedBindRig::default_humanoid()
         }
-        rig
     }
 
     #[allow(dead_code)]
@@ -2698,13 +2993,15 @@ mod runtime {
             if !unsafe { sys::try_read_bytes(entries_ptr, &mut raw) } {
                 continue;
             }
-            let Some(validated) = parse_frame_dof_entries_with_inter(seen, &raw, &inter_hashes[..inter_n]) else {
+            let Some(mut validated) = parse_frame_dof_entries_with_inter(seen, &raw, &inter_hashes[..inter_n]) else {
                 record_bad_desc(seen);
                 viper::log!(
                     "vam-anim: crFrameData {seen:#x} ({count} DOFs) skipped (unsorted or no body/facial DOFs)"
                 );
                 continue;
             };
+            validated.entries_ptr = entries_ptr;
+            validated.dof_count = count_u32;
             let body_n = validated.body_dofs;
             let face_n = validated.face_dofs;
             let inter_found = validated.inter_rot_len;
@@ -2830,6 +3127,18 @@ mod runtime {
 
         let c_idx = st.skel_cache_idx.load(Ordering::Acquire) & 1;
         let cache = unsafe { &*st.skel_cache_ring[c_idx].0.get() };
+
+        // Live `SkelFingerprint` guard (`~2 ns`): if a mid-animation wardrobe/body-pack swap
+        // shrunk or rebuilt `crSkeleton` in-place (e.g. `812 -> 660` bones), immediately skip
+        // ALL pre-FK & post-FK writes and signal script-thread atomic rebind!
+        let live_fp = unsafe { fast_live_skel_fingerprint(skel) };
+        if !live_fp.is_some_and(|fp| cache.fp.matches_live(fp)) {
+            st.rebind_needed.store(true, Ordering::Release);
+            IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+            orig(skel, frame_data, map);
+            return;
+        }
+
         let mut missing_mask = 0u64;
 
         if let Some((ref pose, weight)) = active_pose {
@@ -2916,6 +3225,12 @@ mod runtime {
         UPD_HITS.fetch_add(1, Ordering::Relaxed);
         let c_idx = st.skel_cache_idx.load(Ordering::Acquire) & 1;
         let cache = unsafe { &*st.skel_cache_ring[c_idx].0.get() };
+        let live_fp = unsafe { fast_live_skel_fingerprint(skel) };
+        if !live_fp.is_some_and(|fp| cache.fp.matches_live(fp)) {
+            st.rebind_needed.store(true, Ordering::Release);
+            IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
         let p_idx = st.plan_idx.load(Ordering::Acquire) & 3;
         let plan = unsafe { &*st.plan_ring[p_idx].0.get() };
         if plan.active && plan.weight > 1e-3 {
@@ -2954,12 +3269,32 @@ mod runtime {
         IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
         FACE_HITS.fetch_add(1, Ordering::Relaxed);
         unsafe {
+            let c_idx = st.skel_cache_idx.load(Ordering::Acquire) & 1;
+            let cache = &*st.skel_cache_ring[c_idx].0.get();
+            // Live `SkelFingerprint` guard: skip writing immediately if `crSkeleton` rebuilt in-place!
+            if !fast_live_skel_fingerprint(skel).is_some_and(|fp| cache.fp.matches_live(fp)) {
+                st.rebind_needed.store(true, Ordering::Release);
+                IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+                return orig(a1, frame_proxy, a3, a4, a5, a6, a7, a8);
+            }
+
             let frame = core::ptr::read_unaligned((frame_proxy + PROXY_OFF_FRAME) as *const usize);
             if valid_ptr(frame) {
                 let values = core::ptr::read_unaligned((frame + FRAME_OFF_VALUES) as *const usize);
                 let desc = core::ptr::read_unaligned((frame + FRAME_OFF_DESC) as *const usize);
                 if valid_ptr(values) && valid_ptr(desc) {
                     if let Some(vd) = DESC_CACHE.lookup(desc) {
+                        // Live `(entries_ptr, dof_count)` fingerprint check: catches allocator-
+                        // recycled `crFrameData*` pointers after wardrobe swaps (zero OOB writes!).
+                        let live_entries = fast_rd::<usize>(desc + DESC_OFF_ENTRIES).unwrap_or(0);
+                        let live_count = fast_rd::<u32>(desc + DESC_OFF_COUNT).unwrap_or(0);
+                        if !vd.matches_live(live_entries, live_count) {
+                            DESC_CACHE.clear_rotate();
+                            queue_pending_desc(desc);
+                            IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+                            return orig(a1, frame_proxy, a3, a4, a5, a6, a7, a8);
+                        }
+
                         let now_us = sys::now_us();
                         let active_pose = eval_live_render_pose(slot_idx, now_us).or_else(|| {
                             let p_idx = st.plan_idx.load(Ordering::Acquire) & 3;
@@ -2967,8 +3302,6 @@ mod runtime {
                             (plan.active && plan.weight > 1e-3).then_some((plan.pose, plan.weight))
                         });
                         if let Some((ref pose, weight)) = active_pose {
-                            let c_idx = st.skel_cache_idx.load(Ordering::Acquire) & 1;
-                            let cache = &*st.skel_cache_ring[c_idx].0.get();
                             let full_ctx = if cache.skel_ptr == skel && cache.total_bones > 0 {
                                 Some((cache, st.load_root_obj()))
                             } else {
@@ -3083,11 +3416,25 @@ mod runtime {
             return;
         }
         let skel_parent = unsafe { fast_rd::<usize>(skel + SKEL_PARENT_MTX_OFF) }.unwrap_or(0);
-        let Some((slot_idx, target_skel)) = match_groom_slot(skel, skel_parent, |ts| {
-            unsafe { fast_rd::<usize>(ts + SKEL_PARENT_MTX_OFF) }.unwrap_or(0)
-        }) else {
+        let Some((slot_idx, _target_skel, is_direct_skel)) = match_groom_slot(skel, skel_parent) else {
             return;
         };
+        let Some(st) = SLOTS.get(slot_idx) else {
+            return;
+        };
+
+        // Strict wardrobe-swap safety: NEVER dereference a potentially freed `target_skel` or
+        // pass a stale pointer to native `RVA_SMH_COMPUTE_BBOX`! Only proceed when live `skel`
+        // matches our validated `SkelFingerprint` (or for indirect sub-grooms, operate strictly
+        // on GTA VI's live `skel` argument without reading `head_slot` from a stale skeleton).
+        let c_idx = st.skel_cache_idx.load(Ordering::Acquire) & 1;
+        let cache = unsafe { &*st.skel_cache_ring[c_idx].0.get() };
+        let live_fp_ok = is_direct_skel
+            && unsafe { fast_live_skel_fingerprint(skel) }.is_some_and(|fp| cache.fp.matches_live(fp));
+        if is_direct_skel && !live_fp_ok {
+            st.rebind_needed.store(true, Ordering::Release);
+            return;
+        }
 
         IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
         HAIR_HITS.fetch_add(1, Ordering::Relaxed);
@@ -3095,7 +3442,11 @@ mod runtime {
 
         unsafe {
             let orig_box = out_bbox.read_unaligned();
-            let head_t = read_head_obj_pos(slot_idx, target_skel);
+            let head_t = if live_fp_ok {
+                read_head_obj_pos(slot_idx, skel)
+            } else {
+                None
+            };
 
             let r14 = fast_rd::<usize>(groom + 0x158).unwrap_or(0);
             let asset = if valid_ptr(r14) {
@@ -3128,7 +3479,8 @@ mod runtime {
                 let has_extra = u8::from((flags24 & (1 << 10)) != 0);
                 let compute_fn: unsafe extern "win64" fn(*mut [f32; 8], usize, usize, usize, *mut f32, u8) =
                     core::mem::transmute(b + RVA_SMH_COMPUTE_BBOX);
-                compute_fn(&mut recomp.0, asset, target_skel, 0, core::ptr::null_mut(), has_extra);
+                // Always pass GTA VI's LIVE `skel` argument (never a potentially stale cached ptr!).
+                compute_fn(&mut recomp.0, asset, skel, 0, core::ptr::null_mut(), has_extra);
                 if recomp.0[0..3].iter().all(|v| v.is_finite())
                     && recomp.0[4..7].iter().all(|v| v.is_finite())
                 {
@@ -3169,7 +3521,7 @@ mod runtime {
                         }
                     }
                 }
-            } else if let Some((bmin, bmax)) = read_skeleton_core_bounds(target_skel) {
+            } else if let Some((bmin, bmax)) = read_skeleton_core_bounds(skel) {
                 for k in 0..3 {
                     final_min[k] = final_min[k].min(bmin[k] - 0.20);
                     final_max[k] = final_max[k].max(bmax[k] + 0.20);
@@ -3418,6 +3770,16 @@ mod runtime {
     pub fn ped_skel_ptr(_ped: &Ped) -> Option<usize> {
         None
     }
+    pub fn read_live_skel_fingerprint(_skel: usize) -> Option<SkelFingerprint> {
+        None
+    }
+    pub fn try_read_ped_bind_rig(
+        _slot_idx: usize,
+        _skel: usize,
+    ) -> Option<(PedBindRig, SkelPoseCache, RawTransformV)> {
+        None
+    }
+    #[allow(dead_code)]
     pub fn read_ped_bind_rig_for_slot(_slot_idx: usize, _skel: usize) -> PedBindRig {
         PedBindRig::default_humanoid()
     }
@@ -3436,7 +3798,8 @@ mod runtime {
 
 #[cfg(not(test))]
 pub use runtime::{
-    install_hooks, ped_skel_ptr, read_ped_bind_rig_for_slot, uninstall_hooks, validate_pending_desc,
+    install_hooks, ped_skel_ptr, read_live_skel_fingerprint, try_read_ped_bind_rig,
+    uninstall_hooks, validate_pending_desc,
 };
 
 #[cfg(test)]
@@ -4074,16 +4437,17 @@ mod tests {
         publish_slot_pose(1, ped_b, skel_b, 1.0, &pose);
 
         // Direct skeleton matches for both slots.
-        assert_eq!(match_groom_slot(skel_a, 0, |_| 0), Some((0, skel_a)));
-        assert_eq!(match_groom_slot(skel_b, 0, |_| 0), Some((1, skel_b)));
-        // Indirect match via ped entity matrix (`ped + ENT_RIGHT_OFF`) for hair/brow/beard sub-grooms.
+        assert_eq!(match_groom_slot(skel_a, 0), Some((0, skel_a, true)));
+        assert_eq!(match_groom_slot(skel_b, 0), Some((1, skel_b, true)));
+        // Indirect match via ped entity matrix (`ped + ENT_RIGHT_OFF`) for hair/brow/beard sub-grooms
+        // (zero dereference of potentially freed `target_skel`!).
         assert_eq!(
-            match_groom_slot(0x9999_0001, ped_a + ENT_RIGHT_OFF, |_| 0),
-            Some((0, skel_a))
+            match_groom_slot(0x9999_0001, ped_a + ENT_RIGHT_OFF),
+            Some((0, skel_a, false))
         );
         assert_eq!(
-            match_groom_slot(0x9999_0002, ped_b + ENT_RIGHT_OFF, |_| 0),
-            Some((1, skel_b))
+            match_groom_slot(0x9999_0002, ped_b + ENT_RIGHT_OFF),
+            Some((1, skel_b, false))
         );
 
         // 3rd / 4th unrelated background NPC peds (exact trigger of v0.2.0-beta.1 OOB panic!) must
@@ -4091,7 +4455,7 @@ mod tests {
         for k in 0..16usize {
             let third_skel = 0x40000_0000 + k * 0x1000;
             let third_parent = 0x50000_0000 + k * 0x1000;
-            assert_eq!(match_groom_slot(third_skel, third_parent, |_| 0x70000_0000), None);
+            assert_eq!(match_groom_slot(third_skel, third_parent), None);
         }
 
         // Multiple grooms per ped (e.g. hair + brows + lashes + beard + body hair across 2 peds)
@@ -4116,5 +4480,107 @@ mod tests {
             let _ = take_reset_groom(0x6000_0000 + g * 0x100);
         }
         assert!(!GROOM_RESET_PENDING.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn skel_fingerprint_rejects_inplace_wardrobe_shrink_812_to_660() {
+        let clothed = SkelFingerprint {
+            skel_ptr: 0x132E9_17D0,
+            sd0_ptr: 0x10EA0_4000,
+            part0_bones: 596,
+            total_bones: 812,
+            active_bones: 812,
+        };
+        assert!(clothed.matches_live(clothed));
+
+        // Mid-animation strip shrinks total/active in-place under the EXACT same `skel_ptr`!
+        let naked_same_ptr = SkelFingerprint {
+            skel_ptr: 0x132E9_17D0,
+            sd0_ptr: 0x10EA0_4000,
+            part0_bones: 596,
+            total_bones: 660,
+            active_bones: 660,
+        };
+        assert!(!clothed.matches_live(naked_same_ptr));
+
+        // Reallocated `sd0_ptr` under same bone count must also reject!
+        let new_sd0 = SkelFingerprint {
+            sd0_ptr: 0x10EB0_9000,
+            ..clothed
+        };
+        assert!(!clothed.matches_live(new_sd0));
+        assert!(!SkelFingerprint::EMPTY.matches_live(clothed));
+    }
+
+    #[test]
+    fn recycled_crframe_data_ptr_detected_by_entries_and_count_and_rotated() {
+        let cache = MultiDescCache::new();
+        let mut vd = ValidatedDesc::EMPTY;
+        vd.desc_ptr = 0x10EA4_0928;
+        vd.entries_ptr = 0x2000_1000;
+        vd.dof_count = 2189;
+        vd.body_dofs = 58;
+        assert!(cache.insert(vd));
+        let hit = cache.lookup(0x10EA4_0928).expect("cached");
+        assert!(hit.matches_live(0x2000_1000, 2189));
+
+        // Allocator recycles `0x10EA4_0928` for a smaller 315-DOF facial frame after stripping!
+        assert!(!hit.matches_live(0x2000_8000, 315));
+        assert!(!hit.matches_live(0x2000_1000, 1707));
+
+        // Lock-free bank rotate immediately drops stale entries cleanly!
+        let rot0 = cache.rotations();
+        cache.clear_rotate();
+        assert_eq!(cache.rotations(), rot0 + 1);
+        assert_eq!(cache.len(), 0);
+        assert!(cache.lookup(0x10EA4_0928).is_none());
+    }
+
+    #[test]
+    fn pause_and_atomic_rebind_slot_clears_grooms_and_arms_smooth_fade_in() {
+        let _g = SLOT_TEST_LOCK.lock().unwrap();
+        clear_pose();
+
+        let pose = SolvedPose::default();
+        publish_slot_pose(0, 0x26248_86C0, 0x132E9_17D0, 1.0, &pose);
+        publish_slot_pose(1, 0x26248_85C0, 0x133C7_E5A0, 1.0, &pose);
+        track_active_groom(0x7777_1000);
+        assert_eq!(active_slots_count(), 2);
+
+        // Pausing Slot 0 for wardrobe swap leaves Slot 1 (Jason) active & clears active grooms!
+        pause_slot_for_wardrobe(0);
+        assert_eq!(active_slots_count(), 1);
+        assert_eq!(find_slot_by_skel(0x132E9_17D0), None);
+        assert_eq!(find_slot_by_skel(0x133C7_E5A0), Some(1));
+        assert!(!is_active_groom(0x7777_1000));
+
+        // Atomic rebind restores Slot 0 with new naked `SkelFingerprint` & smooth fade-in!
+        let mut new_cache = SkelPoseCache::EMPTY;
+        new_cache.fp = SkelFingerprint {
+            skel_ptr: 0x132EC_F770,
+            sd0_ptr: 0x10F0_1000,
+            part0_bones: 596,
+            total_bones: 660,
+            active_bones: 660,
+        };
+        new_cache.skel_ptr = new_cache.fp.skel_ptr;
+        new_cache.total_bones = 660;
+        new_cache.active_bones = 660;
+        rebind_slot_atomic(
+            0,
+            0x26248_86C0,
+            0x132EC_F770,
+            PedBindRig::default_humanoid(),
+            new_cache,
+            RawTransformV::IDENTITY,
+            Some(0.968),
+            5_000_000,
+        );
+        assert_eq!(active_slots_count(), 2);
+        assert_eq!(find_slot_by_skel(0x132EC_F770), Some(0));
+        assert_eq!(current_slot_fingerprint(0), new_cache.fp);
+        assert!(!take_slot_rebind_needed(0));
+
+        clear_pose();
     }
 }

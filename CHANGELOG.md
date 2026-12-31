@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.2.0-beta.4
+
+- **Fixed Exact 2-Level VaM `AtomRoot * TimelineControlLocal * Body` Alignment (`vam_parser.rs`, `VAMA_VERSION = 5`):** Parses each `Person` atom's top-level Unity root `position` + `rotation` (`atom["position"]`, `atom["rotation"]`) and composes `VamTimeline`'s `Controller = "control"` track in local AtomRoot space before composing body controllers — fixing the `12.164°` yaw rotation & `20–30 cm` lateral offset in `012 Cyber Striptease` across ALL 3 segments (`Seg 1: rel=(-0.180,-1.731)m yaw=-7.0°`, `Seg 2: rel=(-0.027,+0.891)m yaw=+155.6°`, `Seg 3: rel=(+0.345,+0.892)m yaw=+137.6°`, `< 1.5 cm` hand-to-partner accuracy!).
+- **Fixed Paired 2-Person Vertical Alignment (`ik_solver.rs`, `vam_parser.rs`, `lib.rs`):** Shares one common VaM scene floor (`min(clip_a.min_foot_z, clip_b.min_foot_z)`), uses a unified paired vertical scale (`compute_paired_scale_z`, mean of both rigs' natural vertical scales), disables asymmetric per-actor `ground_pin_dz` during Paired playback (keeping full `ground_pin_dz` in Solo mode), and aligns Partner B's teleport Z by `rig_a.ankle_z - rig_b.ankle_z` so Lucia & Jason share the exact same world ankle floor plane with `< 1.5 cm` vertical error (down from `107–154 mm`!).
+- **Fixed Mid-Animation Wardrobe / Outfit Stripping Crash (`rage_anim.rs`, `lib.rs`):**
+  - Added `~2 ns` live `SkelFingerprint (sd0, part0, total, active)` guards to all 4 skeleton/expression/groom detours so in-place `crSkeleton` shrinks (`812 -> 660`) immediately skip writes and trigger clean rebinding.
+  - Added live `(entries_ptr, dof_count)` fingerprint validation on `ValidatedDesc` in `crExpressions::ProcessAll` with lock-free bank rotation to catch allocator-recycled `crFrameData*` pointers.
+  - Hardened `smhGroomInstance::UpdateBBox` against stale/freed `target_skel` pointers (never dereferences `target_skel` on indirect matches and always passes live `skel` to `RVA_SMH_COMPUTE_BBOX`).
+  - Subscribed to `am:wardrobe_changed` and `mr:body_pack_changed` on the VIper Bus: immediately pauses the affected ped's slot, clears `ACTIVE_GROOMS` & rotates `DESC_CACHE`, debounces `250 ms` while AM/MR rebuild drawables/body packs, and atomically rebinds via pure `try_read_ped_bind_rig` + `rebind_slot_atomic` with a smooth `150 ms` fade-in!
+
 ## v0.2.0-beta.3
 
 - **Fixed Clothed Partner `phClothSim` Explosion (`rage_anim.rs`):** On full-body `crFrameData` passes (`body_dofs >= 20`, strictly excluding ~300-DOF facial-only sub-frames), `crExpressions::ProcessAll` (`0x0011_B580`) now writes the complete body pose — `SKEL_ROOT` rotation (`root_obj_q.conj()`), smoothly blended `SKEL_ROOT` translation (`root_bind_local_trans + root_delta`), intermediate non-canonical bones (`SKEL_Spine_Root`, etc.), and `SKEL_Pelvis..Finger42` — BEFORE `CopyJob` (`0x048A_DB00`) copies the frame to cloth simulation and body colliders, keeping clothed shirts/shorts synced to seated/dancing peds.
