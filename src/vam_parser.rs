@@ -1,0 +1,1945 @@
+//! Streaming Virt-A-Mate (`.var` ZIP & `.json`) `AcidBubbles.Timeline` parser and
+//! compact `.vama` binary cache (`#![no_std]` + `alloc`).
+//!
+//! Avoids allocating a full JSON DOM (a single CuddleMocap scene JSON can exceed 165 MB and
+//! 3 million lines); instead scans raw UTF-8 bytes in a single pass, decoding `SerializeMode=2`
+//! compact hex keyframes (`A`/`B`/`C`/`D`) and `SerializeMode=0/1` dictionary keyframes directly
+//! into compact 30 Hz `.vama` clips (~2 MB per 4-minute dance, `< 5 ms` reload).
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::math3d::{abs_f32, atan2_f32, unity_pos_to_rage, unity_quat_to_rage, Quat};
+
+/// Binary `.vama` magic and format version.
+pub const VAMA_MAGIC: [u8; 4] = *b"VAMA";
+pub const VAMA_VERSION: u32 = 1;
+
+/// Default uniform bake sample rate (Hz) for `.vama` clips.
+pub const BAKE_FPS: f32 = 30.0;
+/// Maximum allowed inflated JSON size inside a `.var` archive (256 MiB).
+pub const MAX_JSON_INFLATE_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum frames per clip (30 Hz * 30 minutes = 54,000 frames).
+pub const MAX_CLIP_FRAMES: usize = 54_000;
+
+/// Canonical VaM `Person` `FreeControllerV3` slots (`0..NUM_VAM_CTRLS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum VamCtrl {
+    Control = 0,
+    Hip = 1,
+    Pelvis = 2,
+    Chest = 3,
+    Head = 4,
+    LHand = 5,
+    RHand = 6,
+    LFoot = 7,
+    RFoot = 8,
+    LKnee = 9,
+    RKnee = 10,
+    LElbow = 11,
+    RElbow = 12,
+    LArm = 13,
+    RArm = 14,
+    LThigh = 15,
+    RThigh = 16,
+}
+
+pub const NUM_VAM_CTRLS: usize = 17;
+
+impl VamCtrl {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "control" => Some(Self::Control),
+            "hipControl" => Some(Self::Hip),
+            "pelvisControl" => Some(Self::Pelvis),
+            "chestControl" => Some(Self::Chest),
+            "headControl" => Some(Self::Head),
+            "lHandControl" => Some(Self::LHand),
+            "rHandControl" => Some(Self::RHand),
+            "lFootControl" => Some(Self::LFoot),
+            "rFootControl" => Some(Self::RFoot),
+            "lKneeControl" => Some(Self::LKnee),
+            "rKneeControl" => Some(Self::RKnee),
+            "lElbowControl" => Some(Self::LElbow),
+            "rElbowControl" => Some(Self::RElbow),
+            "lArmControl" => Some(Self::LArm),
+            "rArmControl" => Some(Self::RArm),
+            "lThighControl" => Some(Self::LThigh),
+            "rThighControl" => Some(Self::RThigh),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn bit(self) -> u32 {
+        1u32 << (self as usize)
+    }
+}
+
+/// Number of packed finger parameters per frame:
+/// 2 hands × 5 fingers × 3 bends (`[0..30]`) + 2 hands × 5 proximal spreads (`[30..40]`).
+pub const NUM_FINGER_PARAMS: usize = 40;
+
+/// Canonical facial expression channels (`0..NUM_FACE_CHANNELS`) mapped from VaM `Face` morphs
+/// onto GTA VI's RAGE 9 `FacialTranslation` channels.
+pub const NUM_FACE_CHANNELS: usize = 16;
+
+pub const FACE_JAW_OPEN: usize = 0;
+pub const FACE_JAW_SIDE: usize = 1;
+pub const FACE_LID_L: usize = 2;
+pub const FACE_LID_R: usize = 3;
+pub const FACE_SQUINT_L: usize = 4;
+pub const FACE_SQUINT_R: usize = 5;
+pub const FACE_BROW_L: usize = 6;
+pub const FACE_BROW_R: usize = 7;
+pub const FACE_CHEEK_L: usize = 8;
+pub const FACE_CHEEK_R: usize = 9;
+pub const FACE_SMILE_L: usize = 10;
+pub const FACE_SMILE_R: usize = 11;
+pub const FACE_FUNNEL: usize = 12;
+pub const FACE_PUCKER: usize = 13;
+pub const FACE_LIP_UP: usize = 14;
+pub const FACE_LIP_DOWN: usize = 15;
+
+/// One controller's Unity-space pose packed for `.vama` storage (20 bytes).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PackedCtrlPose {
+    /// Position in Unity LH Y-up meters (`control`-local).
+    pub pos: [f32; 3],
+    /// Unit quaternion `[x, y, z, w]` in Unity LH Y-up, quantized `q * 32767`.
+    pub rot_q16: [i16; 4],
+}
+
+/// One baked animation frame at uniform `fps` inside a [`VamaClip`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct VamaFrame {
+    /// Packed controller poses in ascending bit order of `clip.ctrl_mask`.
+    pub ctrls: Vec<PackedCtrlPose>,
+    /// Finger flexion/spread angles in degrees (`[-127..=127]`).
+    /// Layout: `L thumb..pinky (prox,mid,dist)` `[0..15]`, `R thumb..pinky` `[15..30]`,
+    /// `L spreads` `[30..35]`, `R spreads` `[35..40]`.
+    pub fingers: [i8; NUM_FINGER_PARAMS],
+    /// Canonical facial morph weights (`[-10000..=10000]` => `[-1.0..=1.0]`).
+    pub face: [i16; NUM_FACE_CHANNELS],
+}
+
+/// One decoded controller pose in Unity coordinates (unpacked / interpolated).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SampledCtrl {
+    pub present: bool,
+    pub pos_u: [f32; 3],
+    pub rot_u: Quat,
+}
+
+/// Fully interpolated frame at arbitrary timestamp `t` ready for [`crate::ik_solver`].
+#[derive(Clone, Debug)]
+pub struct SampledVamFrame {
+    pub ctrls: [SampledCtrl; NUM_VAM_CTRLS],
+    pub fingers_deg: [f32; NUM_FINGER_PARAMS],
+    pub face: [f32; NUM_FACE_CHANNELS],
+    pub has_fingers: bool,
+    pub has_face: bool,
+}
+
+/// One ready-to-play VaM animation clip (either freshly parsed or loaded from `.vama`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VamaClip {
+    pub name: String,
+    pub segment: String,
+    pub duration_sec: f32,
+    pub fps: f32,
+    pub looped: bool,
+    /// Bitmask of [`VamCtrl`] indices present in each frame's `ctrls` slice.
+    pub ctrl_mask: u32,
+    pub has_fingers: bool,
+    pub has_face: bool,
+    /// Frame-0 hip position in RAGE 9 Z-up space (`+X` Right, `+Y` Fwd, `+Z` Up).
+    pub anchor_hip_r: [f32; 3],
+    /// Frame-0 facing yaw in RAGE 9 Z-up (radians around `+Z`, `0` = facing `+Y`).
+    pub anchor_yaw_rad: f32,
+    /// Minimum foot height in RAGE 9 Z-up meters across the clip (used for floor grounding).
+    pub min_foot_z: f32,
+    pub frames: Vec<VamaFrame>,
+}
+
+impl VamaClip {
+    #[inline]
+    pub fn controller_count(&self) -> u32 {
+        self.ctrl_mask.count_ones()
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn ctrl_slot(&self, ctrl: VamCtrl) -> Option<usize> {
+        let bit = ctrl.bit();
+        if (self.ctrl_mask & bit) == 0 {
+            return None;
+        }
+        let lower_mask = bit - 1;
+        Some((self.ctrl_mask & lower_mask).count_ones() as usize)
+    }
+
+    /// Samples this clip at `time_sec` with SLERP on controller quaternions and linear
+    /// interpolation on positions, finger bends, and facial weights.
+    pub fn sample(&self, time_sec: f32, loop_override: Option<bool>) -> SampledVamFrame {
+        let mut out = SampledVamFrame {
+            ctrls: [SampledCtrl::default(); NUM_VAM_CTRLS],
+            fingers_deg: [0.0; NUM_FINGER_PARAMS],
+            face: [0.0; NUM_FACE_CHANNELS],
+            has_fingers: self.has_fingers,
+            has_face: self.has_face,
+        };
+        let n = self.frames.len();
+        if n == 0 {
+            return out;
+        }
+        let dur = self.duration_sec.max(1e-3);
+        let do_loop = loop_override.unwrap_or(self.looped);
+        let t = if do_loop {
+            let q = time_sec / dur;
+            let k = (if q >= 0.0 { q as i64 } else { (q as i64) - 1 }) as f32;
+            let mut m = time_sec - k * dur;
+            if m < 0.0 { m += dur; }
+            if m >= dur { m -= dur; }
+            m.clamp(0.0, dur)
+        } else {
+            time_sec.clamp(0.0, dur)
+        };
+        let fpos = (t * self.fps).clamp(0.0, (n.saturating_sub(1)) as f32);
+        let i0 = (fpos as usize).min(n - 1);
+        let i1 = if i0 + 1 < n {
+            i0 + 1
+        } else if do_loop && n > 1 {
+            0
+        } else {
+            i0
+        };
+        let frac = (fpos - i0 as f32).clamp(0.0, 1.0);
+        let f0 = &self.frames[i0];
+        let f1 = &self.frames[i1];
+
+        let mut packed_idx = 0usize;
+        for ci in 0..NUM_VAM_CTRLS {
+            if (self.ctrl_mask & (1u32 << ci)) == 0 {
+                continue;
+            }
+            if packed_idx < f0.ctrls.len() && packed_idx < f1.ctrls.len() {
+                let a = f0.ctrls[packed_idx];
+                let b = f1.ctrls[packed_idx];
+                let pos = [
+                    a.pos[0] + (b.pos[0] - a.pos[0]) * frac,
+                    a.pos[1] + (b.pos[1] - a.pos[1]) * frac,
+                    a.pos[2] + (b.pos[2] - a.pos[2]) * frac,
+                ];
+                let qa = Quat::unpack_i16(a.rot_q16);
+                let qb = Quat::unpack_i16(b.rot_q16);
+                out.ctrls[ci] = SampledCtrl {
+                    present: true,
+                    pos_u: pos,
+                    rot_u: Quat::slerp(qa, qb, frac),
+                };
+            }
+            packed_idx += 1;
+        }
+        if self.has_fingers {
+            for k in 0..NUM_FINGER_PARAMS {
+                let a = f0.fingers[k] as f32;
+                let b = f1.fingers[k] as f32;
+                out.fingers_deg[k] = a + (b - a) * frac;
+            }
+        }
+        if self.has_face {
+            const INV_FACE: f32 = 1.0 / 10_000.0;
+            for k in 0..NUM_FACE_CHANNELS {
+                let a = f0.face[k] as f32 * INV_FACE;
+                let b = f1.face[k] as f32 * INV_FACE;
+                out.face[k] = a + (b - a) * frac;
+            }
+        }
+        out
+    }
+}
+
+/// Complete parsed archive / scene bundle stored in a `.vama` file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VamaArchive {
+    pub scene_title: String,
+    pub source_size: u64,
+    pub source_mtime: u64,
+    pub clips: Vec<VamaClip>,
+}
+
+// =================================================================================================
+// 1. Compact Binary `.vama` Serialization & Loading
+// =================================================================================================
+
+fn push_str(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let len = bytes.len().min(u16::MAX as usize) as u16;
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(&bytes[..len as usize]);
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        if end > self.data.len() {
+            return None;
+        }
+        let s = &self.data[self.pos..end];
+        self.pos = end;
+        Some(s)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn i8(&mut self) -> Option<i8> {
+        Some(self.u8()? as i8)
+    }
+    fn u16(&mut self) -> Option<u16> {
+        let b = self.take(2)?;
+        Some(u16::from_le_bytes([b[0], b[1]]))
+    }
+    fn i16(&mut self) -> Option<i16> {
+        let b = self.take(2)?;
+        Some(i16::from_le_bytes([b[0], b[1]]))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        let b = self.take(4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        let b = self.take(8)?;
+        Some(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+    fn f32(&mut self) -> Option<f32> {
+        let b = self.take(4)?;
+        Some(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn string(&mut self) -> Option<String> {
+        let len = self.u16()? as usize;
+        let b = self.take(len)?;
+        Some(String::from_utf8_lossy(b).into_owned())
+    }
+}
+
+impl VamaArchive {
+    /// Serializes this archive into a compact binary `.vama` payload.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(64 * 1024);
+        buf.extend_from_slice(&VAMA_MAGIC);
+        buf.extend_from_slice(&VAMA_VERSION.to_le_bytes());
+        buf.extend_from_slice(&self.source_size.to_le_bytes());
+        buf.extend_from_slice(&self.source_mtime.to_le_bytes());
+        push_str(&mut buf, &self.scene_title);
+        buf.extend_from_slice(&(self.clips.len() as u32).to_le_bytes());
+
+        for c in &self.clips {
+            push_str(&mut buf, &c.name);
+            push_str(&mut buf, &c.segment);
+            buf.extend_from_slice(&c.duration_sec.to_le_bytes());
+            buf.extend_from_slice(&c.fps.to_le_bytes());
+            buf.push(if c.looped { 1 } else { 0 });
+            buf.push(if c.has_fingers { 1 } else { 0 });
+            buf.push(if c.has_face { 1 } else { 0 });
+            buf.push(0); // reserved
+            buf.extend_from_slice(&c.ctrl_mask.to_le_bytes());
+            for v in c.anchor_hip_r {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            buf.extend_from_slice(&c.anchor_yaw_rad.to_le_bytes());
+            buf.extend_from_slice(&c.min_foot_z.to_le_bytes());
+            buf.extend_from_slice(&(c.frames.len() as u32).to_le_bytes());
+
+            let n_ctrls = c.controller_count() as usize;
+            for f in &c.frames {
+                for ci in 0..n_ctrls {
+                    let cp = f.ctrls.get(ci).copied().unwrap_or_default();
+                    for v in cp.pos {
+                        buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                    for q in cp.rot_q16 {
+                        buf.extend_from_slice(&q.to_le_bytes());
+                    }
+                }
+                if c.has_fingers {
+                    for &fg in &f.fingers {
+                        buf.push(fg as u8);
+                    }
+                }
+                if c.has_face {
+                    for &fc in &f.face {
+                        buf.extend_from_slice(&fc.to_le_bytes());
+                    }
+                }
+            }
+        }
+        buf
+    }
+
+    /// Parses a binary `.vama` file with strict bounds checking.
+    pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
+        let mut r = Reader::new(data);
+        let magic = r.take(4).ok_or_else(|| String::from("truncated VAMA header"))?;
+        if magic != VAMA_MAGIC {
+            return Err(String::from("bad VAMA magic"));
+        }
+        let ver = r.u32().ok_or_else(|| String::from("truncated VAMA version"))?;
+        if ver != VAMA_VERSION {
+            return Err(format!("unsupported VAMA version {ver}"));
+        }
+        let source_size = r.u64().ok_or_else(|| String::from("truncated source_size"))?;
+        let source_mtime = r.u64().ok_or_else(|| String::from("truncated source_mtime"))?;
+        let scene_title = r.string().ok_or_else(|| String::from("truncated scene_title"))?;
+        let clip_count = r.u32().ok_or_else(|| String::from("truncated clip_count"))? as usize;
+        if clip_count > 512 {
+            return Err(format!("excessive clip count {clip_count}"));
+        }
+        let mut clips = Vec::with_capacity(clip_count);
+        for _ in 0..clip_count {
+            let name = r.string().ok_or_else(|| String::from("truncated clip name"))?;
+            let segment = r.string().ok_or_else(|| String::from("truncated segment"))?;
+            let duration_sec = r.f32().ok_or_else(|| String::from("truncated duration"))?;
+            let fps = r.f32().ok_or_else(|| String::from("truncated fps"))?;
+            let looped = r.u8().ok_or_else(|| String::from("truncated looped"))? != 0;
+            let has_fingers = r.u8().ok_or_else(|| String::from("truncated has_fingers"))? != 0;
+            let has_face = r.u8().ok_or_else(|| String::from("truncated has_face"))? != 0;
+            let _res = r.u8().ok_or_else(|| String::from("truncated reserved"))?;
+            let ctrl_mask = r.u32().ok_or_else(|| String::from("truncated ctrl_mask"))?;
+            let ahx = r.f32().ok_or_else(|| String::from("truncated anchor"))?;
+            let ahy = r.f32().ok_or_else(|| String::from("truncated anchor"))?;
+            let ahz = r.f32().ok_or_else(|| String::from("truncated anchor"))?;
+            let anchor_yaw_rad = r.f32().ok_or_else(|| String::from("truncated anchor_yaw"))?;
+            let min_foot_z = r.f32().ok_or_else(|| String::from("truncated min_foot_z"))?;
+            let frame_count = r.u32().ok_or_else(|| String::from("truncated frame_count"))? as usize;
+            if frame_count > MAX_CLIP_FRAMES {
+                return Err(format!("frame_count {frame_count} exceeds limit"));
+            }
+            let n_ctrls = (ctrl_mask & ((1u32 << NUM_VAM_CTRLS) - 1)).count_ones() as usize;
+            let mut frames = Vec::with_capacity(frame_count);
+            for _ in 0..frame_count {
+                let mut ctrls = Vec::with_capacity(n_ctrls);
+                for _ in 0..n_ctrls {
+                    let px = r.f32().ok_or_else(|| String::from("truncated pos"))?;
+                    let py = r.f32().ok_or_else(|| String::from("truncated pos"))?;
+                    let pz = r.f32().ok_or_else(|| String::from("truncated pos"))?;
+                    let qx = r.i16().ok_or_else(|| String::from("truncated rot"))?;
+                    let qy = r.i16().ok_or_else(|| String::from("truncated rot"))?;
+                    let qz = r.i16().ok_or_else(|| String::from("truncated rot"))?;
+                    let qw = r.i16().ok_or_else(|| String::from("truncated rot"))?;
+                    ctrls.push(PackedCtrlPose {
+                        pos: [px, py, pz],
+                        rot_q16: [qx, qy, qz, qw],
+                    });
+                }
+                let mut fingers = [0i8; NUM_FINGER_PARAMS];
+                if has_fingers {
+                    for fg in &mut fingers {
+                        *fg = r.i8().ok_or_else(|| String::from("truncated fingers"))?;
+                    }
+                }
+                let mut face = [0i16; NUM_FACE_CHANNELS];
+                if has_face {
+                    for fc in &mut face {
+                        *fc = r.i16().ok_or_else(|| String::from("truncated face"))?;
+                    }
+                }
+                frames.push(VamaFrame { ctrls, fingers, face });
+            }
+            clips.push(VamaClip {
+                name,
+                segment,
+                duration_sec,
+                fps: if fps.is_finite() && fps > 0.1 { fps } else { BAKE_FPS },
+                looped,
+                ctrl_mask: ctrl_mask & ((1u32 << NUM_VAM_CTRLS) - 1),
+                has_fingers,
+                has_face,
+                anchor_hip_r: [ahx, ahy, ahz],
+                anchor_yaw_rad,
+                min_foot_z,
+                frames,
+            });
+        }
+        Ok(Self {
+            scene_title,
+            source_size,
+            source_mtime,
+            clips,
+        })
+    }
+
+    /// Reads only the lightweight header + clip metadata of a `.vama` file without decoding frames.
+    pub fn matches_source_stamp(data: &[u8], expected_size: u64, expected_mtime: u64) -> bool {
+        if data.len() < 24 || data[0..4] != VAMA_MAGIC {
+            return false;
+        }
+        let ver = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+        if ver != VAMA_VERSION {
+            return false;
+        }
+        let sz = u64::from_le_bytes([
+            data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
+        ]);
+        let mt = u64::from_le_bytes([
+            data[16], data[17], data[18], data[19], data[20], data[21], data[22], data[23],
+        ]);
+        sz == expected_size && (expected_mtime == 0 || mt == expected_mtime)
+    }
+}
+
+// =================================================================================================
+// 2. AcidBubbles.Timeline Curve Representation & Monotonic Hermite Evaluation
+// =================================================================================================
+
+#[derive(Clone, Copy, Debug)]
+pub struct CurveKey {
+    pub t: f32,
+    pub v: f32,
+    /// `AcidBubbles.Timeline` `CurveTypeValues`:
+    /// `1/9` = Flat, `2/10` = Linear, `3/4/5/6/7/8` = Smooth cubic Hermite.
+    pub c: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Curve {
+    pub keys: Vec<CurveKey>,
+}
+
+impl Curve {
+    /// Evaluates this curve at `t` using a rolling cursor `hint` for O(1) sequential resampling.
+    pub fn eval_cursor(&self, t: f32, hint: &mut usize) -> f32 {
+        let n = self.keys.len();
+        if n == 0 {
+            return 0.0;
+        }
+        if n == 1 || t <= self.keys[0].t {
+            return self.keys[0].v;
+        }
+        if t >= self.keys[n - 1].t {
+            return self.keys[n - 1].v;
+        }
+        let mut i = (*hint).min(n - 2);
+        if self.keys[i].t > t {
+            i = 0;
+        }
+        while i + 1 < n - 1 && self.keys[i + 1].t <= t {
+            i += 1;
+        }
+        if self.keys[i].t > t || self.keys[i + 1].t < t {
+            // Fallback binary search if non-monotonic cursor.
+            let mut lo = 0usize;
+            let mut hi = n - 1;
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if self.keys[mid].t <= t { lo = mid; } else { hi = mid; }
+            }
+            i = lo;
+        }
+        *hint = i;
+        let k0 = self.keys[i];
+        let k1 = self.keys[i + 1];
+        let dt = k1.t - k0.t;
+        if dt <= 1e-7 {
+            return k0.v;
+        }
+        let u = ((t - k0.t) / dt).clamp(0.0, 1.0);
+        // Linear curve types (`2 = Linear`, `10 = FlatLinear`) or very short mocap steps.
+        if k0.c == 2 || k0.c == 10 {
+            return k0.v + (k1.v - k0.v) * u;
+        }
+        // Flat curve types (`1 = Flat`, `9 = FlatLong`): zero end tangents.
+        if k0.c == 1 || k0.c == 9 {
+            let u2 = u * u;
+            let u3 = u2 * u;
+            let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+            let h01 = -2.0 * u3 + 3.0 * u2;
+            return h00 * k0.v + h01 * k1.v;
+        }
+        // SmoothLocal / SmoothGlobal (`3, 4, 5, 6, 7`): monotonic Fritsch-Carlson cubic Hermite
+        // (C1 smooth with zero overshoot between adaptive mocap samples).
+        let sec = (k1.v - k0.v) / dt;
+        let m0 = self.tangent_at(i, sec);
+        let m1 = self.tangent_at(i + 1, sec);
+        let u2 = u * u;
+        let u3 = u2 * u;
+        let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+        let h10 = u3 - 2.0 * u2 + u;
+        let h01 = -2.0 * u3 + 3.0 * u2;
+        let h11 = u3 - u2;
+        h00 * k0.v + h10 * dt * m0 + h01 * k1.v + h11 * dt * m1
+    }
+
+    #[inline]
+    fn tangent_at(&self, idx: usize, sec_cur: f32) -> f32 {
+        let n = self.keys.len();
+        if idx == 0 || idx + 1 >= n {
+            return 0.0;
+        }
+        let kp = self.keys[idx - 1];
+        let kc = self.keys[idx];
+        let kn = self.keys[idx + 1];
+        let dt0 = kc.t - kp.t;
+        let dt1 = kn.t - kc.t;
+        if dt0 <= 1e-7 || dt1 <= 1e-7 {
+            return 0.0;
+        }
+        let s0 = (kc.v - kp.v) / dt0;
+        let s1 = (kn.v - kc.v) / dt1;
+        if s0 * s1 <= 0.0 {
+            return 0.0;
+        }
+        let m = 0.5 * (s0 + s1);
+        // Fritsch-Carlson overshoot guard.
+        let lim = 2.5 * abs_f32(sec_cur);
+        if abs_f32(m) > lim {
+            if m >= 0.0 { lim } else { -lim }
+        } else {
+            m
+        }
+    }
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[inline]
+fn hex_u8(b: &[u8]) -> Option<u8> {
+    if b.len() < 2 {
+        return None;
+    }
+    Some((hex_nibble(b[0])? << 4) | hex_nibble(b[1])?)
+}
+
+#[inline]
+fn hex_f32_le(b: &[u8]) -> Option<f32> {
+    if b.len() < 8 {
+        return None;
+    }
+    let b0 = hex_u8(&b[0..2])?;
+    let b1 = hex_u8(&b[2..4])?;
+    let b2 = hex_u8(&b[4..6])?;
+    let b3 = hex_u8(&b[6..8])?;
+    let v = f32::from_le_bytes([b0, b1, b2, b3]);
+    v.is_finite().then_some(v)
+}
+
+/// Decodes one `AcidBubbles.Timeline` `SerializeMode=2` hex keyframe string.
+pub fn decode_hex_keyframe(s: &[u8], last_v: f32, last_c: u8) -> Option<CurveKey> {
+    if s.len() < 9 {
+        return None;
+    }
+    let prefix = s[0];
+    let t = hex_f32_le(&s[1..9])?;
+    match prefix {
+        b'A' => Some(CurveKey { t, v: last_v, c: last_c }),
+        b'B' if s.len() >= 17 => {
+            let v = hex_f32_le(&s[9..17])?;
+            Some(CurveKey { t, v, c: last_c })
+        }
+        b'C' if s.len() >= 11 => {
+            let c = hex_u8(&s[9..11])?;
+            Some(CurveKey { t, v: last_v, c })
+        }
+        b'D' if s.len() >= 19 => {
+            let v = hex_f32_le(&s[9..17])?;
+            let c = hex_u8(&s[17..19])?;
+            Some(CurveKey { t, v, c })
+        }
+        _ => None,
+    }
+}
+
+// =================================================================================================
+// 3. Finger & Face Parameter Mapping Tables
+// =================================================================================================
+
+/// Maps a VaM `LeftHandFingerControl` / `RightHandFingerControl` parameter name into
+/// `0..NUM_FINGER_PARAMS`.
+pub fn map_finger_param(storable: &str, name: &str) -> Option<usize> {
+    let hand = if storable.eq_ignore_ascii_case("LeftHandFingerControl") {
+        0usize
+    } else if storable.eq_ignore_ascii_case("RightHandFingerControl") {
+        1usize
+    } else {
+        return None;
+    };
+    let lower = name.to_ascii_lowercase();
+    let (finger, rest) = if let Some(r) = lower.strip_prefix("thumb") {
+        (0usize, r)
+    } else if let Some(r) = lower.strip_prefix("index") {
+        (1usize, r)
+    } else if let Some(r) = lower.strip_prefix("middle") {
+        (2usize, r)
+    } else if let Some(r) = lower.strip_prefix("ring") {
+        (3usize, r)
+    } else if let Some(r) = lower.strip_prefix("pinky") {
+        (4usize, r)
+    } else {
+        return None;
+    };
+    match rest {
+        "proximalbend" => Some(hand * 15 + finger * 3 + 0),
+        "middlebend" => Some(hand * 15 + finger * 3 + 1),
+        "distalbend" => Some(hand * 15 + finger * 3 + 2),
+        "proximalspread" => Some(30 + hand * 5 + finger),
+        _ => None,
+    }
+}
+
+/// Maps a VaM `geometry` facial morph name (CuddleMocap `CMC-*` OR standard DAZ G2F morphs)
+/// to `(channel_index, scale_sign)` contributions.
+pub fn map_face_morph(name: &str) -> Option<(usize, f32)> {
+    let l = name.to_ascii_lowercase();
+    // Exact CuddleMocap CMC-* morphs (verified in 012 Cyber Striptease & 049 Confident Part 3)
+    match l.as_str() {
+        "cmc-c-eyesclosedl" => return Some((FACE_LID_L, 1.0)),
+        "cmc-c-eyesclosedr" => return Some((FACE_LID_R, 1.0)),
+        "cmc-c-eyesclosedboth" => return Some((FACE_LID_L, 0.5)), // also mirrored in baker
+        "cmc-c-mopenwide" => return Some((FACE_JAW_OPEN, 1.0)),
+        "cmc-c-mopen" => return Some((FACE_JAW_OPEN, -0.8)), // negative range [-0.45..0] opens mouth
+        "cmc-c-mouthsideleft" => return Some((FACE_JAW_SIDE, 0.6)),
+        "cmc-c-mouthsideright" => return Some((FACE_JAW_SIDE, -0.6)),
+        "cmc-f-br-u2-l" | "cmc-f-br-u1-l" => return Some((FACE_BROW_L, 1.0)),
+        "cmc-f-br-u2-r" | "cmc-f-br-u1-r" => return Some((FACE_BROW_R, 1.0)),
+        "cmc-f-br-d1-l" | "cmc-f-br-d2-l" => return Some((FACE_BROW_L, -1.0)),
+        "cmc-f-br-d1-r" | "cmc-f-br-d2-r" => return Some((FACE_BROW_R, -1.0)),
+        "cmc-f-ch-sq1" => return Some((FACE_CHEEK_L, 1.0)),
+        "cmc-f-e-sq2" | "cmc-f-e-sq1" => return Some((FACE_SQUINT_L, 1.0)),
+        "cmc-c-lipb-in" => return Some((FACE_PUCKER, 0.8)),
+        "cmc-c-lipbdl" | "cmc-c-lipbdr" => return Some((FACE_LIP_DOWN, -1.0)),
+        "cmc-c-liptd" => return Some((FACE_LIP_UP, -1.0)),
+        "cmc-c-mouthnarl" | "cmc-c-mouthnarr" => return Some((FACE_FUNNEL, 0.8)),
+        _ => {}
+    }
+    // Generic DAZ Genesis 2 Female / VaM morph names
+    if l.contains("eyes closed") || l.contains("eyesclosed") || l.contains("blink") {
+        if l.contains("right") || l.ends_with(" r") || l.ends_with("_r") {
+            return Some((FACE_LID_R, 1.0));
+        }
+        return Some((FACE_LID_L, 1.0));
+    }
+    if l.contains("mouth open") || l.contains("mouthopen") || l.contains("jaw open") {
+        return Some((FACE_JAW_OPEN, 1.0));
+    }
+    if l.contains("smile") {
+        if l.contains("right") { return Some((FACE_SMILE_R, 1.0)); }
+        return Some((FACE_SMILE_L, 1.0));
+    }
+    if l.contains("squint") {
+        if l.contains("right") { return Some((FACE_SQUINT_R, 1.0)); }
+        return Some((FACE_SQUINT_L, 1.0));
+    }
+    if l.contains("brow") && (l.contains("up") || l.contains("raise")) {
+        if l.contains("right") { return Some((FACE_BROW_R, 1.0)); }
+        return Some((FACE_BROW_L, 1.0));
+    }
+    if l.contains("brow") && (l.contains("down") || l.contains("furrow")) {
+        if l.contains("right") { return Some((FACE_BROW_R, -1.0)); }
+        return Some((FACE_BROW_L, -1.0));
+    }
+    if l.contains("pucker") || l.contains("kiss") {
+        return Some((FACE_PUCKER, 1.0));
+    }
+    if l.contains("funnel") || l.contains("mouth o") {
+        return Some((FACE_FUNNEL, 1.0));
+    }
+    if l.contains("cheek") {
+        if l.contains("right") { return Some((FACE_CHEEK_R, 1.0)); }
+        return Some((FACE_CHEEK_L, 1.0));
+    }
+    None
+}
+
+// =================================================================================================
+// 4. Zero-DOM Single-Pass Streaming JSON Scanner for VaM Scenes & Timeline Clips
+// =================================================================================================
+
+struct RawCtrlCurves {
+    ctrl: VamCtrl,
+    x: Curve,
+    y: Curve,
+    z: Curve,
+    rx: Curve,
+    ry: Curve,
+    rz: Curve,
+    rw: Curve,
+}
+
+struct RawFaceCurve {
+    channel: usize,
+    scale: f32,
+    mirror_pair: Option<usize>,
+    curve: Curve,
+}
+
+struct RawClip {
+    name: String,
+    segment: String,
+    layer: String,
+    duration_sec: f32,
+    looped: bool,
+    ctrls: Vec<RawCtrlCurves>,
+    fingers: Vec<(usize, Curve)>,
+    faces: Vec<RawFaceCurve>,
+}
+
+struct JsonScanner<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> JsonScanner<'a> {
+    fn new(mut bytes: &'a [u8]) -> Self {
+        if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            bytes = &bytes[3..];
+        }
+        Self { b: bytes, i: 0 }
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        while self.i < self.b.len() {
+            match self.b[self.i] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.i += 1,
+                _ => break,
+            }
+        }
+    }
+
+    #[inline]
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.b.get(self.i).copied()
+    }
+
+    #[inline]
+    fn eat(&mut self, ch: u8) -> bool {
+        self.skip_ws();
+        if self.b.get(self.i) == Some(&ch) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reads a JSON string into a fast unescaped slice when possible (zero allocation for hex keys).
+    fn read_str_raw(&mut self) -> Option<&'a [u8]> {
+        self.skip_ws();
+        if self.b.get(self.i) != Some(&b'"') {
+            return None;
+        }
+        self.i += 1;
+        let start = self.i;
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            if c == b'"' {
+                let slice = &self.b[start..self.i];
+                self.i += 1;
+                return Some(slice);
+            }
+            if c == b'\\' {
+                self.i += 2;
+            } else {
+                self.i += 1;
+            }
+        }
+        None
+    }
+
+    fn read_string(&mut self) -> Option<String> {
+        let raw = self.read_str_raw()?;
+        if !raw.contains(&b'\\') {
+            return Some(String::from_utf8_lossy(raw).into_owned());
+        }
+        let mut out = Vec::with_capacity(raw.len());
+        let mut k = 0;
+        while k < raw.len() {
+            if raw[k] == b'\\' && k + 1 < raw.len() {
+                match raw[k + 1] {
+                    b'"' => { out.push(b'"'); k += 2; }
+                    b'\\' => { out.push(b'\\'); k += 2; }
+                    b'/' => { out.push(b'/'); k += 2; }
+                    b'n' => { out.push(b'\n'); k += 2; }
+                    b'r' => { out.push(b'\r'); k += 2; }
+                    b't' => { out.push(b'\t'); k += 2; }
+                    b'u' if k + 6 <= raw.len() => {
+                        let mut cp = 0u32;
+                        for j in 0..4 {
+                            cp = (cp << 4) | (hex_nibble(raw[k + 2 + j]).unwrap_or(0) as u32);
+                        }
+                        if let Some(ch) = char::from_u32(cp) {
+                            let mut tmp = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                        }
+                        k += 6;
+                    }
+                    other => { out.push(other); k += 2; }
+                }
+            } else {
+                out.push(raw[k]);
+                k += 1;
+            }
+        }
+        Some(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// Reads either a JSON string or bare JSON number/bool into a String (VaM stores numbers as strings!).
+    fn read_scalar_str(&mut self) -> Option<String> {
+        match self.peek()? {
+            b'"' => self.read_string(),
+            _ => {
+                let start = self.i;
+                while self.i < self.b.len() {
+                    match self.b[self.i] {
+                        b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n' => break,
+                        _ => self.i += 1,
+                    }
+                }
+                Some(String::from_utf8_lossy(&self.b[start..self.i]).into_owned())
+            }
+        }
+    }
+
+    fn read_scalar_f32(&mut self) -> Option<f32> {
+        let s = self.read_scalar_str()?;
+        s.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+    }
+
+    fn read_scalar_bool(&mut self) -> Option<bool> {
+        let s = self.read_scalar_str()?;
+        let t = s.trim();
+        Some(t == "1" || t.eq_ignore_ascii_case("true"))
+    }
+
+    /// Skips any JSON value in O(bytes) with zero heap allocations.
+    fn skip_value(&mut self) -> bool {
+        self.skip_ws();
+        let Some(&first) = self.b.get(self.i) else {
+            return false;
+        };
+        match first {
+            b'"' => self.read_str_raw().is_some(),
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                let mut in_str = false;
+                while self.i < self.b.len() {
+                    let c = self.b[self.i];
+                    self.i += 1;
+                    if in_str {
+                        if c == b'\\' {
+                            if self.i < self.b.len() {
+                                self.i += 1;
+                            }
+                        } else if c == b'"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match c {
+                            b'"' => in_str = true,
+                            b'{' | b'[' => depth += 1,
+                            b'}' | b']' => {
+                                depth = depth.saturating_sub(1);
+                                if depth == 0 {
+                                    return true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                false
+            }
+            _ => {
+                while self.i < self.b.len() {
+                    match self.b[self.i] {
+                        b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n' => break,
+                        _ => self.i += 1,
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    /// Parses one `AcidBubbles.Timeline` curve array (`SerializeMode=2` hex OR `SerializeMode=0/1` dict).
+    fn parse_curve(&mut self) -> Curve {
+        let mut curve = Curve::default();
+        if !self.eat(b'[') {
+            let _ = self.skip_value();
+            return curve;
+        }
+        let mut last_v = 0.0f32;
+        let mut last_c = 3u8;
+        loop {
+            match self.peek() {
+                Some(b']') => {
+                    self.i += 1;
+                    break;
+                }
+                Some(b'"') => {
+                    if let Some(raw) = self.read_str_raw() {
+                        if let Some(k) = decode_hex_keyframe(raw, last_v, last_c) {
+                            last_v = k.v;
+                            last_c = k.c;
+                            curve.keys.push(k);
+                        }
+                    }
+                }
+                Some(b'{') => {
+                    self.i += 1;
+                    let mut kt = None;
+                    let mut kv = None;
+                    let mut kc = last_c;
+                    loop {
+                        match self.peek() {
+                            Some(b'}') => { self.i += 1; break; }
+                            Some(b'"') => {
+                                let kname = self.read_str_raw().unwrap_or(&[]);
+                                if !self.eat(b':') { break; }
+                                match kname {
+                                    b"t" => kt = self.read_scalar_f32(),
+                                    b"v" => kv = self.read_scalar_f32(),
+                                    b"c" => {
+                                        if let Some(s) = self.read_scalar_str() {
+                                            if let Ok(n) = s.trim().parse::<u8>() {
+                                                kc = n;
+                                            }
+                                        }
+                                    }
+                                    _ => { let _ = self.skip_value(); }
+                                }
+                                let _ = self.eat(b',');
+                            }
+                            _ => break,
+                        }
+                    }
+                    if let (Some(t), Some(v)) = (kt, kv) {
+                        last_v = v;
+                        last_c = kc;
+                        curve.keys.push(CurveKey { t, v, c: kc });
+                    }
+                }
+                None => break,
+                _ => {
+                    if !self.skip_value() {
+                        break;
+                    }
+                }
+            }
+            let _ = self.eat(b',');
+        }
+        curve
+    }
+
+    fn parse_controller_obj(&mut self, person_id: &str) -> Option<RawCtrlCurves> {
+        if !self.eat(b'{') {
+            let _ = self.skip_value();
+            return None;
+        }
+        let mut ctrl_name: Option<String> = None;
+        let mut target_atom: Option<String> = None;
+        let mut x = Curve::default();
+        let mut y = Curve::default();
+        let mut z = Curve::default();
+        let mut rx = Curve::default();
+        let mut ry = Curve::default();
+        let mut rz = Curve::default();
+        let mut rw = Curve::default();
+
+        loop {
+            match self.peek() {
+                Some(b'}') => { self.i += 1; break; }
+                Some(b'"') => {
+                    let key = self.read_str_raw().unwrap_or(&[]);
+                    if !self.eat(b':') { break; }
+                    match key {
+                        b"Controller" => ctrl_name = self.read_string(),
+                        b"Atom" => target_atom = self.read_string(),
+                        b"X" => x = self.parse_curve(),
+                        b"Y" => y = self.parse_curve(),
+                        b"Z" => z = self.parse_curve(),
+                        b"RotX" => rx = self.parse_curve(),
+                        b"RotY" => ry = self.parse_curve(),
+                        b"RotZ" => rz = self.parse_curve(),
+                        b"RotW" => rw = self.parse_curve(),
+                        _ => { let _ = self.skip_value(); }
+                    }
+                    let _ = self.eat(b',');
+                }
+                _ => break,
+            }
+        }
+        if let Some(atom) = target_atom.as_deref() {
+            if !atom.is_empty() && !atom.eq_ignore_ascii_case(person_id) {
+                return None;
+            }
+        }
+        let ctrl = VamCtrl::from_name(ctrl_name.as_deref()?)?;
+        if x.keys.is_empty() && rx.keys.is_empty() {
+            return None;
+        }
+        Some(RawCtrlCurves { ctrl, x, y, z, rx, ry, rz, rw })
+    }
+
+    fn parse_float_param_obj(
+        &mut self,
+        fingers: &mut Vec<(usize, Curve)>,
+        faces: &mut Vec<RawFaceCurve>,
+    ) {
+        if !self.eat(b'{') {
+            let _ = self.skip_value();
+            return;
+        }
+        let mut storable = String::new();
+        let mut name = String::new();
+        let mut val_curve: Option<Curve> = None;
+
+        loop {
+            match self.peek() {
+                Some(b'}') => { self.i += 1; break; }
+                Some(b'"') => {
+                    let key = self.read_str_raw().unwrap_or(&[]);
+                    if !self.eat(b':') { break; }
+                    match key {
+                        b"Storable" => storable = self.read_string().unwrap_or_default(),
+                        b"Name" => name = self.read_string().unwrap_or_default(),
+                        b"Value" => {
+                            // Only decode Value if Storable is a finger or geometry morph (or unknown yet).
+                            let want = storable.is_empty()
+                                || storable.eq_ignore_ascii_case("LeftHandFingerControl")
+                                || storable.eq_ignore_ascii_case("RightHandFingerControl")
+                                || storable.eq_ignore_ascii_case("geometry");
+                            if want {
+                                val_curve = Some(self.parse_curve());
+                            } else {
+                                let _ = self.skip_value();
+                            }
+                        }
+                        _ => { let _ = self.skip_value(); }
+                    }
+                    let _ = self.eat(b',');
+                }
+                _ => break,
+            }
+        }
+
+        let Some(curve) = val_curve else { return; };
+        if curve.keys.is_empty() {
+            return;
+        }
+        if let Some(fi) = map_finger_param(&storable, &name) {
+            fingers.push((fi, curve));
+        } else if storable.eq_ignore_ascii_case("geometry") {
+            if let Some((ch, scale)) = map_face_morph(&name) {
+                let l = name.to_ascii_lowercase();
+                let mirror_pair = match ch {
+                    FACE_LID_L if l.contains("both") || (!l.ends_with('l') && !l.contains("left")) => Some(FACE_LID_R),
+                    FACE_CHEEK_L if !l.ends_with('l') && !l.contains("left") => Some(FACE_CHEEK_R),
+                    FACE_SQUINT_L if !l.ends_with('l') && !l.contains("left") => Some(FACE_SQUINT_R),
+                    FACE_SMILE_L if !l.ends_with('l') && !l.contains("left") => Some(FACE_SMILE_R),
+                    _ => None,
+                };
+                faces.push(RawFaceCurve { channel: ch, scale, mirror_pair, curve });
+            }
+        }
+    }
+
+    fn parse_clip_obj(&mut self, person_id: &str) -> Option<RawClip> {
+        if !self.eat(b'{') {
+            let _ = self.skip_value();
+            return None;
+        }
+        let mut clip = RawClip {
+            name: String::new(),
+            segment: String::new(),
+            layer: String::from("Main"),
+            duration_sec: 0.0,
+            looped: false,
+            ctrls: Vec::new(),
+            fingers: Vec::new(),
+            faces: Vec::new(),
+        };
+
+        loop {
+            match self.peek() {
+                Some(b'}') => { self.i += 1; break; }
+                Some(b'"') => {
+                    let key = self.read_str_raw().unwrap_or(&[]);
+                    if !self.eat(b':') { break; }
+                    match key {
+                        b"AnimationName" => clip.name = self.read_string().unwrap_or_default(),
+                        b"AnimationSegment" => clip.segment = self.read_string().unwrap_or_default(),
+                        b"AnimationLayer" => clip.layer = self.read_string().unwrap_or_default(),
+                        b"AnimationLength" => clip.duration_sec = self.read_scalar_f32().unwrap_or(0.0),
+                        b"Loop" => clip.looped = self.read_scalar_bool().unwrap_or(false),
+                        b"Controllers" => {
+                            if self.eat(b'[') {
+                                loop {
+                                    match self.peek() {
+                                        Some(b']') => { self.i += 1; break; }
+                                        Some(b'{') => {
+                                            if let Some(c) = self.parse_controller_obj(person_id) {
+                                                // Avoid duplicate controllers if an entry repeats.
+                                                if !clip.ctrls.iter().any(|x| x.ctrl == c.ctrl) {
+                                                    clip.ctrls.push(c);
+                                                }
+                                            }
+                                        }
+                                        None => break,
+                                        _ => { if !self.skip_value() { break; } }
+                                    }
+                                    let _ = self.eat(b',');
+                                }
+                            } else {
+                                let _ = self.skip_value();
+                            }
+                        }
+                        b"FloatParams" => {
+                            if self.eat(b'[') {
+                                loop {
+                                    match self.peek() {
+                                        Some(b']') => { self.i += 1; break; }
+                                        Some(b'{') => {
+                                            self.parse_float_param_obj(&mut clip.fingers, &mut clip.faces);
+                                        }
+                                        None => break,
+                                        _ => { if !self.skip_value() { break; } }
+                                    }
+                                    let _ = self.eat(b',');
+                                }
+                            } else {
+                                let _ = self.skip_value();
+                            }
+                        }
+                        _ => { let _ = self.skip_value(); }
+                    }
+                    let _ = self.eat(b',');
+                }
+                _ => break,
+            }
+        }
+        Some(clip)
+    }
+
+    fn parse_clips_array(&mut self, person_id: &str, out: &mut Vec<RawClip>) {
+        if !self.eat(b'[') {
+            let _ = self.skip_value();
+            return;
+        }
+        loop {
+            match self.peek() {
+                Some(b']') => { self.i += 1; break; }
+                Some(b'{') => {
+                    if let Some(cl) = self.parse_clip_obj(person_id) {
+                        out.push(cl);
+                    }
+                }
+                None => break,
+                _ => { if !self.skip_value() { break; } }
+            }
+            let _ = self.eat(b',');
+        }
+    }
+
+    fn parse_animation_obj(&mut self, person_id: &str, out: &mut Vec<RawClip>) {
+        if !self.eat(b'{') {
+            let _ = self.skip_value();
+            return;
+        }
+        loop {
+            match self.peek() {
+                Some(b'}') => { self.i += 1; break; }
+                Some(b'"') => {
+                    let key = self.read_str_raw().unwrap_or(&[]);
+                    if !self.eat(b':') { break; }
+                    match key {
+                        b"Clips" => self.parse_clips_array(person_id, out),
+                        _ => { let _ = self.skip_value(); }
+                    }
+                    let _ = self.eat(b',');
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn parse_storable_obj(&mut self, person_id: &str, out: &mut Vec<RawClip>) {
+        if !self.eat(b'{') {
+            let _ = self.skip_value();
+            return;
+        }
+        let mut is_timeline = false;
+        loop {
+            match self.peek() {
+                Some(b'}') => { self.i += 1; break; }
+                Some(b'"') => {
+                    let key = self.read_str_raw().unwrap_or(&[]);
+                    if !self.eat(b':') { break; }
+                    match key {
+                        b"id" => {
+                            if let Some(id) = self.read_string() {
+                                is_timeline = id.contains("VamTimeline");
+                            }
+                        }
+                        b"Animation" if is_timeline => self.parse_animation_obj(person_id, out),
+                        b"Clips" if is_timeline => self.parse_clips_array(person_id, out),
+                        _ => { let _ = self.skip_value(); }
+                    }
+                    let _ = self.eat(b',');
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn parse_atom_obj(&mut self, out: &mut Vec<RawClip>) {
+        if !self.eat(b'{') {
+            let _ = self.skip_value();
+            return;
+        }
+        let mut atom_id = String::new();
+        let mut is_person = false;
+        let mut saw_type = false;
+
+        loop {
+            match self.peek() {
+                Some(b'}') => { self.i += 1; break; }
+                Some(b'"') => {
+                    let key = self.read_str_raw().unwrap_or(&[]);
+                    if !self.eat(b':') { break; }
+                    match key {
+                        b"id" => atom_id = self.read_string().unwrap_or_default(),
+                        b"type" => {
+                            saw_type = true;
+                            if let Some(t) = self.read_string() {
+                                is_person = t.eq_ignore_ascii_case("Person");
+                            }
+                        }
+                        b"storables" => {
+                            if (!saw_type || is_person) && self.eat(b'[') {
+                                loop {
+                                    match self.peek() {
+                                        Some(b']') => { self.i += 1; break; }
+                                        Some(b'{') => self.parse_storable_obj(&atom_id, out),
+                                        None => break,
+                                        _ => { if !self.skip_value() { break; } }
+                                    }
+                                    let _ = self.eat(b',');
+                                }
+                            } else {
+                                let _ = self.skip_value();
+                            }
+                        }
+                        _ => { let _ = self.skip_value(); }
+                    }
+                    let _ = self.eat(b',');
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn scan_root(&mut self) -> Vec<RawClip> {
+        let mut raw_clips = Vec::new();
+        if !self.eat(b'{') {
+            return raw_clips;
+        }
+        loop {
+            match self.peek() {
+                Some(b'}') => { self.i += 1; break; }
+                Some(b'"') => {
+                    let key = self.read_str_raw().unwrap_or(&[]);
+                    if !self.eat(b':') { break; }
+                    match key {
+                        b"atoms" => {
+                            if self.eat(b'[') {
+                                loop {
+                                    match self.peek() {
+                                        Some(b']') => { self.i += 1; break; }
+                                        Some(b'{') => self.parse_atom_obj(&mut raw_clips),
+                                        None => break,
+                                        _ => { if !self.skip_value() { break; } }
+                                    }
+                                    let _ = self.eat(b',');
+                                }
+                            } else {
+                                let _ = self.skip_value();
+                            }
+                        }
+                        // Also support standalone AcidBubbles.Timeline preset / clip JSONs.
+                        b"Animation" => self.parse_animation_obj("Person", &mut raw_clips),
+                        b"Clips" => self.parse_clips_array("Person", &mut raw_clips),
+                        _ => { let _ = self.skip_value(); }
+                    }
+                    let _ = self.eat(b',');
+                }
+                _ => break,
+            }
+        }
+        raw_clips
+    }
+}
+
+/// Computes the initial facing yaw in RAGE 9 Z-up (`0` = facing `+Y`) from frame-0 controller poses.
+fn compute_anchor_yaw(hip_r: Quat, lfoot_r: Option<[f32; 3]>, rfoot_r: Option<[f32; 3]>) -> f32 {
+    // Prefer hipControl's forward (+Y in RAGE) vector projected onto XY plane.
+    let fwd = hip_r.rotate([0.0, 1.0, 0.0]);
+    let horiz_sq = fwd[0] * fwd[0] + fwd[1] * fwd[1];
+    if horiz_sq > 0.10 {
+        // Angle of `fwd` relative to +Y: yaw = atan2(-fwd.x, fwd.y) so rot_z(-yaw) * fwd = (0, 1, 0).
+        return atan2_f32(-fwd[0], fwd[1]);
+    }
+    // Fallback to foot left->right axis if pelvis is horizontal (lying down).
+    if let (Some(lf), Some(rf)) = (lfoot_r, rfoot_r) {
+        let rx = rf[0] - lf[0];
+        let ry = rf[1] - lf[1];
+        if rx * rx + ry * ry > 1e-4 {
+            return atan2_f32(ry, rx);
+        }
+    }
+    0.0
+}
+
+fn bake_raw_clips(mut raw_clips: Vec<RawClip>, bake_fps: f32) -> Vec<VamaClip> {
+    // Separate face-only layers so we can merge them into their matching Main clips.
+    let mut face_layers: Vec<(String, String, Vec<RawFaceCurve>)> = Vec::new();
+    let mut main_clips: Vec<RawClip> = Vec::new();
+
+    for cl in raw_clips.drain(..) {
+        if cl.ctrls.is_empty() && !cl.faces.is_empty() {
+            face_layers.push((cl.segment, cl.name, cl.faces));
+        } else if cl.ctrls.len() >= 3 {
+            main_clips.push(cl);
+        }
+    }
+
+    let mut out = Vec::with_capacity(main_clips.len());
+    for mut cl in main_clips {
+        // Attach matching Face layer curves by (segment, name) or name.
+        for (fseg, fname, fcurves) in &face_layers {
+            if fname.eq_ignore_ascii_case(&cl.name)
+                && (fseg.is_empty() || cl.segment.is_empty() || fseg.eq_ignore_ascii_case(&cl.segment))
+            {
+                for fc in fcurves {
+                    cl.faces.push(RawFaceCurve {
+                        channel: fc.channel,
+                        scale: fc.scale,
+                        mirror_pair: fc.mirror_pair,
+                        curve: fc.curve.clone(),
+                    });
+                }
+            }
+        }
+
+        // Determine duration if omitted.
+        let mut dur = cl.duration_sec;
+        if !(dur > 0.01) {
+            for c in &cl.ctrls {
+                if let Some(last) = c.x.keys.last() {
+                    if last.t > dur { dur = last.t; }
+                }
+            }
+        }
+        if !(dur > 0.01) {
+            continue;
+        }
+
+        // Sort controllers by VamCtrl enum index so frame layout matches bit order of ctrl_mask.
+        cl.ctrls.sort_by_key(|c| c.ctrl as usize);
+        let mut ctrl_mask = 0u32;
+        for c in &cl.ctrls {
+            ctrl_mask |= c.ctrl.bit();
+        }
+        // Require at least Hip or Pelvis to drive a humanoid skeleton.
+        if (ctrl_mask & (VamCtrl::Hip.bit() | VamCtrl::Pelvis.bit())) == 0 {
+            continue;
+        }
+
+        let fps = bake_fps.clamp(10.0, 60.0);
+        let frame_count = (((dur * fps) + 0.5) as usize + 1).clamp(2, MAX_CLIP_FRAMES);
+        let has_fingers = !cl.fingers.is_empty();
+        let has_face = !cl.faces.is_empty();
+
+        let mut c_hints = vec![[0usize; 7]; cl.ctrls.len()];
+        let mut fg_hints = vec![0usize; cl.fingers.len()];
+        let mut fc_hints = vec![0usize; cl.faces.len()];
+
+        let mut frames = Vec::with_capacity(frame_count);
+        let mut anchor_hip_r = [0.0f32, 0.0, 1.0];
+        let mut anchor_yaw_rad = 0.0f32;
+        let mut min_foot_z = f32::MAX;
+
+        for fi in 0..frame_count {
+            let t = ((fi as f32) / fps).min(dur);
+            let mut packed_ctrls = Vec::with_capacity(cl.ctrls.len());
+            let mut f0_hip_q = None;
+            let mut f0_lfoot_r = None;
+            let mut f0_rfoot_r = None;
+
+            for (ci, c) in cl.ctrls.iter().enumerate() {
+                let h = &mut c_hints[ci];
+                let px = c.x.eval_cursor(t, &mut h[0]);
+                let py = c.y.eval_cursor(t, &mut h[1]);
+                let pz = c.z.eval_cursor(t, &mut h[2]);
+                let qx = c.rx.eval_cursor(t, &mut h[3]);
+                let qy = c.ry.eval_cursor(t, &mut h[4]);
+                let qz = c.rz.eval_cursor(t, &mut h[5]);
+                let qw = c.rw.eval_cursor(t, &mut h[6]);
+                let q = Quat::new(qx, qy, qz, qw).normalized();
+                packed_ctrls.push(PackedCtrlPose {
+                    pos: [px, py, pz],
+                    rot_q16: q.pack_i16(),
+                });
+
+                let pos_r = unity_pos_to_rage([px, py, pz]);
+                if matches!(c.ctrl, VamCtrl::LFoot | VamCtrl::RFoot) && pos_r[2] < min_foot_z {
+                    min_foot_z = pos_r[2];
+                }
+                if fi == 0 {
+                    if c.ctrl == VamCtrl::Hip || (c.ctrl == VamCtrl::Pelvis && f0_hip_q.is_none()) {
+                        anchor_hip_r = pos_r;
+                        f0_hip_q = Some(unity_quat_to_rage(q.to_array()));
+                    } else if c.ctrl == VamCtrl::LFoot {
+                        f0_lfoot_r = Some(pos_r);
+                    } else if c.ctrl == VamCtrl::RFoot {
+                        f0_rfoot_r = Some(pos_r);
+                    }
+                }
+            }
+
+            if fi == 0 {
+                if let Some(hq) = f0_hip_q {
+                    anchor_yaw_rad = compute_anchor_yaw(hq, f0_lfoot_r, f0_rfoot_r);
+                }
+            }
+
+            let mut fingers = [0i8; NUM_FINGER_PARAMS];
+            if has_fingers {
+                for (k, (slot, curve)) in cl.fingers.iter().enumerate() {
+                    let v = curve.eval_cursor(t, &mut fg_hints[k]).clamp(-127.0, 127.0);
+                    fingers[*slot] = if v >= 0.0 { (v + 0.5) as i8 } else { (v - 0.5) as i8 };
+                }
+            }
+
+            let mut face_accum = [0.0f32; NUM_FACE_CHANNELS];
+            if has_face {
+                for (k, fc) in cl.faces.iter().enumerate() {
+                    let v = fc.curve.eval_cursor(t, &mut fc_hints[k]) * fc.scale;
+                    face_accum[fc.channel] += v;
+                    if let Some(mch) = fc.mirror_pair {
+                        face_accum[mch] += v;
+                    }
+                }
+            }
+            let mut face = [0i16; NUM_FACE_CHANNELS];
+            for ch in 0..NUM_FACE_CHANNELS {
+                let clamped = face_accum[ch].clamp(-1.0, 1.0) * 10_000.0;
+                face[ch] = if clamped >= 0.0 { (clamped + 0.5) as i16 } else { (clamped - 0.5) as i16 };
+            }
+
+            frames.push(VamaFrame { ctrls: packed_ctrls, fingers, face });
+        }
+
+        if !min_foot_z.is_finite() || min_foot_z > 10.0 {
+            min_foot_z = 0.04;
+        }
+        let name = if cl.name.trim().is_empty() {
+            format!("Clip {}", out.len() + 1)
+        } else {
+            cl.name
+        };
+
+        out.push(VamaClip {
+            name,
+            segment: cl.segment,
+            duration_sec: dur,
+            fps,
+            looped: cl.looped,
+            ctrl_mask,
+            has_fingers,
+            has_face,
+            anchor_hip_r,
+            anchor_yaw_rad,
+            min_foot_z,
+            frames,
+        });
+    }
+    out
+}
+
+/// Parses a VaM scene `.json` (or standalone `VamTimeline` `.json`) into a [`VamaArchive`].
+pub fn parse_vam_scene_json(
+    json_bytes: &[u8],
+    fallback_title: &str,
+    source_size: u64,
+    source_mtime: u64,
+) -> Result<VamaArchive, String> {
+    let mut scanner = JsonScanner::new(json_bytes);
+    let raw = scanner.scan_root();
+    let clips = bake_raw_clips(raw, BAKE_FPS);
+    if clips.is_empty() {
+        return Err(String::from("no AcidBubbles.Timeline body clips found in JSON"));
+    }
+    Ok(VamaArchive {
+        scene_title: fallback_title.to_string(),
+        source_size,
+        source_mtime,
+        clips,
+    })
+}
+
+// =================================================================================================
+// 5. Zero-Dependency `.var` (ZIP) Reader Using `miniz_oxide`
+// =================================================================================================
+
+struct ZipEntry<'a> {
+    name: &'a str,
+    method: u16,
+    comp_size: usize,
+    uncomp_size: usize,
+    local_header_off: usize,
+}
+
+fn rd_u16_le(b: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*b.get(off)?, *b.get(off + 1)?]))
+}
+
+fn rd_u32_le(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes([
+        *b.get(off)?,
+        *b.get(off + 1)?,
+        *b.get(off + 2)?,
+        *b.get(off + 3)?,
+    ]))
+}
+
+fn list_zip_entries(zip: &[u8]) -> Result<Vec<ZipEntry<'_>>, String> {
+    if zip.len() < 22 {
+        return Err(String::from("ZIP too small"));
+    }
+    // Locate EOCD (`PK\x05\x06`) scanning backwards up to 66 KiB.
+    let search_start = zip.len().saturating_sub(65_557);
+    let mut eocd = None;
+    let mut pos = zip.len() - 22;
+    loop {
+        if rd_u32_le(zip, pos) == Some(0x0605_4B50) {
+            eocd = Some(pos);
+            break;
+        }
+        if pos <= search_start {
+            break;
+        }
+        pos -= 1;
+    }
+    let eocd = eocd.ok_or_else(|| String::from("ZIP EOCD not found"))?;
+    let total_entries = rd_u16_le(zip, eocd + 10).ok_or_else(|| String::from("bad EOCD"))? as usize;
+    let cd_size = rd_u32_le(zip, eocd + 12).ok_or_else(|| String::from("bad EOCD"))? as usize;
+    let cd_off = rd_u32_le(zip, eocd + 16).ok_or_else(|| String::from("bad EOCD"))? as usize;
+    let cd_end = cd_off.checked_add(cd_size).ok_or_else(|| String::from("CD overflow"))?;
+    if cd_end > zip.len() {
+        return Err(String::from("ZIP central directory out of bounds"));
+    }
+
+    let mut entries = Vec::with_capacity(total_entries.min(1024));
+    let mut p = cd_off;
+    for _ in 0..total_entries {
+        if p + 46 > cd_end || rd_u32_le(zip, p) != Some(0x0201_4B50) {
+            break;
+        }
+        let method = rd_u16_le(zip, p + 10).unwrap_or(0);
+        let comp_size = rd_u32_le(zip, p + 20).unwrap_or(0) as usize;
+        let uncomp_size = rd_u32_le(zip, p + 24).unwrap_or(0) as usize;
+        let name_len = rd_u16_le(zip, p + 28).unwrap_or(0) as usize;
+        let extra_len = rd_u16_le(zip, p + 30).unwrap_or(0) as usize;
+        let comment_len = rd_u16_le(zip, p + 32).unwrap_or(0) as usize;
+        let local_off = rd_u32_le(zip, p + 42).unwrap_or(0) as usize;
+        let name_start = p + 46;
+        let name_end = name_start + name_len;
+        if name_end > cd_end {
+            break;
+        }
+        if let Ok(name) = core::str::from_utf8(&zip[name_start..name_end]) {
+            entries.push(ZipEntry {
+                name,
+                method,
+                comp_size,
+                uncomp_size,
+                local_header_off: local_off,
+            });
+        }
+        p = name_end + extra_len + comment_len;
+    }
+    Ok(entries)
+}
+
+fn extract_zip_entry(zip: &[u8], e: &ZipEntry<'_>, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let lh = e.local_header_off;
+    if lh + 30 > zip.len() || rd_u32_le(zip, lh) != Some(0x0403_4B50) {
+        return Err(String::from("bad ZIP local file header"));
+    }
+    let name_len = rd_u16_le(zip, lh + 26).unwrap_or(0) as usize;
+    let extra_len = rd_u16_le(zip, lh + 28).unwrap_or(0) as usize;
+    let data_start = lh + 30 + name_len + extra_len;
+    let data_end = data_start.checked_add(e.comp_size).ok_or_else(|| String::from("ZIP data overflow"))?;
+    if data_end > zip.len() {
+        return Err(String::from("ZIP entry truncated"));
+    }
+    if e.uncomp_size > max_bytes {
+        return Err(format!("ZIP entry {} exceeds {} MiB limit", e.name, max_bytes / (1024 * 1024)));
+    }
+    let raw = &zip[data_start..data_end];
+    match e.method {
+        0 => Ok(raw.to_vec()),
+        8 => miniz_oxide::inflate::decompress_to_vec_with_limit(raw, max_bytes)
+            .map_err(|err| format!("DEFLATE error on {}: {err:?}", e.name)),
+        m => Err(format!("unsupported ZIP method {m} on {}", e.name)),
+    }
+}
+
+fn parse_meta_title(meta_bytes: &[u8]) -> Option<String> {
+    let mut sc = JsonScanner::new(meta_bytes);
+    if !sc.eat(b'{') {
+        return None;
+    }
+    let mut creator = String::new();
+    let mut pkg = String::new();
+    loop {
+        match sc.peek() {
+            Some(b'}') => break,
+            Some(b'"') => {
+                let k = sc.read_str_raw().unwrap_or(&[]);
+                if !sc.eat(b':') { break; }
+                match k {
+                    b"creatorName" => creator = sc.read_string().unwrap_or_default(),
+                    b"packageName" => pkg = sc.read_string().unwrap_or_default(),
+                    _ => { let _ = sc.skip_value(); }
+                }
+                let _ = sc.eat(b',');
+            }
+            _ => break,
+        }
+    }
+    if !pkg.is_empty() && !creator.is_empty() {
+        Some(format!("{creator} - {pkg}"))
+    } else if !pkg.is_empty() {
+        Some(pkg)
+    } else {
+        None
+    }
+}
+
+/// Parses a VaM `.var` (ZIP) package directly into a [`VamaArchive`].
+pub fn parse_vam_var_bytes(
+    var_bytes: &[u8],
+    fallback_title: &str,
+    source_size: u64,
+    source_mtime: u64,
+) -> Result<VamaArchive, String> {
+    let entries = list_zip_entries(var_bytes)?;
+    let mut title = fallback_title.to_string();
+    for e in &entries {
+        if e.name.eq_ignore_ascii_case("meta.json") {
+            if let Ok(mb) = extract_zip_entry(var_bytes, e, 2 * 1024 * 1024) {
+                if let Some(t) = parse_meta_title(&mb) {
+                    title = t;
+                }
+            }
+            break;
+        }
+    }
+
+    // Collect scene JSONs (`Saves/scene/**/*.json` first, else any non-meta `.json`).
+    let mut json_entries: Vec<&ZipEntry<'_>> = entries
+        .iter()
+        .filter(|e| {
+            let l = e.name.to_ascii_lowercase();
+            l.starts_with("saves/scene/") && l.ends_with(".json")
+        })
+        .collect();
+    if json_entries.is_empty() {
+        json_entries = entries
+            .iter()
+            .filter(|e| {
+                let l = e.name.to_ascii_lowercase();
+                l.ends_with(".json") && l != "meta.json"
+            })
+            .collect();
+    }
+    if json_entries.is_empty() {
+        return Err(String::from("no scene .json found inside .var archive"));
+    }
+
+    let mut all_clips = Vec::new();
+    for je in json_entries {
+        let json_bytes = extract_zip_entry(var_bytes, je, MAX_JSON_INFLATE_BYTES)?;
+        if let Ok(arch) = parse_vam_scene_json(&json_bytes, &title, source_size, source_mtime) {
+            all_clips.extend(arch.clips);
+        }
+    }
+    if all_clips.is_empty() {
+        return Err(String::from("no AcidBubbles.Timeline clips found inside .var"));
+    }
+    Ok(VamaArchive {
+        scene_title: title,
+        source_size,
+        source_mtime,
+        clips: all_clips,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_hex_keyframes_all_prefixes() {
+        let k0 = decode_hex_keyframe(b"D00000000B72C5A3D03", 0.0, 0).expect("D");
+        assert!((k0.t - 0.0).abs() < 1e-6);
+        assert!((k0.v - 0.0532653).abs() < 1e-4);
+        assert_eq!(k0.c, 3);
+
+        let k1 = decode_hex_keyframe(b"BA245B63DCB365A3D", k0.v, k0.c).expect("B");
+        assert!(k1.t > 0.08 && k1.t < 0.10);
+        assert!((k1.v - 0.0532749).abs() < 1e-4);
+        assert_eq!(k1.c, 3);
+
+        let k2 = decode_hex_keyframe(b"A6F12833C", k1.v, k1.c).expect("A");
+        assert!((k2.v - k1.v).abs() < 1e-7);
+        assert_eq!(k2.c, 3);
+
+        let k3 = decode_hex_keyframe(b"C0000000002", k2.v, k2.c).expect("C");
+        assert_eq!(k3.c, 2);
+        assert!((k3.v - k2.v).abs() < 1e-7);
+    }
+
+    #[test]
+    fn parse_dict_mode_and_vama_roundtrip() {
+        let sample_json = br#"{
+            "atoms": [{
+                "id": "Girl",
+                "type": "Person",
+                "storables": [{
+                    "id": "plugin#0_VamTimeline.AtomPlugin",
+                    "Animation": {
+                        "SerializeMode": "0",
+                        "Clips": [{
+                            "AnimationSegment": "Seg 1",
+                            "AnimationLayer": "Main",
+                            "AnimationName": "Test Dance",
+                            "AnimationLength": "1.0",
+                            "Loop": "1",
+                            "Controllers": [
+                                {"Controller":"hipControl","X":[{"t":"0","v":"0","c":"3"},{"t":"1","v":"0.2","c":"3"}],"Y":[{"t":"0","v":"1.05","c":"3"},{"t":"1","v":"1.0","c":"3"}],"Z":[{"t":"0","v":"0","c":"3"},{"t":"1","v":"0","c":"3"}],"RotX":[{"t":"0","v":"0","c":"3"}],"RotY":[{"t":"0","v":"0","c":"3"}],"RotZ":[{"t":"0","v":"0","c":"3"}],"RotW":[{"t":"0","v":"1","c":"3"}]},
+                                {"Controller":"chestControl","X":[{"t":"0","v":"0","c":"3"}],"Y":[{"t":"0","v":"1.26","c":"3"}],"Z":[{"t":"0","v":"0","c":"3"}],"RotX":[{"t":"0","v":"0","c":"3"}],"RotY":[{"t":"0","v":"0","c":"3"}],"RotZ":[{"t":"0","v":"0","c":"3"}],"RotW":[{"t":"0","v":"1","c":"3"}]},
+                                {"Controller":"lFootControl","X":[{"t":"0","v":"-0.1","c":"3"}],"Y":[{"t":"0","v":"0.04","c":"3"}],"Z":[{"t":"0","v":"0","c":"3"}],"RotX":[{"t":"0","v":"0","c":"3"}],"RotY":[{"t":"0","v":"0","c":"3"}],"RotZ":[{"t":"0","v":"0","c":"3"}],"RotW":[{"t":"0","v":"1","c":"3"}]}
+                            ],
+                            "FloatParams": [
+                                {"Storable":"LeftHandFingerControl","Name":"indexProximalBend","Value":[{"t":"0","v":"10","c":"2"},{"t":"1","v":"60","c":"2"}]}
+                            ]
+                        }]
+                    }
+                }]
+            }]
+        }"#;
+        let arch = parse_vam_scene_json(sample_json, "Test Scene", 1234, 5678).expect("parse");
+        assert_eq!(arch.clips.len(), 1);
+        assert!(arch.clips[0].looped);
+        assert!(arch.clips[0].has_fingers);
+        assert_eq!(arch.clips[0].controller_count(), 3);
+
+        let bytes = arch.to_bytes();
+        assert!(VamaArchive::matches_source_stamp(&bytes, 1234, 5678));
+        assert!(!VamaArchive::matches_source_stamp(&bytes, 9999, 5678));
+        let back = VamaArchive::from_bytes(&bytes).expect("roundtrip");
+        assert_eq!(arch, back);
+    }
+
+    #[test]
+    fn parse_minimal_var_zip() {
+        // Build an uncompressed (method 0) valid ZIP containing meta.json + Saves/scene/t.json.
+        let meta = br#"{"creatorName":"TestCreator","packageName":"DemoDance"}"#;
+        let scene = br#"{"Animation":{"Clips":[{"AnimationName":"Spin","AnimationLength":"0.5","Loop":"1","Controllers":[{"Controller":"hipControl","X":["D000000000000000003"],"Y":["D000000006666863F03"],"Z":["D000000000000000003"],"RotX":["D000000000000000003"],"RotY":["D000000000000000003"],"RotZ":["D000000000000000003"],"RotW":["D000000000000803F03"]},{"Controller":"chestControl","X":["D000000000000000003"],"Y":["D000000000AD7A33F03"],"Z":["D000000000000000003"],"RotX":["D000000000000000003"],"RotY":["D000000000000000003"],"RotZ":["D000000000000000003"],"RotW":["D000000000000803F03"]},{"Controller":"headControl","X":["D000000000000000003"],"Y":["D000000006666CE3F03"],"Z":["D000000000000000003"],"RotX":["D000000000000000003"],"RotY":["D000000000000000003"],"RotZ":["D000000000000000003"],"RotW":["D000000000000803F03"]}]}]}}"#;
+        let files: [(&[u8], &[u8]); 2] = [(b"meta.json", meta), (b"Saves/scene/t.json", scene)];
+        let mut zip = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in files {
+            let off = zip.len() as u32;
+            zip.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes()); // stored
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(name);
+            zip.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&off.to_le_bytes());
+            cd.extend_from_slice(name);
+        }
+        let cd_off = zip.len() as u32;
+        let cd_len = cd.len() as u32;
+        zip.extend_from_slice(&cd);
+        zip.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&2u16.to_le_bytes());
+        zip.extend_from_slice(&2u16.to_le_bytes());
+        zip.extend_from_slice(&cd_len.to_le_bytes());
+        zip.extend_from_slice(&cd_off.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+
+        let arch = parse_vam_var_bytes(&zip, "fallback", zip.len() as u64, 1).expect("parse var");
+        assert_eq!(arch.scene_title, "TestCreator - DemoDance");
+        assert_eq!(arch.clips.len(), 1);
+        assert_eq!(arch.clips[0].name, "Spin");
+    }
+
+    #[test]
+    fn corrupt_or_truncated_vama_is_rejected_cleanly() {
+        assert!(VamaArchive::from_bytes(b"").is_err());
+        assert!(VamaArchive::from_bytes(b"NOPE01234567890123456789").is_err());
+        let mut bad_ver = Vec::new();
+        bad_ver.extend_from_slice(&VAMA_MAGIC);
+        bad_ver.extend_from_slice(&99u32.to_le_bytes());
+        assert!(VamaArchive::from_bytes(&bad_ver).is_err());
+        assert!(!VamaArchive::matches_source_stamp(&bad_ver, 0, 0));
+    }
+}

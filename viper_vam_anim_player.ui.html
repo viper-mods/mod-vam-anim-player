@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>VaM Animation Player Settings</title>
+<style>
+  :root {
+    --surface: rgba(255, 255, 255, 0.04);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-hi: rgba(255, 255, 255, 0.18);
+    --text: #f4f6fb;
+    --text-dim: #9aa4bf;
+    --text-muted: #687391;
+    --pink: #ff3e8a;
+    --amber: #ff9a44;
+    --cyan: #22d3ee;
+    --green: #34d399;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: transparent;
+    color: var(--text);
+    font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    padding: 2px;
+  }
+  .stack { display: flex; flex-direction: column; gap: 12px; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 13px 14px;
+  }
+  .section-title {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--cyan);
+    margin-bottom: 8px;
+  }
+  .hint {
+    font-size: 12px;
+    color: var(--text-dim);
+    line-height: 1.5;
+  }
+  .path-box {
+    margin-top: 8px;
+    padding: 8px 10px;
+    background: rgba(10, 12, 19, 0.78);
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+    font-size: 12px;
+    color: var(--cyan);
+    word-break: break-all;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font-size: 11px; font-weight: 500; color: var(--text-dim); }
+  select, input[type="number"] {
+    width: 100%;
+    background: rgba(10, 12, 19, 0.85);
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    color: var(--text);
+    padding: 7px 9px;
+    font-size: 12.5px;
+    font-family: inherit;
+    outline: none;
+  }
+  select:focus, input:focus { border-color: var(--pink); }
+  .toggles { display: flex; flex-direction: column; gap: 10px; margin-top: 4px; }
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .toggle-copy strong { display: block; font-size: 12.5px; font-weight: 600; }
+  .toggle-copy span { font-size: 11.5px; color: var(--text-dim); }
+  .switch { position: relative; display: inline-flex; align-items: center; cursor: pointer; }
+  .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .track {
+    width: 38px; height: 21px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid var(--border-hi);
+    position: relative;
+    transition: background 0.18s ease;
+  }
+  .thumb {
+    position: absolute; top: 2px; left: 2px;
+    width: 15px; height: 15px; border-radius: 50%;
+    background: #fff;
+    transition: transform 0.18s ease;
+  }
+  .switch input:checked + .track {
+    background: linear-gradient(135deg, var(--pink), var(--amber));
+    border-color: transparent;
+  }
+  .switch input:checked + .track .thumb { transform: translateX(17px); }
+  .footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .status { font-size: 12px; color: var(--text-muted); }
+  .status.ok { color: var(--green); }
+  .actions { display: flex; gap: 8px; }
+  button {
+    border: none;
+    border-radius: 8px;
+    padding: 7px 14px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .btn-primary {
+    background: linear-gradient(135deg, var(--pink), var(--amber));
+    color: #fff;
+  }
+  .btn-ghost {
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-dim);
+  }
+</style>
+</head>
+<body>
+<div class="stack">
+  <div class="card">
+    <div class="section-title">Where To Drop VaM Animations</div>
+    <p class="hint">
+      Drop Virt-A-Mate <strong>.var</strong> packages or extracted <strong>.json</strong> scene files
+      (using <code>AcidBubbles.Timeline</code>) into either folder below, then press
+      <strong>Rescan</strong> in the in-game menu. Large scene JSONs are automatically cached into compact
+      <code>.vama</code> files on first load for instant reloads.
+    </p>
+    <div class="path-box">&lt;GTA VI Game Folder&gt;\mods\vam_anims\</div>
+    <div class="path-box">%LOCALAPPDATA%\VIper\vam_anims\</div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">Default Playback Settings</div>
+    <div class="grid">
+      <div class="field">
+        <label for="default_target">Default Target Ped</label>
+        <select id="default_target">
+          <option value="player">Player Ped</option>
+          <option value="nearest_npc">Nearest NPC</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="default_speed">Default Playback Speed</label>
+        <select id="default_speed">
+          <option value="0.25">0.25x (Slow)</option>
+          <option value="0.5">0.50x</option>
+          <option value="0.75">0.75x</option>
+          <option value="1.0" selected>1.00x (Normal)</option>
+          <option value="1.25">1.25x</option>
+          <option value="1.5">1.50x</option>
+          <option value="2.0">2.00x (Fast)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="default_root_motion">Root Motion Mode</label>
+        <select id="default_root_motion">
+          <option value="in_place" selected>In-Place (Keep Ped Anchored)</option>
+          <option value="full">Full (Follow VaM Stage Travel)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="blend_ms">Blend-In / Out Duration (ms)</label>
+        <input id="blend_ms" type="number" min="50" max="1500" step="50" value="250" />
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">Behavior &amp; Retargeting</div>
+    <div class="toggles">
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Loop Animations</strong>
+          <span>Seamlessly repeat clips when they reach the end.</span>
+        </div>
+        <label class="switch">
+          <input id="default_loop" type="checkbox" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Facial Expressions</strong>
+          <span>Drive GTA VI native FaceEngine channels from VaM Face layers.</span>
+        </div>
+        <label class="switch">
+          <input id="default_facial" type="checkbox" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Cancel on Player Movement</strong>
+          <span>Smoothly blend out when you press WASD, move the left stick, jump, or enter a vehicle.</span>
+        </div>
+        <label class="switch">
+          <input id="default_cancel_on_move" type="checkbox" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <span id="status" class="status">Open the in-game menu via VIper Key Bindings (auto-assigned F5–F12).</span>
+    <div class="actions">
+      <button id="reset" class="btn-ghost" type="button">Reset Defaults</button>
+      <button id="save" class="btn-primary" type="button">Save Settings</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const DEFAULTS = {
+  default_target: "player",
+  default_speed: "1.0",
+  default_root_motion: "in_place",
+  blend_ms: "250",
+  default_loop: true,
+  default_facial: true,
+  default_cancel_on_move: true,
+};
+
+let lastParsed = { keys: {}, mod: {} };
+
+function applyForm(mod) {
+  const m = mod || {};
+  document.getElementById("default_target").value = m.default_target || DEFAULTS.default_target;
+  document.getElementById("default_speed").value = String(m.default_speed ?? DEFAULTS.default_speed);
+  document.getElementById("default_root_motion").value = m.default_root_motion || DEFAULTS.default_root_motion;
+  document.getElementById("blend_ms").value = String(m.blend_ms ?? DEFAULTS.blend_ms);
+  document.getElementById("default_loop").checked = m.default_loop !== undefined ? Boolean(m.default_loop) : DEFAULTS.default_loop;
+  document.getElementById("default_facial").checked = m.default_facial !== undefined ? Boolean(m.default_facial) : DEFAULTS.default_facial;
+  document.getElementById("default_cancel_on_move").checked = m.default_cancel_on_move !== undefined ? Boolean(m.default_cancel_on_move) : DEFAULTS.default_cancel_on_move;
+}
+
+function collectMod() {
+  const blend = Math.max(50, Math.min(1500, parseInt(document.getElementById("blend_ms").value, 10) || 250));
+  return {
+    ...(lastParsed.mod || {}),
+    default_target: document.getElementById("default_target").value,
+    default_speed: parseFloat(document.getElementById("default_speed").value) || 1.0,
+    default_root_motion: document.getElementById("default_root_motion").value,
+    blend_ms: blend,
+    default_loop: document.getElementById("default_loop").checked,
+    default_facial: document.getElementById("default_facial").checked,
+    default_cancel_on_move: document.getElementById("default_cancel_on_move").checked,
+  };
+}
+
+function setStatus(msg, ok) {
+  const el = document.getElementById("status");
+  el.textContent = msg;
+  el.className = ok ? "status ok" : "status";
+}
+
+document.getElementById("reset").addEventListener("click", () => {
+  applyForm(DEFAULTS);
+  setStatus("Defaults loaded. Click Save Settings to apply.", false);
+});
+
+document.getElementById("save").addEventListener("click", async () => {
+  const next = { ...lastParsed, mod: collectMod() };
+  lastParsed = next;
+  try {
+    if (window.viperMod && window.viperMod.saveParsed) {
+      await window.viperMod.saveParsed(next);
+      setStatus("Saved to mods/viper_vam_anim_player.toml!", true);
+    } else {
+      setStatus("Preview mode (open inside VIper Launcher to save).", false);
+    }
+  } catch (err) {
+    setStatus("Save failed: " + err, false);
+  }
+});
+
+(async () => {
+  applyForm(DEFAULTS);
+  if (window.viperMod) {
+    if (window.viperMod.onConfig) {
+      window.viperMod.onConfig((parsed) => {
+        if (parsed && typeof parsed === "object") {
+          lastParsed = parsed;
+          applyForm(parsed.mod);
+        }
+      });
+    }
+    if (window.viperMod.getParsed) {
+      try {
+        const parsed = await window.viperMod.getParsed();
+        if (parsed && typeof parsed === "object") {
+          lastParsed = parsed;
+          applyForm(parsed.mod);
+        }
+      } catch (_) {}
+    }
+  }
+})();
+</script>
+</body>
+</html>

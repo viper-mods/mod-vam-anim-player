@@ -1,0 +1,8 @@
+# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
+id = "vam-anim-player"
+dll = "viper_vam_anim_player.dll"
+ui = "viper_vam_anim_player.ui.html"
+name = "VaM Animation Player"
+description = "Plays Virt-A-Mate (VaM) AcidBubbles.Timeline dances and mocap animations (.var / .json) directly on GTA VI peds (both vanilla peds and VaM body packs) with zero .ycd/.zcd packing. Uses pre-expression RAGE9 crFrame injection (preserving native BM_*/MH_*/RB_*/SEC_* muscle, wrist-roll, and breast physics), live ped-adaptive analytical 2-bone arm/leg IK, 30-bone finger animation, FaceEngine facial expressions, smooth blend-in/out, movement auto-cancel, Nearest NPC support, and automatic .vama binary caching for instant reloads."
+license = "GPL-3.0-or-later"
+abi = 2

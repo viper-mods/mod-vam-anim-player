@@ -1,0 +1,1033 @@
+//! Live ped-adaptive full-body retargeter & analytical 2-bone IK solver (`#![no_std]` + `alloc`).
+//!
+//! Retargets sparse Virt-A-Mate `AcidBubbles.Timeline` controller tracks (11–15 IK controllers,
+//! 40 finger bend/spread tracks, and 16 canonical facial morph channels) onto GTA VI's live
+//! `crSkeletonData` hierarchy (`SKEL_ROOT`, `SKEL_Pelvis`, 6-bone `SKEL_Spine0..5`, 3-bone
+//! `SKEL_Neck0..2`, `SKEL_Head`, bilateral clavicles/arms/legs, and 30 finger phalanges).
+//!
+//! Outputs exact **local-space rotations (`BoneRotation`)** and **root/pelvis translation
+//! (`BoneTranslation`)** for pre-expression `crFrame` injection (`crExpressions::ProcessAll`),
+//! plus **world-space deltas** for the post-IK `crSkeleton_UpdateObjects` fallback.
+
+use core::f32::consts::PI;
+
+use crate::math3d::{
+    abs_f32, acos_f32, sqrt_f32, unity_pos_to_rage, unity_quat_to_rage, v_add,
+    v_cross, v_dot, v_is_finite, v_len, v_norm, v_scale, v_sub, Quat,
+};
+use crate::vam_parser::{
+    SampledVamFrame, VamCtrl, VamaClip, FACE_BROW_L, FACE_BROW_R, FACE_CHEEK_L, FACE_CHEEK_R,
+    FACE_FUNNEL, FACE_JAW_OPEN, FACE_JAW_SIDE, FACE_LID_L, FACE_LID_R, FACE_LIP_DOWN, FACE_LIP_UP,
+    FACE_PUCKER, FACE_SMILE_L, FACE_SMILE_R, FACE_SQUINT_L, FACE_SQUINT_R,
+};
+
+/// Exact 32-bit lowercase JOAAT hash matching GTA VI `1.0.2.1` bone IDs and track types.
+pub const fn joaat_lower(s: &str) -> u32 {
+    let bytes = s.as_bytes();
+    let mut h: u32 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let lb = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+        h = h.wrapping_add(lb as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+        i += 1;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+pub const NUM_CANON_BONES: usize = 58;
+pub const NUM_BODY_BONES: usize = 28; // 0..28 body, 28..58 fingers
+
+pub const B_ROOT: usize = 0;
+pub const B_PELVIS: usize = 1;
+pub const B_SPINE0: usize = 2;
+pub const B_SPINE1: usize = 3;
+pub const B_SPINE2: usize = 4;
+pub const B_SPINE3: usize = 5;
+pub const B_SPINE4: usize = 6;
+pub const B_SPINE5: usize = 7;
+pub const B_NECK0: usize = 8;
+pub const B_NECK1: usize = 9;
+pub const B_NECK2: usize = 10;
+pub const B_HEAD: usize = 11;
+pub const B_L_CLAVICLE: usize = 12;
+pub const B_L_UPPER_ARM: usize = 13;
+pub const B_L_FOREARM: usize = 14;
+pub const B_L_HAND: usize = 15;
+pub const B_R_CLAVICLE: usize = 16;
+pub const B_R_UPPER_ARM: usize = 17;
+pub const B_R_FOREARM: usize = 18;
+pub const B_R_HAND: usize = 19;
+pub const B_L_THIGH: usize = 20;
+pub const B_L_CALF: usize = 21;
+pub const B_L_FOOT: usize = 22;
+pub const B_L_TOE0: usize = 23;
+pub const B_R_THIGH: usize = 24;
+pub const B_R_CALF: usize = 25;
+pub const B_R_FOOT: usize = 26;
+pub const B_R_TOE0: usize = 27;
+pub const B_L_FINGER_BASE: usize = 28; // 15 bones: 00..02, 10..12, 20..22, 30..32, 40..42
+pub const B_R_FINGER_BASE: usize = 43; // 15 bones: 00..02, 10..12, 20..22, 30..32, 40..42
+
+/// Verified GTA VI `1.0.2.1` 32-bit lowercase JOAAT bone hashes for all 58 canonical bones.
+pub const CANON_BONE_HASHES: [u32; NUM_CANON_BONES] = [
+    joaat_lower("SKEL_ROOT"),        // 0
+    joaat_lower("SKEL_Pelvis"),      // 1
+    joaat_lower("SKEL_Spine0"),      // 2
+    joaat_lower("SKEL_Spine1"),      // 3
+    joaat_lower("SKEL_Spine2"),      // 4
+    joaat_lower("SKEL_Spine3"),      // 5
+    joaat_lower("SKEL_Spine4"),      // 6
+    joaat_lower("SKEL_Spine5"),      // 7
+    joaat_lower("SKEL_Neck0"),       // 8
+    joaat_lower("SKEL_Neck1"),       // 9
+    joaat_lower("SKEL_Neck2"),       // 10
+    joaat_lower("SKEL_Head"),        // 11
+    joaat_lower("SKEL_L_Clavicle"),  // 12
+    joaat_lower("SKEL_L_UpperArm"),  // 13
+    joaat_lower("SKEL_L_Forearm"),   // 14
+    joaat_lower("SKEL_L_Hand"),      // 15
+    joaat_lower("SKEL_R_Clavicle"),  // 16
+    joaat_lower("SKEL_R_UpperArm"),  // 17
+    joaat_lower("SKEL_R_Forearm"),   // 18
+    joaat_lower("SKEL_R_Hand"),      // 19
+    joaat_lower("SKEL_L_Thigh"),     // 20
+    joaat_lower("SKEL_L_Calf"),      // 21
+    joaat_lower("SKEL_L_Foot"),      // 22
+    joaat_lower("SKEL_L_Toe0"),      // 23
+    joaat_lower("SKEL_R_Thigh"),     // 24
+    joaat_lower("SKEL_R_Calf"),      // 25
+    joaat_lower("SKEL_R_Foot"),      // 26
+    joaat_lower("SKEL_R_Toe0"),      // 27
+    // Left fingers (thumb 0, index 1, middle 2, ring 3, pinky 4)
+    joaat_lower("SKEL_L_Finger00"), joaat_lower("SKEL_L_Finger01"), joaat_lower("SKEL_L_Finger02"),
+    joaat_lower("SKEL_L_Finger10"), joaat_lower("SKEL_L_Finger11"), joaat_lower("SKEL_L_Finger12"),
+    joaat_lower("SKEL_L_Finger20"), joaat_lower("SKEL_L_Finger21"), joaat_lower("SKEL_L_Finger22"),
+    joaat_lower("SKEL_L_Finger30"), joaat_lower("SKEL_L_Finger31"), joaat_lower("SKEL_L_Finger32"),
+    joaat_lower("SKEL_L_Finger40"), joaat_lower("SKEL_L_Finger41"), joaat_lower("SKEL_L_Finger42"),
+    // Right fingers
+    joaat_lower("SKEL_R_Finger00"), joaat_lower("SKEL_R_Finger01"), joaat_lower("SKEL_R_Finger02"),
+    joaat_lower("SKEL_R_Finger10"), joaat_lower("SKEL_R_Finger11"), joaat_lower("SKEL_R_Finger12"),
+    joaat_lower("SKEL_R_Finger20"), joaat_lower("SKEL_R_Finger21"), joaat_lower("SKEL_R_Finger22"),
+    joaat_lower("SKEL_R_Finger30"), joaat_lower("SKEL_R_Finger31"), joaat_lower("SKEL_R_Finger32"),
+    joaat_lower("SKEL_R_Finger40"), joaat_lower("SKEL_R_Finger41"), joaat_lower("SKEL_R_Finger42"),
+];
+
+/// Topological parent index for each canonical bone (matching GTA VI RAGE 9's real hierarchy,
+/// notably `SKEL_Spine0` parent = `SKEL_ROOT` (`0`), NOT `SKEL_Pelvis` (`1`)!).
+pub const CANON_PARENT: [Option<usize>; NUM_CANON_BONES] = [
+    None,                  // 0  ROOT
+    Some(B_ROOT),          // 1  Pelvis
+    Some(B_ROOT),          // 2  Spine0 (sibling of Pelvis under ROOT in RAGE 9!)
+    Some(B_SPINE0),        // 3  Spine1
+    Some(B_SPINE1),        // 4  Spine2
+    Some(B_SPINE2),        // 5  Spine3
+    Some(B_SPINE3),        // 6  Spine4
+    Some(B_SPINE4),        // 7  Spine5
+    Some(B_SPINE5),        // 8  Neck0
+    Some(B_NECK0),         // 9  Neck1
+    Some(B_NECK1),         // 10 Neck2
+    Some(B_NECK2),         // 11 Head
+    Some(B_SPINE5),        // 12 L_Clavicle
+    Some(B_L_CLAVICLE),    // 13 L_UpperArm
+    Some(B_L_UPPER_ARM),   // 14 L_Forearm
+    Some(B_L_FOREARM),     // 15 L_Hand
+    Some(B_SPINE5),        // 16 R_Clavicle
+    Some(B_R_CLAVICLE),    // 17 R_UpperArm
+    Some(B_R_UPPER_ARM),   // 18 R_Forearm
+    Some(B_R_FOREARM),     // 19 R_Hand
+    Some(B_PELVIS),        // 20 L_Thigh
+    Some(B_L_THIGH),       // 21 L_Calf
+    Some(B_L_CALF),        // 22 L_Foot
+    Some(B_L_FOOT),        // 23 L_Toe0
+    Some(B_PELVIS),        // 24 R_Thigh
+    Some(B_R_THIGH),       // 25 R_Calf
+    Some(B_R_CALF),        // 26 R_Foot
+    Some(B_R_FOOT),        // 27 R_Toe0
+    // Left fingers (28..43)
+    Some(B_L_HAND), Some(28), Some(29),
+    Some(B_L_HAND), Some(31), Some(32),
+    Some(B_L_HAND), Some(34), Some(35),
+    Some(B_L_HAND), Some(37), Some(38),
+    Some(B_L_HAND), Some(40), Some(41),
+    // Right fingers (43..58)
+    Some(B_R_HAND), Some(43), Some(44),
+    Some(B_R_HAND), Some(46), Some(47),
+    Some(B_R_HAND), Some(49), Some(50),
+    Some(B_R_HAND), Some(52), Some(53),
+    Some(B_R_HAND), Some(55), Some(56),
+];
+
+/// Reference DAZ Genesis 2 Female segment dimensions (empirically measured from CuddleMocap scenes).
+const VAM_REF_HIP_Z: f32 = 1.05;
+const VAM_REF_ARM_LEN: f32 = 0.525; // upper arm ~0.295 + forearm ~0.230
+const VAM_REF_LEG_LEN: f32 = 0.960; // thigh ~0.465 + calf ~0.495
+
+/// Root motion playback mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootMotionMode {
+    /// Keep ped anchored horizontally (strips XY stage travel, retains vertical Z bounce/crouch).
+    InPlace,
+    /// Apply full VaM stage-relative horizontal + vertical root displacement.
+    Full,
+}
+
+/// Bind-pose geometry snapshot of a target GTA VI ped (measured live from `crSkeletonData`,
+/// un-rotated by `inv(bind_root_rot)` into live `+X` Right, `+Y` Forward, `+Z` Up space).
+#[derive(Clone, Copy, Debug)]
+pub struct PedBindRig {
+    pub present: [bool; NUM_CANON_BONES],
+    /// Bind object-space positions (meters, live character Z-up, foot sole near `z = 0`).
+    pub bind_pos: [[f32; 3]; NUM_CANON_BONES],
+    /// Bind object-space orientations (un-rotated so `SKEL_ROOT` = identity).
+    pub bind_rot: [Quat; NUM_CANON_BONES],
+    /// Exact bind-local rotations (`inv(bind_rot[parent]) * bind_rot[b]`).
+    pub bind_local_rot: [Quat; NUM_CANON_BONES],
+    /// Measured segment lengths for ped-adaptive IK scaling.
+    pub hip_z: f32,
+    pub ankle_z: f32,
+    pub l_upper_arm: f32,
+    pub l_forearm: f32,
+    pub r_upper_arm: f32,
+    pub r_forearm: f32,
+    pub l_thigh: f32,
+    pub l_calf: f32,
+    pub r_thigh: f32,
+    pub r_calf: f32,
+}
+
+impl PedBindRig {
+    /// Standard GTA VI humanoid bind rig (matches Lucia / Jason `vi_skeleton` proportions)
+    /// used as fallback and for offline unit tests.
+    pub fn default_humanoid() -> Self {
+        let mut rig = Self {
+            present: [true; NUM_CANON_BONES],
+            bind_pos: [[0.0; 3]; NUM_CANON_BONES],
+            bind_rot: [Quat::IDENTITY; NUM_CANON_BONES],
+            bind_local_rot: [Quat::IDENTITY; NUM_CANON_BONES],
+            hip_z: 0.96,
+            ankle_z: 0.08,
+            l_upper_arm: 0.29,
+            l_forearm: 0.25,
+            r_upper_arm: 0.29,
+            r_forearm: 0.25,
+            l_thigh: 0.44,
+            l_calf: 0.43,
+            r_thigh: 0.44,
+            r_calf: 0.43,
+        };
+        rig.bind_pos[B_ROOT] = [0.0, 0.0, 0.0];
+        rig.bind_pos[B_PELVIS] = [0.0, 0.0, 0.96];
+        rig.bind_pos[B_SPINE0] = [0.0, 0.0, 1.00];
+        rig.bind_pos[B_SPINE1] = [0.0, 0.0, 1.08];
+        rig.bind_pos[B_SPINE2] = [0.0, 0.0, 1.16];
+        rig.bind_pos[B_SPINE3] = [0.0, 0.0, 1.24];
+        rig.bind_pos[B_SPINE4] = [0.0, 0.0, 1.32];
+        rig.bind_pos[B_SPINE5] = [0.0, 0.0, 1.40];
+        rig.bind_pos[B_NECK0] = [0.0, 0.0, 1.46];
+        rig.bind_pos[B_NECK1] = [0.0, 0.0, 1.51];
+        rig.bind_pos[B_NECK2] = [0.0, 0.0, 1.56];
+        rig.bind_pos[B_HEAD] = [0.0, 0.0, 1.62];
+
+        // A-pose arms (~45 deg down from horizontal)
+        rig.bind_pos[B_L_CLAVICLE] = [-0.05, 0.0, 1.40];
+        rig.bind_pos[B_L_UPPER_ARM] = [-0.17, 0.0, 1.39];
+        rig.bind_pos[B_L_FOREARM] = [-0.37, 0.0, 1.18];
+        rig.bind_pos[B_L_HAND] = [-0.55, 0.0, 1.00];
+
+        rig.bind_pos[B_R_CLAVICLE] = [0.05, 0.0, 1.40];
+        rig.bind_pos[B_R_UPPER_ARM] = [0.17, 0.0, 1.39];
+        rig.bind_pos[B_R_FOREARM] = [0.37, 0.0, 1.18];
+        rig.bind_pos[B_R_HAND] = [0.55, 0.0, 1.00];
+
+        // Standing legs
+        rig.bind_pos[B_L_THIGH] = [-0.095, 0.0, 0.94];
+        rig.bind_pos[B_L_CALF] = [-0.095, 0.0, 0.50];
+        rig.bind_pos[B_L_FOOT] = [-0.095, 0.0, 0.08];
+        rig.bind_pos[B_L_TOE0] = [-0.095, 0.14, 0.02];
+
+        rig.bind_pos[B_R_THIGH] = [0.095, 0.0, 0.94];
+        rig.bind_pos[B_R_CALF] = [0.095, 0.0, 0.50];
+        rig.bind_pos[B_R_FOOT] = [0.095, 0.0, 0.08];
+        rig.bind_pos[B_R_TOE0] = [0.095, 0.14, 0.02];
+
+        rig.recompute_metrics();
+        rig
+    }
+
+    /// Recomputes limb lengths and bind-local rotations from `bind_pos` & `bind_rot`.
+    pub fn recompute_metrics(&mut self) {
+        let seg = |a: usize, b: usize, fallback: f32| -> f32 {
+            if self.present[a] && self.present[b] {
+                let d = v_len(v_sub(self.bind_pos[b], self.bind_pos[a]));
+                if d.is_finite() && d > 0.08 && d < 0.90 {
+                    return d;
+                }
+            }
+            fallback
+        };
+        let min_ankle = if self.present[B_L_FOOT] && self.present[B_R_FOOT] {
+            self.bind_pos[B_L_FOOT][2].min(self.bind_pos[B_R_FOOT][2])
+        } else {
+            0.08
+        };
+        self.ankle_z = if min_ankle.is_finite() { min_ankle.clamp(0.02, 0.20) } else { 0.08 };
+        let hip_raw = if self.present[B_PELVIS] {
+            self.bind_pos[B_PELVIS][2] - self.bind_pos[B_ROOT][2]
+        } else {
+            0.96
+        };
+        self.hip_z = if hip_raw.is_finite() && hip_raw > 0.45 && hip_raw < 1.50 {
+            hip_raw
+        } else {
+            0.96
+        };
+        self.l_upper_arm = seg(B_L_UPPER_ARM, B_L_FOREARM, 0.29);
+        self.l_forearm = seg(B_L_FOREARM, B_L_HAND, 0.25);
+        self.r_upper_arm = seg(B_R_UPPER_ARM, B_R_FOREARM, 0.29);
+        self.r_forearm = seg(B_R_FOREARM, B_R_HAND, 0.25);
+        self.l_thigh = seg(B_L_THIGH, B_L_CALF, 0.44);
+        self.l_calf = seg(B_L_CALF, B_L_FOOT, 0.43);
+        self.r_thigh = seg(B_R_THIGH, B_R_CALF, 0.44);
+        self.r_calf = seg(B_R_CALF, B_R_FOOT, 0.43);
+
+        for b in 0..NUM_CANON_BONES {
+            self.bind_local_rot[b] = match CANON_PARENT[b] {
+                Some(p) => self.bind_rot[p].conj().mul(self.bind_rot[b]),
+                None => self.bind_rot[b],
+            };
+        }
+    }
+
+    #[inline]
+    fn bind_dir(&self, a: usize, b: usize, fallback: [f32; 3]) -> [f32; 3] {
+        if self.present[a] && self.present[b] {
+            if let Some(u) = v_norm(v_sub(self.bind_pos[b], self.bind_pos[a])) {
+                return u;
+            }
+        }
+        fallback
+    }
+}
+
+/// Verified GTA VI `FacialTranslation` channel outputs (21 channels driven from VaM `Face` layer).
+pub const NUM_RAGE_FACE_OUTPUTS: usize = 21;
+
+/// `(joaat_id, is_pair, channel_value_x, channel_value_y)` ready for `crFrame` write.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RageFaceWrite {
+    #[allow(dead_code)]
+    pub id: u32,
+    pub is_pair: bool,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Solved single-frame pose ready to publish into `rage_anim`'s lock-free ring buffer.
+#[derive(Clone, Copy, Debug)]
+pub struct SolvedPose {
+    /// Bitmask of valid bones (`bit b` for `0..58`, stored as `u64`).
+    pub bone_mask: u64,
+    /// Exact RAGE 9 local bone rotations (`BoneRotation` track in `crFrame`).
+    pub local_rot: [Quat; NUM_CANON_BONES],
+    /// Character-space world rotation deltas (`target_obj = world_delta[b] * bind_rot[b]`),
+    /// used by the `crSkeleton_UpdateObjects` fallback and diagnostics.
+    pub world_delta: [Quat; NUM_CANON_BONES],
+    /// Root / pelvis translation delta in RAGE 9 character Z-up meters.
+    pub root_delta: [f32; 3],
+    /// Whether `face_writes` should be applied to `FacialTranslation` + switches.
+    pub face_active: bool,
+    pub face_writes: [RageFaceWrite; NUM_RAGE_FACE_OUTPUTS],
+}
+
+impl Default for SolvedPose {
+    fn default() -> Self {
+        Self {
+            bone_mask: 0,
+            local_rot: [Quat::IDENTITY; NUM_CANON_BONES],
+            world_delta: [Quat::IDENTITY; NUM_CANON_BONES],
+            root_delta: [0.0; 3],
+            face_active: false,
+            face_writes: [RageFaceWrite::default(); NUM_RAGE_FACE_OUTPUTS],
+        }
+    }
+}
+
+/// Analytical Law-of-Cosines 2-bone IK solver with soft-reach compression (`0.985 * (l1 + l2)`).
+///
+/// Returns `(mid_joint_pos, clamped_end_pos, plane_normal)` — guaranteed finite, zero NaNs,
+/// zero hyperextension popping even when a VaM target exceeds the ped's reach.
+pub fn solve_two_bone_ik(
+    p0: [f32; 3],
+    pt: [f32; 3],
+    pole_hint: [f32; 3],
+    l1: f32,
+    l2: f32,
+) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let l1 = l1.max(0.05);
+    let l2 = l2.max(0.05);
+    let raw_vec = v_sub(pt, p0);
+    let raw_dist = v_len(raw_vec);
+    let max_reach = 0.985 * (l1 + l2);
+    let min_reach = (abs_f32(l1 - l2) + 0.02).min(max_reach * 0.5);
+
+    let dir = v_norm(raw_vec).unwrap_or([0.0, 0.0, -1.0]);
+    // Smooth soft-reach saturation above 93% extension so elbows/knees never snap straight.
+    let soft_start = 0.93 * (l1 + l2);
+    let d = if raw_dist <= min_reach {
+        min_reach
+    } else if raw_dist > soft_start {
+        let excess = raw_dist - soft_start;
+        let span = max_reach - soft_start;
+        soft_start + span * (excess / (excess + span))
+    } else {
+        raw_dist
+    };
+
+    let p_end = v_add(p0, v_scale(dir, d));
+
+    // Law of cosines for angle at p0 between `dir` and upper segment `l1`.
+    let cos_a = ((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d)).clamp(-0.9995, 0.9995);
+    let sin_a = sqrt_f32((1.0 - cos_a * cos_a).max(0.0));
+
+    // Project pole hint orthogonal to `dir`.
+    let pole_raw = v_sub(pole_hint, p0);
+    let pole_proj = v_sub(pole_raw, v_scale(dir, v_dot(pole_raw, dir)));
+    let bend_dir = v_norm(pole_proj).unwrap_or_else(|| {
+        let fallback = if abs_f32(dir[1]) < 0.85 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+        v_norm(v_cross(dir, fallback)).unwrap_or([1.0, 0.0, 0.0])
+    });
+
+    let p_mid = v_add(p0, v_add(v_scale(dir, l1 * cos_a), v_scale(bend_dir, l1 * sin_a)));
+    let plane_normal = v_norm(v_cross(dir, bend_dir)).unwrap_or([1.0, 0.0, 0.0]);
+    (p_mid, p_end, plane_normal)
+}
+
+/// Computes a twist-stabilized world-delta quaternion aligning segment `bind_dir` onto `target_dir`
+/// while aligning a bind reference normal `bind_ref` toward `target_ref` around `target_dir`.
+fn align_segment_with_ref(
+    bind_dir: [f32; 3],
+    target_dir: [f32; 3],
+    bind_ref: [f32; 3],
+    target_ref: [f32; 3],
+    twist_weight: f32,
+) -> Quat {
+    let q_swing = Quat::shortest_arc(bind_dir, target_dir);
+    if twist_weight <= 1e-3 {
+        return q_swing;
+    }
+    let Some(t_dir) = v_norm(target_dir) else {
+        return q_swing;
+    };
+    let cur_ref_raw = q_swing.rotate(bind_ref);
+    let cur_ref = v_sub(cur_ref_raw, v_scale(t_dir, v_dot(cur_ref_raw, t_dir)));
+    let dst_ref = v_sub(target_ref, v_scale(t_dir, v_dot(target_ref, t_dir)));
+    let (Some(cr), Some(dr)) = (v_norm(cur_ref), v_norm(dst_ref)) else {
+        return q_swing;
+    };
+    let dot = v_dot(cr, dr).clamp(-1.0, 1.0);
+    let cross = v_cross(cr, dr);
+    let sin_sign = v_dot(cross, t_dir);
+    let angle = acos_f32(dot) * if sin_sign < 0.0 { -1.0 } else { 1.0 };
+    // Clamp twist correction to prevent 180-deg flip pops near singular poses.
+    let twist_rad = (angle * twist_weight).clamp(-1.2, 1.2);
+    let q_twist = Quat::from_axis_angle(t_dir, twist_rad);
+    q_twist.mul(q_swing)
+}
+
+/// Rest-pose orientation of VaM `lFootControl` / `rFootControl` in RAGE 9 Z-up
+/// (empirically measured ~72 deg forward pitch along the DAZ G2F ankle controller).
+#[inline]
+fn vam_rest_foot_quat() -> Quat {
+    Quat::from_axis_angle([1.0, 0.0, 0.0], -1.25)
+}
+
+/// Rest-pose orientation of VaM `lHandControl` / `rHandControl` relative to GTA VI A-pose hands:
+/// GTA VI's bind hands hang ~45 deg downward from horizontal, whereas DAZ G2F T-pose hands are horizontal.
+#[inline]
+fn vam_rest_hand_quat(is_left: bool) -> Quat {
+    let roll = if is_left { -0.785 } else { 0.785 }; // +/- 45 deg around +Y forward
+    Quat::from_axis_angle([0.0, 1.0, 0.0], roll)
+}
+
+/// Maps the 16 canonical VaM facial channels onto GTA VI's 21 verified `FacialTranslation` IDs.
+fn build_face_writes(face: &[f32; 16]) -> [RageFaceWrite; NUM_RAGE_FACE_OUTPUTS] {
+    let jaw_open = face[FACE_JAW_OPEN].clamp(0.0, 1.0);
+    let jaw_side = face[FACE_JAW_SIDE].clamp(-0.6, 0.6);
+    // In GTA VI FaceEngine: jaw.y < 0 opens the mouth (`-0.67..1.00`); lid < 0 shuts eyelids (`-1..1`).
+    let lid_l = -(face[FACE_LID_L].clamp(0.0, 1.0));
+    let lid_r = -(face[FACE_LID_R].clamp(0.0, 1.0));
+    let squint_l = face[FACE_SQUINT_L].clamp(0.0, 1.0);
+    let squint_r = face[FACE_SQUINT_R].clamp(0.0, 1.0);
+    let brow_l = face[FACE_BROW_L].clamp(-1.0, 1.0);
+    let brow_r = face[FACE_BROW_R].clamp(-1.0, 1.0);
+    let cheek_l = face[FACE_CHEEK_L].clamp(0.0, 1.0);
+    let cheek_r = face[FACE_CHEEK_R].clamp(0.0, 1.0);
+    let smile_l = face[FACE_SMILE_L].clamp(0.0, 0.94);
+    let smile_r = face[FACE_SMILE_R].clamp(0.0, 0.86);
+    let funnel = face[FACE_FUNNEL].clamp(0.0, 0.93);
+    let pucker = face[FACE_PUCKER].clamp(0.0, 1.0);
+    let lip_up = face[FACE_LIP_UP].clamp(0.0, 0.99);
+    let lip_dn = face[FACE_LIP_DOWN].clamp(0.0, 0.90);
+
+    let one = |id: u32, v: f32| RageFaceWrite { id, is_pair: false, x: v, y: 0.0 };
+    [
+        RageFaceWrite { id: 0xFFA7_2C3E, is_pair: true, x: jaw_side, y: -jaw_open * 0.65 }, // jaw
+        one(0x3CAA_0E93, lid_l),    // lid.a
+        one(0xA2DB_6D0A, lid_r),    // lid.b
+        one(0x91D2_9CB2, squint_l), // squint.a
+        one(0x9DEF_BF9B, squint_r), // squint.b
+        one(0x0F6B_4EC1, brow_l),   // brow.a
+        one(0x5992_383A, brow_r),   // brow.b
+        one(0xD280_E051, cheek_l),  // cheek.a
+        one(0xD94D_3CAD, cheek_r),  // cheek.b
+        one(0x922D_157A, smile_l),  // smile.a
+        one(0xDAA5_FD3F, smile_r),  // smile.b
+        one(0xEC20_33EF, funnel),   // funnel.1
+        one(0x8004_659D, funnel),   // funnel.2
+        one(0xC560_CD5A, funnel),   // funnel.3
+        one(0x3CCC_960B, funnel),   // funnel.4
+        one(0xEA1A_CBAF, pucker),   // pucker.1
+        one(0xC20A_6996, pucker),   // pucker.2
+        one(0xBC11_FCBE, pucker),   // pucker.3
+        one(0x19D6_49D2, pucker),   // pucker.4
+        one(0x69C8_6D97, lip_up),   // lipup.a
+        one(0x3F1E_068A, lip_dn),   // lipdown.a
+    ]
+}
+
+/// Solves a full-body GTA VI pose (`SolvedPose`) from a sampled VaM Timeline frame.
+pub fn solve_vam_frame(
+    clip: &VamaClip,
+    frame: &SampledVamFrame,
+    rig: &PedBindRig,
+    root_motion: RootMotionMode,
+    enable_facial: bool,
+) -> SolvedPose {
+    let mut out = SolvedPose::default();
+
+    // Un-yaw rotation aligning frame-0 VaM facing direction onto GTA VI +Y forward.
+    let q_unyaw = Quat::from_rot_z(-clip.anchor_yaw_rad);
+    let scale_z = (rig.hip_z / VAM_REF_HIP_Z).clamp(0.70, 1.35);
+
+    // Helper: convert a VaM controller into anchored RAGE 9 Z-up coordinates.
+    let ctrl_r = |c: VamCtrl| -> Option<([f32; 3], Quat)> {
+        let sc = frame.ctrls[c as usize];
+        if !sc.present || !v_is_finite(sc.pos_u) || !sc.rot_u.is_finite() {
+            return None;
+        }
+        let p_raw = unity_pos_to_rage(sc.pos_u);
+        // Strip frame-0 horizontal offset and rotate by -anchor_yaw; rebase floor height.
+        let p_rel = [
+            p_raw[0] - clip.anchor_hip_r[0],
+            p_raw[1] - clip.anchor_hip_r[1],
+            (p_raw[2] - clip.min_foot_z) * scale_z + rig.ankle_z,
+        ];
+        let p_rot = q_unyaw.rotate([p_rel[0], p_rel[1], 0.0]);
+        let pos = [p_rot[0], p_rot[1], p_rel[2]];
+        let rot = q_unyaw.mul(unity_quat_to_rage(sc.rot_u.to_array()));
+        Some((pos, rot))
+    };
+
+    // 1. Root & Pelvis
+    let (hip_pos, hip_rot) = ctrl_r(VamCtrl::Hip)
+        .or_else(|| ctrl_r(VamCtrl::Pelvis))
+        .unwrap_or(([0.0, 0.0, rig.hip_z], Quat::IDENTITY));
+
+    // In-place strips ongoing XY travel so the ped dances on the spot; Full preserves travel.
+    let root_xy = match root_motion {
+        RootMotionMode::InPlace => [0.0, 0.0],
+        RootMotionMode::Full => [hip_pos[0], hip_pos[1]],
+    };
+    let shift_xy = [hip_pos[0] - root_xy[0], hip_pos[1] - root_xy[1]];
+    let adj = |p: [f32; 3]| -> [f32; 3] { [p[0] - shift_xy[0], p[1] - shift_xy[1], p[2]] };
+
+    // Clamp pelvis Z so feet/pelvis never tunnel below asphalt (`z >= 0.12 m`).
+    let hip_z_clamped = hip_pos[2].clamp(0.18, rig.hip_z * 1.45);
+    out.root_delta = [root_xy[0], root_xy[1], hip_z_clamped - rig.hip_z];
+
+    let mut wd = [Quat::IDENTITY; NUM_CANON_BONES];
+    let mut mask = 0u64;
+    macro_rules! set_bone {
+        ($b:expr, $delta:expr) => {{
+            let b: usize = $b;
+            let d: Quat = $delta;
+            if rig.present[b] && d.is_finite() {
+                wd[b] = d.normalized();
+                mask |= 1u64 << b;
+            }
+        }};
+    }
+
+    set_bone!(B_ROOT, Quat::IDENTITY);
+    set_bone!(B_PELVIS, hip_rot);
+
+    // 2. Smooth 6-bone Spine (`SKEL_Spine0..SKEL_Spine5`)
+    let chest_ctrl = ctrl_r(VamCtrl::Chest);
+    let delta_chest = if let Some((c_pos, c_rot)) = chest_ctrl {
+        // Blend chest orientation with positional hip->chest lean correction (handles clips
+        // where hip->chest shifts laterally/forward more than chestControl rotates).
+        let spine_vec = v_sub(c_pos, hip_pos);
+        let lean_q = if let Some(u) = v_norm(spine_vec) {
+            let expected = c_rot.rotate([0.0, 0.0, 1.0]);
+            Quat::slerp(Quat::IDENTITY, Quat::shortest_arc(expected, u), 0.35)
+        } else {
+            Quat::IDENTITY
+        };
+        lean_q.mul(c_rot)
+    } else {
+        hip_rot
+    };
+
+    // Distribute hip -> chest delta smoothly across SKEL_Spine0..5.
+    const SPINE_CUM_WEIGHTS: [f32; 6] = [0.10, 0.26, 0.46, 0.68, 0.86, 1.00];
+    for (i, &w) in SPINE_CUM_WEIGHTS.iter().enumerate() {
+        set_bone!(B_SPINE0 + i, Quat::slerp(hip_rot, delta_chest, w));
+    }
+
+    // 3. 3-bone Neck + Head (`SKEL_Neck0..2`, `SKEL_Head`)
+    let delta_head = ctrl_r(VamCtrl::Head)
+        .map(|(_, r)| r)
+        .unwrap_or(delta_chest);
+    set_bone!(B_NECK0, Quat::slerp(delta_chest, delta_head, 0.14));
+    set_bone!(B_NECK1, Quat::slerp(delta_chest, delta_head, 0.28));
+    set_bone!(B_NECK2, Quat::slerp(delta_chest, delta_head, 0.42));
+    set_bone!(B_HEAD, delta_head);
+
+    // Helper: compute live FK position of a body bone using solved `wd` so limb roots sit at the
+    // exact posed shoulder/hip socket (zero detachment!).
+    let mut posed_pos = [[0.0f32; 3]; NUM_BODY_BONES];
+    posed_pos[B_ROOT] = v_add(rig.bind_pos[B_ROOT], out.root_delta);
+    for b in 1..NUM_BODY_BONES {
+        if let Some(p) = CANON_PARENT[b] {
+            let bind_off = v_sub(rig.bind_pos[b], rig.bind_pos[p]);
+            posed_pos[b] = v_add(posed_pos[p], wd[p].rotate(bind_off));
+        }
+    }
+
+    // 4. Bilateral Arms (Clavicle reach-assist + Law-of-Cosines 2-bone IK + Hand orientation)
+    let chest_origin = posed_pos[B_SPINE5];
+    let vam_chest_pos = chest_ctrl
+        .map(|(p, _)| adj(p))
+        .unwrap_or([root_xy[0], root_xy[1], hip_z_clamped + 0.21 * scale_z]);
+
+    for is_left in [true, false] {
+        let (b_clav, b_uarm, b_farm, b_hand) = if is_left {
+            (B_L_CLAVICLE, B_L_UPPER_ARM, B_L_FOREARM, B_L_HAND)
+        } else {
+            (B_R_CLAVICLE, B_R_UPPER_ARM, B_R_FOREARM, B_R_HAND)
+        };
+        let (c_hand, c_elbow, c_arm) = if is_left {
+            (VamCtrl::LHand, VamCtrl::LElbow, VamCtrl::LArm)
+        } else {
+            (VamCtrl::RHand, VamCtrl::RElbow, VamCtrl::RArm)
+        };
+        let (l1, l2) = if is_left {
+            (rig.l_upper_arm, rig.l_forearm)
+        } else {
+            (rig.r_upper_arm, rig.r_forearm)
+        };
+        let side_sign = if is_left { -1.0f32 } else { 1.0f32 };
+
+        if let Some((hand_pos_raw, hand_rot_raw)) = ctrl_r(c_hand) {
+            let arm_scale = ((l1 + l2) / VAM_REF_ARM_LEN).clamp(0.75, 1.35);
+            let hand_rel_chest = v_sub(adj(hand_pos_raw), vam_chest_pos);
+            let hand_target = v_add(chest_origin, v_scale(hand_rel_chest, arm_scale));
+
+            // Clavicle reach assist (20% elevation/protraction toward hand target or explicit ArmCtrl).
+            let clav_origin = posed_pos[b_clav];
+            let bind_clav_dir = rig.bind_dir(b_clav, b_uarm, [side_sign, 0.0, 0.0]);
+            let base_clav_dir = delta_chest.rotate(bind_clav_dir);
+            let clav_aim_target = if let Some((arm_p, _)) = ctrl_r(c_arm) {
+                v_add(chest_origin, v_scale(v_sub(adj(arm_p), vam_chest_pos), arm_scale))
+            } else {
+                hand_target
+            };
+            let clav_goal_dir = v_norm(v_sub(clav_aim_target, clav_origin)).unwrap_or(base_clav_dir);
+            let clav_assist = Quat::shortest_arc(base_clav_dir, clav_goal_dir)
+                .clamp_angle(0.32); // max ~18 deg clavicle shrug/protraction
+            let delta_clav = Quat::slerp(Quat::IDENTITY, clav_assist, 0.30).mul(delta_chest);
+            set_bone!(b_clav, delta_clav);
+
+            // Recompute live shoulder position after clavicle shift.
+            let shoulder_pos = v_add(
+                clav_origin,
+                delta_clav.rotate(v_sub(rig.bind_pos[b_uarm], rig.bind_pos[b_clav])),
+            );
+            posed_pos[b_uarm] = shoulder_pos;
+
+            // Pole vector: explicit l/rElbowControl if present, else anatomical outward-back-down pole.
+            let pole_hint = if let Some((ep, _)) = ctrl_r(c_elbow) {
+                v_add(chest_origin, v_scale(v_sub(adj(ep), vam_chest_pos), arm_scale))
+            } else {
+                let back = delta_chest.rotate([0.0, -0.55, 0.0]);
+                let out_side = delta_chest.rotate([side_sign * 0.65, 0.0, 0.0]);
+                let down = delta_chest.rotate([0.0, 0.0, -0.50]);
+                v_add(shoulder_pos, v_add(back, v_add(out_side, down)))
+            };
+
+            let (elbow_pos, hand_solved, plane_n) =
+                solve_two_bone_ik(shoulder_pos, hand_target, pole_hint, l1, l2);
+            posed_pos[b_farm] = elbow_pos;
+            posed_pos[b_hand] = hand_solved;
+
+            let bind_uarm_dir = rig.bind_dir(b_uarm, b_farm, [side_sign * 0.707, 0.0, -0.707]);
+            let bind_farm_dir = rig.bind_dir(b_farm, b_hand, [side_sign * 0.707, 0.0, -0.707]);
+            let target_uarm_dir = v_sub(elbow_pos, shoulder_pos);
+            let target_farm_dir = v_sub(hand_solved, elbow_pos);
+
+            // Twist reference: align arm bind forward (+Y) consistently with IK bend plane.
+            let ref_normal = if is_left { plane_n } else { v_scale(plane_n, -1.0) };
+            let delta_uarm = align_segment_with_ref(
+                bind_uarm_dir,
+                target_uarm_dir,
+                [0.0, 0.0, 1.0],
+                ref_normal,
+                0.35,
+            );
+            let delta_farm = align_segment_with_ref(
+                bind_farm_dir,
+                target_farm_dir,
+                [0.0, 0.0, 1.0],
+                ref_normal,
+                0.45,
+            );
+            set_bone!(b_uarm, delta_uarm);
+            set_bone!(b_farm, delta_farm);
+
+            // Hand orientation: VaM hand controller neutralized by G2F->A-pose rest offset,
+            // softly clamped within anatomical wrist range (+/- 80 deg) relative to forearm.
+            let raw_hand_delta = hand_rot_raw.mul(vam_rest_hand_quat(is_left).conj());
+            let wrist_rel = delta_farm.conj().mul(raw_hand_delta).clamp_angle(1.40);
+            set_bone!(b_hand, delta_farm.mul(wrist_rel));
+        } else {
+            // Unanimated arm follows chest naturally.
+            set_bone!(b_clav, delta_chest);
+            set_bone!(b_uarm, delta_chest);
+            set_bone!(b_farm, delta_chest);
+            set_bone!(b_hand, delta_chest);
+        }
+    }
+
+    // 5. Bilateral Legs (Law-of-Cosines 2-bone IK + Knee Pole + Ground Floor Clamp + Foot)
+    for is_left in [true, false] {
+        let (b_thigh, b_calf, b_foot, b_toe) = if is_left {
+            (B_L_THIGH, B_L_CALF, B_L_FOOT, B_L_TOE0)
+        } else {
+            (B_R_THIGH, B_R_CALF, B_R_FOOT, B_R_TOE0)
+        };
+        let (c_foot, c_knee) = if is_left {
+            (VamCtrl::LFoot, VamCtrl::LKnee)
+        } else {
+            (VamCtrl::RFoot, VamCtrl::RKnee)
+        };
+        let (l1, l2) = if is_left {
+            (rig.l_thigh, rig.l_calf)
+        } else {
+            (rig.r_thigh, rig.r_calf)
+        };
+        let hip_socket = posed_pos[b_thigh];
+
+        if let Some((foot_pos_raw, foot_rot_raw)) = ctrl_r(c_foot) {
+            let leg_scale = ((l1 + l2) / VAM_REF_LEG_LEN).clamp(0.75, 1.35);
+            let foot_adj = adj(foot_pos_raw);
+            // Scale XY relative to pelvis so stride width matches ped leg length; floor-clamp Z.
+            let foot_rel_hip = v_sub(foot_adj, [root_xy[0], root_xy[1], hip_z_clamped]);
+            let mut foot_target = [
+                root_xy[0] + foot_rel_hip[0] * leg_scale,
+                root_xy[1] + foot_rel_hip[1] * leg_scale,
+                (foot_adj[2]).max(rig.ankle_z),
+            ];
+            if !v_is_finite(foot_target) {
+                foot_target = [hip_socket[0], hip_socket[1], rig.ankle_z];
+            }
+
+            let pole_hint = if let Some((kp, _)) = ctrl_r(c_knee) {
+                let kp_adj = adj(kp);
+                let k_rel = v_sub(kp_adj, [root_xy[0], root_xy[1], hip_z_clamped]);
+                [
+                    root_xy[0] + k_rel[0] * leg_scale,
+                    root_xy[1] + k_rel[1] * leg_scale,
+                    kp_adj[2].max(rig.ankle_z + 0.05),
+                ]
+            } else {
+                // Anatomical knee-forward pole (+Y of pelvis).
+                v_add(hip_socket, hip_rot.rotate([0.0, 0.50, -0.35]))
+            };
+
+            let (knee_pos, foot_solved, plane_n) =
+                solve_two_bone_ik(hip_socket, foot_target, pole_hint, l1, l2);
+            posed_pos[b_calf] = knee_pos;
+            posed_pos[b_foot] = foot_solved;
+
+            let bind_thigh_dir = rig.bind_dir(b_thigh, b_calf, [0.0, 0.0, -1.0]);
+            let bind_calf_dir = rig.bind_dir(b_calf, b_foot, [0.0, 0.0, -1.0]);
+            let target_thigh_dir = v_sub(knee_pos, hip_socket);
+            let target_calf_dir = v_sub(foot_solved, knee_pos);
+
+            // Leg bend plane normal points along +/- X (lateral right/left).
+            let delta_thigh = align_segment_with_ref(
+                bind_thigh_dir,
+                target_thigh_dir,
+                [1.0, 0.0, 0.0],
+                plane_n,
+                0.35,
+            );
+            let delta_calf = align_segment_with_ref(
+                bind_calf_dir,
+                target_calf_dir,
+                [1.0, 0.0, 0.0],
+                plane_n,
+                0.45,
+            );
+            set_bone!(b_thigh, delta_thigh);
+            set_bone!(b_calf, delta_calf);
+
+            // Foot orientation with G2F ~72 deg ankle rest pitch neutralized, clamped to +/- 75 deg.
+            let raw_foot_delta = foot_rot_raw.mul(vam_rest_foot_quat().conj());
+            let ankle_rel = delta_calf.conj().mul(raw_foot_delta).clamp_angle(1.30);
+            let delta_foot = delta_calf.mul(ankle_rel);
+            set_bone!(b_foot, delta_foot);
+            set_bone!(b_toe, delta_foot);
+        } else {
+            set_bone!(b_thigh, hip_rot);
+            set_bone!(b_calf, hip_rot);
+            set_bone!(b_foot, hip_rot);
+            set_bone!(b_toe, hip_rot);
+        }
+    }
+
+    // 6. Convert Body World Deltas -> Exact RAGE 9 Local Rotations (`local = inv(W_parent) * W_child`)
+    //    Guarantees 0.00 deg rest error on ANY ped skeleton!
+    let mut world_obj = [Quat::IDENTITY; NUM_CANON_BONES];
+    for b in 0..NUM_BODY_BONES {
+        world_obj[b] = wd[b].mul(rig.bind_rot[b]);
+        out.world_delta[b] = wd[b];
+        out.local_rot[b] = match CANON_PARENT[b] {
+            Some(p) => world_obj[p].conj().mul(world_obj[b]),
+            None => world_obj[b],
+        };
+    }
+
+    // 7. 30 Finger Bones (`SKEL_{L,R}_Finger00..42`) from VaM Left/RightHandFingerControl params
+    if frame.has_fingers {
+        const DEG2RAD: f32 = PI / 180.0;
+        for hand in 0..2usize {
+            let base = if hand == 0 { B_L_FINGER_BASE } else { B_R_FINGER_BASE };
+            let bend_sign = if hand == 0 { 1.0f32 } else { -1.0f32 };
+            for finger in 0..5usize {
+                let spread_deg = frame.fingers_deg[30 + hand * 5 + finger].clamp(-35.0, 35.0);
+                for phalanx in 0..3usize {
+                    let b = base + finger * 3 + phalanx;
+                    if !rig.present[b] {
+                        continue;
+                    }
+                    let bend_deg = frame.fingers_deg[hand * 15 + finger * 3 + phalanx].clamp(-35.0, 95.0);
+                    // Local Z = curl/flexion in RAGE 9 hand/finger bone space; local Y = proximal spread.
+                    let q_curl = Quat::from_axis_angle([0.0, 0.0, 1.0], bend_deg * DEG2RAD * bend_sign);
+                    let q_spread = if phalanx == 0 && abs_f32(spread_deg) > 0.1 {
+                        Quat::from_axis_angle([0.0, 1.0, 0.0], spread_deg * DEG2RAD * bend_sign)
+                    } else {
+                        Quat::IDENTITY
+                    };
+                    let loc = rig.bind_local_rot[b].mul(q_spread).mul(q_curl);
+                    out.local_rot[b] = loc;
+                    let parent = CANON_PARENT[b].unwrap_or(B_L_HAND);
+                    world_obj[b] = world_obj[parent].mul(loc);
+                    out.world_delta[b] = world_obj[b].mul(rig.bind_rot[b].conj());
+                    mask |= 1u64 << b;
+                }
+            }
+        }
+    }
+
+    out.bone_mask = mask;
+    out.face_active = enable_facial && frame.has_face;
+    if out.face_active {
+        out.face_writes = build_face_writes(&frame.face);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vam_parser::{parse_vam_scene_json, VamaArchive};
+
+    #[test]
+    fn two_bone_ik_exact_reach_and_soft_clamp() {
+        let l1 = 0.30;
+        let l2 = 0.25;
+        let p0 = [0.0, 0.0, 1.40];
+        let pt = [0.25, 0.20, 1.15];
+        let pole = [0.35, -0.30, 1.10];
+        let (mid, end, _) = solve_two_bone_ik(p0, pt, pole, l1, l2);
+        assert!((v_len(v_sub(mid, p0)) - l1).abs() < 1e-4);
+        assert!((v_len(v_sub(end, mid)) - l2).abs() < 1e-4);
+        assert!(v_len(v_sub(end, pt)) < 1e-4);
+
+        // Over-extended target must remain finite and softly damped (< l1 + l2).
+        let (mid2, end2, _) = solve_two_bone_ik(p0, [5.0, 0.0, 1.40], pole, l1, l2);
+        assert!(v_is_finite(mid2) && v_is_finite(end2));
+        assert!(v_len(v_sub(end2, p0)) < l1 + l2);
+    }
+
+    #[test]
+    fn rest_pose_yields_identity_deltas() {
+        let rig = PedBindRig::default_humanoid();
+        let json = br#"{"Animation":{"Clips":[{"AnimationName":"Rest","AnimationLength":"0.5","Loop":"0","Controllers":[
+            {"Controller":"hipControl","X":["D000000000000000003"],"Y":["D000000006666863F03"],"Z":["D000000000000000003"],"RotX":["D000000000000000003"],"RotY":["D000000000000000003"],"RotZ":["D000000000000000003"],"RotW":["D000000000000803F03"]},
+            {"Controller":"chestControl","X":["D000000000000000003"],"Y":["D00000000A4709D3F03"],"Z":["D000000000000000003"],"RotX":["D000000000000000003"],"RotY":["D000000000000000003"],"RotZ":["D000000000000000003"],"RotW":["D000000000000803F03"]},
+            {"Controller":"headControl","X":["D000000000000000003"],"Y":["D00000000A470CD3F03"],"Z":["D000000000000000003"],"RotX":["D000000000000000003"],"RotY":["D000000000000000003"],"RotZ":["D000000000000000003"],"RotW":["D000000000000803F03"]}
+        ]}]}}"#;
+        let arch = parse_vam_scene_json(json, "Rest", 0, 0).expect("parse");
+        let clip = &arch.clips[0];
+        let frame = clip.sample(0.0, None);
+        let pose = solve_vam_frame(clip, &frame, &rig, RootMotionMode::InPlace, false);
+        assert!(pose.world_delta[B_PELVIS].angle_between(Quat::IDENTITY) < 1e-3);
+        assert!(pose.world_delta[B_SPINE5].angle_between(Quat::IDENTITY) < 1e-2);
+        assert!(pose.world_delta[B_HEAD].angle_between(Quat::IDENTITY) < 1e-3);
+    }
+
+    /// Inflates a `.json.gz` file using `miniz_oxide` (zero extra test dependencies!).
+    fn gunzip_file(path: &str) -> Option<alloc::vec::Vec<u8>> {
+        let gz = std::fs::read(path).ok()?;
+        if gz.len() < 18 || gz[0] != 0x1F || gz[1] != 0x8B || gz[2] != 8 {
+            return None;
+        }
+        let flg = gz[3];
+        let mut p = 10usize;
+        if (flg & 0x04) != 0 {
+            let xlen = u16::from_le_bytes([gz[p], gz[p + 1]]) as usize;
+            p += 2 + xlen;
+        }
+        if (flg & 0x08) != 0 {
+            while p < gz.len() && gz[p] != 0 { p += 1; }
+            p += 1;
+        }
+        if (flg & 0x10) != 0 {
+            while p < gz.len() && gz[p] != 0 { p += 1; }
+            p += 1;
+        }
+        if (flg & 0x02) != 0 {
+            p += 2;
+        }
+        let deflate_end = gz.len().saturating_sub(8);
+        miniz_oxide::inflate::decompress_to_vec_with_limit(&gz[p..deflate_end], 256 * 1024 * 1024).ok()
+    }
+
+    fn verify_real_scene(label: &str, gz_path: &str, expected_min_clips: usize, expected_ctrls: u32) {
+        let Some(json_bytes) = gunzip_file(gz_path) else {
+            eprintln!("[skip] real scene fixture not present at {gz_path}");
+            return;
+        };
+        let arch = parse_vam_scene_json(&json_bytes, label, json_bytes.len() as u64, 42)
+            .expect("parse real CuddleMocap scene JSON");
+        assert!(
+            arch.clips.len() >= expected_min_clips,
+            "{label}: expected >= {expected_min_clips} clips, got {}",
+            arch.clips.len()
+        );
+        let rig = PedBindRig::default_humanoid();
+
+        // Verify .vama binary cache round-trip bit-exactness on the full real archive!
+        let vama_bytes = arch.to_bytes();
+        assert!(VamaArchive::matches_source_stamp(&vama_bytes, json_bytes.len() as u64, 42));
+        let roundtrip = VamaArchive::from_bytes(&vama_bytes).expect("VAMA roundtrip");
+        assert_eq!(arch.clips.len(), roundtrip.clips.len());
+        assert_eq!(arch.clips[0].frames.len(), roundtrip.clips[0].frames.len());
+        assert_eq!(arch.clips[0].frames[0], roundtrip.clips[0].frames[0]);
+
+        let mut total_samples = 0usize;
+        let mut max_q_err = 0.0f32;
+        let mut min_root_z = f32::MAX;
+        let mut max_root_z = f32::MIN;
+        for clip in &roundtrip.clips {
+            assert_eq!(
+                clip.controller_count(),
+                expected_ctrls,
+                "{label}/{}: unexpected controller count",
+                clip.name
+            );
+            assert!(clip.has_fingers, "{label}/{}: expected finger curves", clip.name);
+            assert!(clip.has_face, "{label}/{}: expected merged Face layer", clip.name);
+
+            // Sample 120 timestamps across the full duration of every clip and run full IK!
+            for s in 0..120 {
+                let t = clip.duration_sec * (s as f32) / 119.0;
+                let sf = clip.sample(t, None);
+                let pose = solve_vam_frame(clip, &sf, &rig, RootMotionMode::InPlace, true);
+                assert!(v_is_finite(pose.root_delta), "non-finite root_delta");
+                assert!(pose.bone_mask.count_ones() >= 50, "expected body + 30 finger bones");
+                assert!(pose.face_active, "expected facial expressions active");
+                min_root_z = min_root_z.min(pose.root_delta[2]);
+                max_root_z = max_root_z.max(pose.root_delta[2]);
+                for b in 0..NUM_CANON_BONES {
+                    if (pose.bone_mask & (1u64 << b)) != 0 {
+                        let q = pose.local_rot[b];
+                        assert!(q.is_finite(), "NaN local_rot on bone {b}");
+                        let err = abs_f32(q.norm() - 1.0);
+                        max_q_err = max_q_err.max(err);
+                        assert!(err < 1e-4, "unit quat drift {err} on bone {b}");
+                        let wd = pose.world_delta[b];
+                        assert!(wd.is_finite() && abs_f32(wd.norm() - 1.0) < 1e-4);
+                    }
+                }
+                total_samples += 1;
+            }
+        }
+        eprintln!(
+            "[REAL SCENE PASS] {label}: {} clips, {} ctrls/clip, json={} KB -> vama={} KB ({:.1}x smaller), {} IK samples, max|q|-1={:.2e}, root_dz=[{:+.2}..{:+.2}]m",
+            roundtrip.clips.len(),
+            expected_ctrls,
+            json_bytes.len() / 1024,
+            vama_bytes.len() / 1024,
+            (json_bytes.len() as f64) / (vama_bytes.len() as f64),
+            total_samples,
+            max_q_err,
+            min_root_z,
+            max_root_z,
+        );
+    }
+
+    fn fixture_path(rel: &str) -> alloc::string::String {
+        if let Ok(dir) = std::env::var("VAM_FIXTURE_DIR") {
+            return alloc::format!("{dir}/{rel}");
+        }
+        alloc::format!("../inbox/bobinson-vam-anims/{rel}")
+    }
+
+    #[test]
+    fn real_cuddlemocap_012_cyber_striptease_end_to_end() {
+        let p = fixture_path("cyber-striptease/Saves/scene/CuddleMocap/012 Cyber Striptease.json.gz");
+        verify_real_scene("012-Cyber-Striptease", &p, 3, 15);
+    }
+
+    #[test]
+    fn real_cuddlemocap_049_confident_part3_end_to_end() {
+        let p = fixture_path("confident-part3/Saves/scene/CuddleMocap/049 Confident - Part 3.json.gz");
+        verify_real_scene("049-Confident-Part3", &p, 3, 11);
+    }
+
+    #[test]
+    fn root_motion_in_place_vs_full() {
+        let rig = PedBindRig::default_humanoid();
+        let json = br#"{"Animation":{"Clips":[{"AnimationName":"Walk","AnimationLength":"1.0","Loop":"0","Controllers":[
+            {"Controller":"hipControl","X":[{"t":"0","v":"0","c":"2"},{"t":"1","v":"0.8","c":"2"}],"Y":[{"t":"0","v":"1.05","c":"2"},{"t":"1","v":"1.05","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"},{"t":"1","v":"0.5","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"chestControl","X":[{"t":"0","v":"0","c":"2"},{"t":"1","v":"0.8","c":"2"}],"Y":[{"t":"0","v":"1.26","c":"2"},{"t":"1","v":"1.26","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"},{"t":"1","v":"0.5","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"lFootControl","X":[{"t":"0","v":"-0.1","c":"2"},{"t":"1","v":"0.7","c":"2"}],"Y":[{"t":"0","v":"0.04","c":"2"},{"t":"1","v":"0.04","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"},{"t":"1","v":"0.5","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]}
+        ]}]}}"#;
+        let arch = parse_vam_scene_json(json, "Walk", 0, 0).expect("parse");
+        let clip = &arch.clips[0];
+        let sf = clip.sample(1.0, None);
+        let in_place = solve_vam_frame(clip, &sf, &rig, RootMotionMode::InPlace, false);
+        let full = solve_vam_frame(clip, &sf, &rig, RootMotionMode::Full, false);
+        assert!(abs_f32(in_place.root_delta[0]) < 1e-5 && abs_f32(in_place.root_delta[1]) < 1e-5);
+        assert!(abs_f32(full.root_delta[0] - 0.8) < 0.02);
+        assert!(abs_f32(full.root_delta[1] - 0.5) < 0.02);
+    }
+}
