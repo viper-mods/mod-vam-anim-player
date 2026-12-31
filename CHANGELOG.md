@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.1-beta.2
+
+- **VISF / BBC / Hot-CofVIe → VAMMoan Live Audio Bridge (`spicy:audio_state`):**
+  - Subscribes to Spicy Manager's `"spicy:audio_state"` VIper Bus stream (`active`, `source`, `mode`, `oral`, `arousal`, `thrust`, `depth`, `climax`, `stage`) to drive our zero-import pure-Rust VAMMoan mixer automatically during VISF, BBC, and Hot-CofVIe intimacy scenes whenever no VaM animation is playing.
+  - Smoothly ramps vaginal/anal voices across **`Intensity0` → `Intensity4`** by live arousal + thrust cadence, fires **`Orgasm`** on climax peaks and rhythmic **`Squish`** on deep strokes (`depth > 0.35 && thrust > 0.25`), plays **`Blowjob`** + deep-stroke **`Squish`** + brief **`Breathing`** during oral scenes, and maps foreplay across **`Kissing` / `Breathing` / `Intensity0`**.
+  - Includes a `2.5 s` stale-heartbeat auto-stop watchdog (audio can never stick!), instant yield whenever a VaM animation starts playing, and a live **`VAMMoan for VISF / Intimacy`** toggle in the in-game menu & launcher HTML UI (`default_visf_vammoan = true`).
+
 ## v0.2.1-beta.1
 
 - **Stronger Self + Paired Partner Skin-Boundary Colliders & Riding Thigh Clearance (`ik_solver.rs`, `rage_anim.rs`, `lib.rs`, `.ui.html`):**

@@ -750,15 +750,193 @@ pub fn collect_fired_triggers(
 }
 
 // =================================================================================================
+// 3b. VISF / BBC / Hot-CofVIe -> VAMMoan Bridge (`spicy:audio_state` VIper Bus Contract)
+// =================================================================================================
+
+/// Heartbeat timeout: if no `spicy:audio_state` update arrives for 2.5 s, auto-stop VISF VAMMoan
+/// cleanly so audio can NEVER get stuck!
+pub const SPICY_AUDIO_STALE_MS: u64 = 2_500;
+
+/// Parsed payload of Spicy Manager's `"spicy:audio_state"` VIper Bus event:
+/// `active=<0|1>;source=<visf|hc>;mode=<0..4>;oral=<0|1>;arousal=<0..1>;thrust=<0..1>;depth=<0..1>;climax=<0|1>;stage=<name>`
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SpicyAudioState {
+    pub active: bool,
+    pub source: String,
+    pub mode: u8,
+    pub oral: bool,
+    pub arousal: f32,
+    pub thrust: f32,
+    pub depth: f32,
+    pub climax: bool,
+    pub stage: String,
+}
+
+impl SpicyAudioState {
+    pub fn parse(payload: &str) -> Option<Self> {
+        let trimmed = payload.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut out = Self::default();
+        let mut saw_any = false;
+        for part in trimmed.split(';') {
+            let Some((k_raw, v_raw)) = part.split_once('=') else {
+                continue;
+            };
+            let k = k_raw.trim();
+            let v = v_raw.trim();
+            match k {
+                "active" => {
+                    out.active = v == "1" || v.eq_ignore_ascii_case("true");
+                    saw_any = true;
+                }
+                "source" => {
+                    out.source = String::from(v);
+                    saw_any = true;
+                }
+                "mode" => {
+                    if let Ok(m) = v.parse::<u8>() {
+                        out.mode = m.min(4);
+                        saw_any = true;
+                    }
+                }
+                "oral" => {
+                    out.oral = v == "1" || v.eq_ignore_ascii_case("true");
+                    saw_any = true;
+                }
+                "arousal" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        if f.is_finite() {
+                            out.arousal = f.clamp(0.0, 1.0);
+                            saw_any = true;
+                        }
+                    }
+                }
+                "thrust" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        if f.is_finite() {
+                            out.thrust = f.clamp(0.0, 1.0);
+                            saw_any = true;
+                        }
+                    }
+                }
+                "depth" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        if f.is_finite() {
+                            out.depth = f.clamp(0.0, 1.0);
+                            saw_any = true;
+                        }
+                    }
+                }
+                "climax" => {
+                    out.climax = v == "1" || v.eq_ignore_ascii_case("true");
+                    saw_any = true;
+                }
+                "stage" => {
+                    out.stage = String::from(v);
+                    saw_any = true;
+                }
+                _ => {}
+            }
+        }
+        saw_any.then_some(out)
+    }
+}
+
+/// Pure heartbeat staleness check (`> 2.5 s` without an update -> auto-stop).
+#[inline]
+pub const fn is_spicy_audio_stale(last_rx_ms: u64, now_ms: u64) -> bool {
+    last_rx_ms == 0 || now_ms.saturating_sub(last_rx_ms) > SPICY_AUDIO_STALE_MS
+}
+
+/// Pure priority gate: VISF / Hot-CofVIe VAMMoan ONLY plays when no VaM animation is active,
+/// the `VAMMoan for VISF / Intimacy` toggle and master `VAMMoan Voices` toggle are ON, and the
+/// incoming `spicy:audio_state` is active with a non-idle mode (`mode > 0 || oral`).
+#[inline]
+pub const fn should_drive_spicy_vammoan(
+    vam_playing: bool,
+    visf_enabled: bool,
+    voice_enabled: bool,
+    st: &SpicyAudioState,
+) -> bool {
+    !vam_playing && visf_enabled && voice_enabled && st.active && (st.mode > 0 || st.oral)
+}
+
+/// Maps live VISF / Hot-CofVIe `SpicyAudioState` to `(voice_bucket, voice_cadence_ms, want_squish, squish_cadence_ms)`.
+pub fn select_spicy_voice_plan(
+    st: &SpicyAudioState,
+    last_was_blowjob: bool,
+) -> (Option<VoiceBucket>, u64, bool, u64) {
+    if !st.active || (st.mode == 0 && !st.oral) {
+        return (None, 0, false, 0);
+    }
+    let arousal = st.arousal.clamp(0.0, 1.0);
+    let thrust = st.thrust.clamp(0.0, 1.0);
+    let depth = st.depth.clamp(0.0, 1.0);
+
+    // Oral / Blowjob (`mode == 2 || oral`)
+    if st.mode == 2 || st.oral {
+        if st.climax {
+            return (Some(VoiceBucket::Orgasm), 1450, true, 650);
+        }
+        let voice_ms = (2400.0 - 1300.0 * thrust).clamp(950.0, 2600.0) as u64;
+        let bucket = if depth < 0.25 && thrust < 0.25 && last_was_blowjob {
+            VoiceBucket::Breathing
+        } else {
+            VoiceBucket::Blowjob
+        };
+        let want_squish = depth > 0.35;
+        let squish_ms = (1500.0 - 800.0 * thrust).clamp(550.0, 1500.0) as u64;
+        return (Some(bucket), voice_ms, want_squish, squish_ms);
+    }
+
+    // Foreplay / Kissing (`mode == 1`)
+    if st.mode == 1 {
+        if st.climax {
+            return (Some(VoiceBucket::Orgasm), 1500, false, 0);
+        }
+        return if arousal < 0.25 {
+            (Some(VoiceBucket::Kissing), 2600, false, 0)
+        } else if arousal < 0.55 {
+            (Some(VoiceBucket::Breathing), 2200, false, 0)
+        } else {
+            (Some(VoiceBucket::Intensity0), 2100, false, 0)
+        };
+    }
+
+    // Vaginal (`mode == 3`) or Anal (`mode == 4`): smooth arousal ramp `Intensity0..4` + `Orgasm`!
+    let (bucket, base_ms) = if st.climax {
+        (VoiceBucket::Orgasm, 1400.0f32)
+    } else if arousal < 0.22 {
+        (VoiceBucket::Intensity0, 2400.0)
+    } else if arousal < 0.44 {
+        (VoiceBucket::Intensity1, 2100.0)
+    } else if arousal < 0.66 {
+        (VoiceBucket::Intensity2, 1800.0)
+    } else if arousal < 0.85 {
+        (VoiceBucket::Intensity3, 1500.0)
+    } else {
+        (VoiceBucket::Intensity4, 1250.0)
+    };
+    let voice_ms = (base_ms - 250.0 * thrust).clamp(950.0, 2500.0) as u64;
+    let want_squish = (depth > 0.35 && thrust > 0.25) || (st.climax && depth > 0.25);
+    let squish_ms = (1500.0 - 850.0 * thrust).clamp(500.0, 1500.0) as u64;
+    (Some(bucket), voice_ms, want_squish, squish_ms)
+}
+
+// =================================================================================================
 // 4. Zero-Import Windows `winmm.dll` `waveOut` Worker Thread & Live Scene Audio Runtime
 // =================================================================================================
 
 static MUSIC_ENABLED: AtomicBool = AtomicBool::new(true);
 static VOICE_ENABLED: AtomicBool = AtomicBool::new(true);
+static VISF_VAMMOAN_ENABLED: AtomicBool = AtomicBool::new(true);
 static MUSIC_VOL_PCT: AtomicU32 = AtomicU32::new(70);
 static VOICE_VOL_PCT: AtomicU32 = AtomicU32::new(80);
 static VOICE_CLIPS_FOUND: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_TRACKS_COUNT: AtomicU32 = AtomicU32::new(0);
+static SPICY_VAMMOAN_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[allow(dead_code)]
 pub fn set_music_enabled(on: bool) {
@@ -769,7 +947,23 @@ pub fn set_music_enabled(on: bool) {
 #[allow(dead_code)]
 pub fn set_voice_enabled(on: bool) {
     VOICE_ENABLED.store(on, Ordering::Release);
+    if !on {
+        runtime::stop_spicy_audio();
+    }
     runtime::push_options();
+}
+
+#[allow(dead_code)]
+pub fn set_visf_vammoan_enabled(on: bool) {
+    VISF_VAMMOAN_ENABLED.store(on, Ordering::Release);
+    if !on {
+        runtime::stop_spicy_audio();
+    }
+}
+
+#[allow(dead_code)]
+pub fn is_visf_vammoan_active() -> bool {
+    SPICY_VAMMOAN_ACTIVE.load(Ordering::Relaxed)
 }
 
 #[allow(dead_code)]
@@ -1297,14 +1491,25 @@ mod runtime {
         logged_missing: Vec<String>,
     }
 
+    struct SpicyAudioSession {
+        state: SpicyAudioState,
+        last_rx_ms: u64,
+        last_voice_ms: u64,
+        last_squish_ms: u64,
+        last_was_blowjob: bool,
+        last_climax: bool,
+    }
+
     struct SessionCell {
         session: UnsafeCell<Option<ActiveAudioSession>>,
+        spicy: UnsafeCell<Option<SpicyAudioSession>>,
         voices: UnsafeCell<VoiceBank>,
     }
     unsafe impl Sync for SessionCell {}
 
     static SESSION: SessionCell = SessionCell {
         session: UnsafeCell::new(None),
+        spicy: UnsafeCell::new(None),
         voices: UnsafeCell::new(VoiceBank::new()),
     };
 
@@ -1601,10 +1806,160 @@ mod runtime {
         }
     }
 
+    pub fn stop_spicy_audio() {
+        let was_active = unsafe { (*SESSION.spicy.get()).take().is_some() };
+        SPICY_VAMMOAN_ACTIVE.store(false, Ordering::Release);
+        if was_active && THREAD_RUNNING.load(Ordering::Acquire) {
+            // Only clear voice & squish channels if no VaM clip audio session owns them.
+            let vam_owns = unsafe { (*SESSION.session.get()).is_some() };
+            if !vam_owns {
+                CMD_Q.push(AudioCmd::StopSlot(CH_VOICE));
+                CMD_Q.push(AudioCmd::StopSlot(CH_SQUISH));
+            }
+        }
+    }
+
+    pub fn on_spicy_audio_state(
+        st: SpicyAudioState,
+        roots: &[String],
+        now_ms: u64,
+        vam_playing: bool,
+    ) -> bool {
+        let visf_on = VISF_VAMMOAN_ENABLED.load(Ordering::Relaxed);
+        let voice_on = VOICE_ENABLED.load(Ordering::Relaxed);
+        if !should_drive_spicy_vammoan(vam_playing, visf_on, voice_on, &st) {
+            stop_spicy_audio();
+            return false;
+        }
+        unsafe {
+            let vb = &mut *SESSION.voices.get();
+            vb.ensure_scanned(roots);
+        }
+        if VOICE_CLIPS_FOUND.load(Ordering::Relaxed) == 0 {
+            stop_spicy_audio();
+            return false;
+        }
+        let slot = unsafe { &mut *SESSION.spicy.get() };
+        let is_new = slot.is_none();
+        match slot.as_mut() {
+            Some(s) => {
+                s.state = st;
+                s.last_rx_ms = now_ms.max(1);
+            }
+            None => {
+                viper::log!(
+                    "vam-anim: VISF/Intimacy VAMMoan active (src={} mode={} oral={} stage='{}' voices={})",
+                    st.source,
+                    st.mode,
+                    st.oral,
+                    st.stage,
+                    VOICE_CLIPS_FOUND.load(Ordering::Relaxed)
+                );
+                *slot = Some(SpicyAudioSession {
+                    state: st,
+                    last_rx_ms: now_ms.max(1),
+                    last_voice_ms: 0,
+                    last_squish_ms: 0,
+                    last_was_blowjob: false,
+                    last_climax: false,
+                });
+            }
+        }
+        SPICY_VAMMOAN_ACTIVE.store(true, Ordering::Release);
+        if is_new && ensure_worker_started() {
+            set_speed(1.0);
+            push_options();
+        }
+        tick_spicy_audio(now_ms, vam_playing)
+    }
+
+    pub fn tick_spicy_audio(now_ms: u64, vam_playing: bool) -> bool {
+        let visf_on = VISF_VAMMOAN_ENABLED.load(Ordering::Relaxed);
+        let voice_on = VOICE_ENABLED.load(Ordering::Relaxed);
+        let slot = unsafe { &mut *SESSION.spicy.get() };
+        let Some(sess) = slot.as_mut() else {
+            SPICY_VAMMOAN_ACTIVE.store(false, Ordering::Release);
+            return false;
+        };
+        if !should_drive_spicy_vammoan(vam_playing, visf_on, voice_on, &sess.state)
+            || is_spicy_audio_stale(sess.last_rx_ms, now_ms)
+        {
+            stop_spicy_audio();
+            return false;
+        }
+        if VOICE_CLIPS_FOUND.load(Ordering::Relaxed) == 0 {
+            stop_spicy_audio();
+            return false;
+        }
+
+        let (bucket_opt, voice_cadence, want_squish, squish_cadence) =
+            select_spicy_voice_plan(&sess.state, sess.last_was_blowjob);
+        let climax_rising = sess.state.climax && !sess.last_climax;
+        sess.last_climax = sess.state.climax;
+
+        if let Some(bucket) = bucket_opt {
+            let ready = climax_rising
+                || (!VOICE_SLOT_BUSY.load(Ordering::Relaxed)
+                    && now_ms.saturating_sub(sess.last_voice_ms) >= voice_cadence);
+            if ready {
+                let vb = unsafe { &mut *SESSION.voices.get() };
+                let picked = vb
+                    .pick_clip(bucket)
+                    .or_else(|| match bucket {
+                        VoiceBucket::Blowjob => vb.pick_clip(VoiceBucket::Intensity2),
+                        VoiceBucket::Kissing => vb.pick_clip(VoiceBucket::Breathing),
+                        VoiceBucket::Orgasm => vb.pick_clip(VoiceBucket::Intensity4),
+                        _ => None,
+                    })
+                    .or_else(|| vb.pick_clip(VoiceBucket::Intensity2))
+                    .or_else(|| vb.pick_clip(VoiceBucket::Breathing));
+                if let Some((name, bytes)) = picked {
+                    if ensure_worker_started() {
+                        sess.last_voice_ms = now_ms;
+                        sess.last_was_blowjob = bucket == VoiceBucket::Blowjob;
+                        CMD_Q.push(AudioCmd::Play {
+                            slot: CH_VOICE,
+                            name_hint: name,
+                            bytes,
+                            looped: false,
+                            group: MixGroup::Voice,
+                            gain: 0.85,
+                            pitch: 1.0,
+                        });
+                    }
+                }
+            }
+        }
+
+        if want_squish
+            && !SQUISH_SLOT_BUSY.load(Ordering::Relaxed)
+            && now_ms.saturating_sub(sess.last_squish_ms) >= squish_cadence
+        {
+            let vb = unsafe { &mut *SESSION.voices.get() };
+            if let Some((name, bytes)) = vb.pick_clip(VoiceBucket::Squish) {
+                if ensure_worker_started() {
+                    sess.last_squish_ms = now_ms;
+                    CMD_Q.push(AudioCmd::Play {
+                        slot: CH_SQUISH,
+                        name_hint: name,
+                        bytes,
+                        looped: false,
+                        group: MixGroup::Voice,
+                        gain: 0.55,
+                        pitch: 1.0,
+                    });
+                }
+            }
+        }
+        true
+    }
+
     pub fn stop_all() {
         unsafe {
             *SESSION.session.get() = None;
+            *SESSION.spicy.get() = None;
         }
+        SPICY_VAMMOAN_ACTIVE.store(false, Ordering::Release);
         if THREAD_RUNNING.load(Ordering::Acquire) {
             CMD_Q.push(AudioCmd::StopAll);
         }
@@ -1661,6 +2016,21 @@ mod runtime {
     ) {
     }
     #[allow(dead_code)]
+    pub fn on_spicy_audio_state(
+        _st: SpicyAudioState,
+        _roots: &[String],
+        _now_ms: u64,
+        _vam_playing: bool,
+    ) -> bool {
+        false
+    }
+    #[allow(dead_code)]
+    pub fn tick_spicy_audio(_now_ms: u64, _vam_playing: bool) -> bool {
+        false
+    }
+    #[allow(dead_code)]
+    pub fn stop_spicy_audio() {}
+    #[allow(dead_code)]
     pub fn stop_all() {}
     #[allow(dead_code)]
     pub fn rescan_voices(_roots: &[String]) {}
@@ -1669,7 +2039,10 @@ mod runtime {
 }
 
 #[allow(unused_imports)]
-pub use runtime::{rescan_voices, shutdown, start_clip_audio, stop_all, tick_sync};
+pub use runtime::{
+    on_spicy_audio_state, rescan_voices, shutdown, start_clip_audio, stop_all, stop_spicy_audio,
+    tick_spicy_audio, tick_sync,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1823,5 +2196,88 @@ mod tests {
             assert_eq!(rt.clips[0].audio_events, arch.clips[0].audio_events);
             assert_eq!(rt.clips[0].moan_events, arch.clips[0].moan_events);
         }
+    }
+
+    #[test]
+    fn spicy_audio_state_parser_arousal_ramp_oral_and_priority_invariants() {
+        // 1. Parse full Spicy Manager VISF/HC payload cleanly
+        let raw = "active=1;source=visf;mode=3;oral=0;arousal=0.720;thrust=0.650;depth=0.800;climax=0;stage=Cowgirl_Fast";
+        let st = SpicyAudioState::parse(raw).expect("valid spicy:audio_state");
+        assert!(st.active);
+        assert_eq!(st.source, "visf");
+        assert_eq!(st.mode, 3);
+        assert!(!st.oral);
+        assert!((st.arousal - 0.72).abs() < 1e-4);
+        assert!((st.thrust - 0.65).abs() < 1e-4);
+        assert!((st.depth - 0.80).abs() < 1e-4);
+        assert!(!st.climax);
+        assert_eq!(st.stage, "Cowgirl_Fast");
+
+        // 2. Vaginal/Anal smooth arousal ramp across Intensity0..4 + Orgasm + rhythmic Squish
+        let cases: &[(f32, bool, VoiceBucket)] = &[
+            (0.10, false, VoiceBucket::Intensity0),
+            (0.30, false, VoiceBucket::Intensity1),
+            (0.55, false, VoiceBucket::Intensity2),
+            (0.75, false, VoiceBucket::Intensity3),
+            (0.92, false, VoiceBucket::Intensity4),
+            (0.95, true, VoiceBucket::Orgasm),
+        ];
+        for &(ar, clx, expected) in cases {
+            let mut s = st.clone();
+            s.arousal = ar;
+            s.climax = clx;
+            let (b, cad, sq, sq_cad) = select_spicy_voice_plan(&s, false);
+            assert_eq!(b, Some(expected), "arousal={ar} climax={clx}");
+            assert!(cad >= 950 && cad <= 2500);
+            assert!(sq && sq_cad >= 500 && sq_cad <= 1500);
+        }
+
+        // Shallow/slow stroke suppresses squish cleanly
+        let mut slow = st.clone();
+        slow.depth = 0.20;
+        slow.thrust = 0.15;
+        let (_, _, sq_slow, _) = select_spicy_voice_plan(&slow, false);
+        assert!(!sq_slow);
+
+        // 3. Oral mode (mode=2 or oral=1) -> Blowjob + deep-stroke Squish + Breathing between strokes + Orgasm on climax
+        let oral = SpicyAudioState::parse(
+            "active=1;source=visf;mode=2;oral=1;arousal=0.600;thrust=0.800;depth=0.700;climax=0;stage=BJ_Deep",
+        )
+        .unwrap();
+        let (ob, ocad, osq, osq_cad) = select_spicy_voice_plan(&oral, false);
+        assert_eq!(ob, Some(VoiceBucket::Blowjob));
+        assert!(ocad < 1500, "fast oral thrust should accelerate cadence: {ocad}");
+        assert!(osq && osq_cad <= 950);
+
+        let mut oral_pause = oral.clone();
+        oral_pause.depth = 0.10;
+        oral_pause.thrust = 0.10;
+        assert_eq!(select_spicy_voice_plan(&oral_pause, true).0, Some(VoiceBucket::Breathing));
+
+        let mut oral_clx = oral.clone();
+        oral_clx.climax = true;
+        assert_eq!(select_spicy_voice_plan(&oral_clx, false).0, Some(VoiceBucket::Orgasm));
+
+        // 4. Foreplay (mode=1) -> Kissing -> Breathing -> Intensity0
+        let fp0 = SpicyAudioState::parse("active=1;source=hc;mode=1;oral=0;arousal=0.10").unwrap();
+        let fp1 = SpicyAudioState::parse("active=1;source=hc;mode=1;oral=0;arousal=0.40").unwrap();
+        let fp2 = SpicyAudioState::parse("active=1;source=hc;mode=1;oral=0;arousal=0.70").unwrap();
+        assert_eq!(select_spicy_voice_plan(&fp0, false).0, Some(VoiceBucket::Kissing));
+        assert_eq!(select_spicy_voice_plan(&fp1, false).0, Some(VoiceBucket::Breathing));
+        assert_eq!(select_spicy_voice_plan(&fp2, false).0, Some(VoiceBucket::Intensity0));
+
+        // 5. VaM-priority yield & active=0 stop
+        assert!(should_drive_spicy_vammoan(false, true, true, &st));
+        assert!(!should_drive_spicy_vammoan(true, true, true, &st)); // VaM playing yields VISF!
+        assert!(!should_drive_spicy_vammoan(false, false, true, &st)); // toggle OFF
+        assert!(!should_drive_spicy_vammoan(false, true, false, &st)); // voices OFF
+        let stopped = SpicyAudioState::parse("active=0;source=visf;mode=0").unwrap();
+        assert!(!should_drive_spicy_vammoan(false, true, true, &stopped));
+        assert_eq!(select_spicy_voice_plan(&stopped, false).0, None);
+
+        // 6. Stale heartbeat auto-stop (> 2.5 s)
+        assert!(!is_spicy_audio_stale(10_000, 12_500));
+        assert!(is_spicy_audio_stale(10_000, 12_501));
+        assert!(is_spicy_audio_stale(0, 100));
     }
 }

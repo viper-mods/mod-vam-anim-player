@@ -353,6 +353,16 @@
       </div>
       <div class="toggle-row">
         <div class="toggle-copy">
+          <strong>VAMMoan for VISF / Intimacy</strong>
+          <span>Drives VAMMoan voices &amp; squishes automatically from Spicy Manager's live VISF/BBC/Hot-CofVIe arousal, thrust, depth &amp; oral signals when no VaM animation is playing.</span>
+        </div>
+        <label class="switch">
+          <input id="default_visf_vammoan" type="checkbox" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
           <strong>Cancel on Player Movement</strong>
           <span>Smoothly blend out when you press WASD, move the left stick, jump, or enter a vehicle.</span>
         </div>
@@ -393,6 +403,7 @@ const DEFAULTS = {
   default_music_enabled: true,
   default_music_volume: "70",
   default_voice_enabled: true,
+  default_visf_vammoan: true,
   default_voice_volume: "85",
   default_cancel_on_move: true,
 };
@@ -419,6 +430,7 @@ function applyForm(mod) {
   document.getElementById("default_music_enabled").checked = m.default_music_enabled !== undefined ? Boolean(m.default_music_enabled) : DEFAULTS.default_music_enabled;
   document.getElementById("default_music_volume").value = String(m.default_music_volume ?? DEFAULTS.default_music_volume);
   document.getElementById("default_voice_enabled").checked = m.default_voice_enabled !== undefined ? Boolean(m.default_voice_enabled) : DEFAULTS.default_voice_enabled;
+  document.getElementById("default_visf_vammoan").checked = m.default_visf_vammoan !== undefined ? Boolean(m.default_visf_vammoan) : DEFAULTS.default_visf_vammoan;
   document.getElementById("default_voice_volume").value = String(m.default_voice_volume ?? DEFAULTS.default_voice_volume);
   document.getElementById("default_cancel_on_move").checked = m.default_cancel_on_move !== undefined ? Boolean(m.default_cancel_on_move) : DEFAULTS.default_cancel_on_move;
 }
@@ -445,6 +457,7 @@ function collectMod() {
     default_music_enabled: document.getElementById("default_music_enabled").checked,
     default_music_volume: parseInt(document.getElementById("default_music_volume").value, 10) || 0,
     default_voice_enabled: document.getElementById("default_voice_enabled").checked,
+    default_visf_vammoan: document.getElementById("default_visf_vammoan").checked,
     default_voice_volume: parseInt(document.getElementById("default_voice_volume").value, 10) || 0,
     default_cancel_on_move: document.getElementById("default_cancel_on_move").checked,
   };

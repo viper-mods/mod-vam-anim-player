@@ -104,6 +104,7 @@ const K_HAND_MARGIN_IDX: &str = "vam_anim.hand_margin_idx";
 const K_MUSIC_ENABLED: &str = "vam_anim.music_enabled";
 const K_MUSIC_VOL_IDX: &str = "vam_anim.music_vol_idx";
 const K_VOICE_ENABLED: &str = "vam_anim.voice_enabled";
+const K_VISF_VAMMOAN: &str = "vam_anim.visf_vammoan";
 const K_VOICE_VOL_IDX: &str = "vam_anim.voice_vol_idx";
 const K_CANCEL_MOVE: &str = "vam_anim.cancel_move";
 
@@ -131,10 +132,11 @@ const ROW_HAND_MARGIN: usize = 14;
 const ROW_MUSIC_ENABLED: usize = 15;
 const ROW_MUSIC_VOL: usize = 16;
 const ROW_VOICE_ENABLED: usize = 17;
-const ROW_VOICE_VOL: usize = 18;
-const ROW_CANCEL_MOVE: usize = 19;
-const ROW_RESCAN: usize = 20;
-const ROW_DIAGNOSTICS: usize = 21;
+const ROW_VISF_VAMMOAN: usize = 18;
+const ROW_VOICE_VOL: usize = 19;
+const ROW_CANCEL_MOVE: usize = 20;
+const ROW_RESCAN: usize = 21;
+const ROW_DIAGNOSTICS: usize = 22;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackMode {
@@ -890,10 +892,13 @@ struct ModState {
     music_enabled: bool,
     music_vol_idx: usize,
     voice_enabled: bool,
+    visf_vammoan: bool,
     voice_vol_idx: usize,
     cancel_on_move: bool,
     blend_ms: u32,
     tick_task: Option<TaskId>,
+    #[cfg(not(test))]
+    spicy_audio_task: Option<TaskId>,
     last_menu_refresh_ms: u64,
     menu_open: bool,
     scanned_once: bool,
@@ -928,10 +933,13 @@ impl Default for ModState {
             music_enabled: true,
             music_vol_idx: DEFAULT_MUSIC_VOL_IDX,
             voice_enabled: true,
+            visf_vammoan: true,
             voice_vol_idx: DEFAULT_VOICE_VOL_IDX,
             cancel_on_move: true,
             blend_ms: DEFAULT_BLEND_MS,
             tick_task: None,
+            #[cfg(not(test))]
+            spicy_audio_task: None,
             last_menu_refresh_ms: 0,
             menu_open: false,
             scanned_once: false,
@@ -1124,8 +1132,9 @@ fn format_diag_description(
         _ => String::from("None"),
     };
     let (aud_trks, aud_voices) = vam_audio::diagnostics_summary();
+    let visf_tag = if vam_audio::is_visf_vammoan_active() { " [VISF]" } else { "" };
     format!(
-        "Hook={} Slots={}/2 (pose={}/{} upd={} hair={}/{} face={}/{} descs={}) | Clip={} | FaceDOFs={}/21 written={} | Audio={aud_trks}trk Voices={aud_voices}",
+        "Hook={} Slots={}/2 (pose={}/{} upd={} hair={}/{} face={}/{} descs={}) | Clip={} | FaceDOFs={}/21 written={} | Audio={aud_trks}trk{visf_tag} Voices={aud_voices}",
         rage_anim::hook_state().label(),
         d.active_slots,
         if d.pose_hooked { "ON" } else { "OFF" },
@@ -1257,6 +1266,9 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
     if let Some(b) = cfg.get_bool("default_voice_enabled") {
         st.voice_enabled = b;
     }
+    if let Some(b) = cfg.get_bool("default_visf_vammoan") {
+        st.visf_vammoan = b;
+    }
     if let Some(vv) = cfg.get_i64("default_voice_volume") {
         let target = vv.clamp(0, 100) as i32;
         let mut best_i = DEFAULT_VOICE_VOL_IDX;
@@ -1341,6 +1353,9 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
     if let Some(b) = store.get_bool(K_VOICE_ENABLED) {
         st.voice_enabled = b;
     }
+    if let Some(b) = store.get_bool(K_VISF_VAMMOAN) {
+        st.visf_vammoan = b;
+    }
     if let Some(idx) = store.get_i64(K_VOICE_VOL_IDX) {
         if idx >= 0 && (idx as usize) < VOLUME_PRESETS_PCT.len() {
             st.voice_vol_idx = idx as usize;
@@ -1355,6 +1370,7 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
     vam_audio::set_music_enabled(st.music_enabled);
     vam_audio::set_music_volume_pct(st.music_vol_pct());
     vam_audio::set_voice_enabled(st.voice_enabled);
+    vam_audio::set_visf_vammoan_enabled(st.visf_vammoan);
     vam_audio::set_voice_volume_pct(st.voice_vol_pct());
 }
 
@@ -2545,6 +2561,8 @@ impl VamAnimMenu {
                 .description("Cycle scene music & SFX volume (0% to 100%). Updates live during playback!"),
             Row::toggle("VAMMoan Voices", st.voice_enabled)
                 .description("Plays VAMMoan timeline & arousal voice/squish clips from mods\\vam_anims\\voices\\ (or dropped voice .var packs)."),
+            Row::toggle("VAMMoan for VISF / Intimacy", st.visf_vammoan)
+                .description("Drives VAMMoan voices & squishes from Spicy Manager's live VISF/BBC/Hot-CofVIe arousal, thrust, depth & oral signals when no VaM animation is playing."),
             Row::action("Voice Volume")
                 .detail(format!("{}%", st.voice_vol_pct()))
                 .description("Cycle VAMMoan voice & squish volume (0% to 100%). Updates live during playback!"),
@@ -2754,6 +2772,13 @@ impl MenuHandler for VamAnimMenu {
                                 .store()
                                 .set(K_VOICE_ENABLED, if on { "true" } else { "false" });
                             vam_audio::set_voice_enabled(on);
+                        }
+                        ROW_VISF_VAMMOAN => {
+                            st.visf_vammoan = on;
+                            let _ = g
+                                .store()
+                                .set(K_VISF_VAMMOAN, if on { "true" } else { "false" });
+                            vam_audio::set_visf_vammoan_enabled(on);
                         }
                         ROW_CANCEL_MOVE => {
                             st.cancel_on_move = on;
@@ -3111,12 +3136,62 @@ fn register(m: &mut Mod) {
         });
     }
 
+    // Subscribe to Spicy Manager's live VISF / BBC / Hot-CofVIe audio telemetry (`spicy:audio_state`)
+    // to drive VAMMoan voices & squishes when no VaM animation is active (with 2.5 s stale auto-stop!).
+    {
+        let st = Rc::clone(&state);
+        m.on("spicy:audio_state", move |g, ev| {
+            let Some(payload) = ev.args.str(0) else {
+                return Ok(());
+            };
+            let Some(parsed) = vam_audio::SpicyAudioState::parse(payload) else {
+                return Ok(());
+            };
+            let now_ms = g.now_ms();
+            let need_task = if let Ok(s) = st.try_borrow() {
+                vam_audio::on_spicy_audio_state(parsed, &s.roots, now_ms, s.playback.is_some())
+            } else {
+                false
+            };
+            if need_task {
+                let spawn_now = st
+                    .try_borrow()
+                    .map(|s| s.spicy_audio_task.is_none())
+                    .unwrap_or(false);
+                if spawn_now {
+                    let st_tick = Rc::clone(&st);
+                    let id = g.every(200, move |g| {
+                        let vam_playing = st_tick
+                            .try_borrow()
+                            .map(|s| s.playback.is_some())
+                            .unwrap_or(false);
+                        let keep = vam_audio::tick_spicy_audio(g.now_ms(), vam_playing);
+                        if !keep {
+                            if let Ok(mut s) = st_tick.try_borrow_mut() {
+                                s.spicy_audio_task = None;
+                            }
+                            return Ok(Flow::Stop);
+                        }
+                        Ok(Flow::Continue)
+                    });
+                    if let Ok(mut s) = st.try_borrow_mut() {
+                        s.spicy_audio_task = Some(id);
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+
     // Clean teardown for hot reload & exit (always unfreeze & restore collision on paired peds!).
     {
         let st = Rc::clone(&state);
         m.on_unload(move |g| {
             let mut s = st.borrow_mut();
             if let Some(id) = s.tick_task.take() {
+                let _ = g.cancel(id);
+            }
+            if let Some(id) = s.spicy_audio_task.take() {
                 let _ = g.cancel(id);
             }
             stop_playback_now(g, &mut s);
