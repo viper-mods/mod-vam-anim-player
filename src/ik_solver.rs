@@ -185,8 +185,13 @@ pub struct PedBindRig {
     pub bind_pos: [[f32; 3]; NUM_CANON_BONES],
     /// Bind object-space orientations (un-rotated so `SKEL_ROOT` = identity).
     pub bind_rot: [Quat; NUM_CANON_BONES],
-    /// Exact bind-local rotations (`inv(bind_rot[parent]) * bind_rot[b]`).
+    /// Exact bind-local rotations (`inv(real_parent_bind_rot[b]) * bind_rot[b]`).
     pub bind_local_rot: [Quat; NUM_CANON_BONES],
+    /// Nearest canonical ancestor (`0..NUM_CANON_BONES`, or `u8::MAX` if root) driving bone `b`'s
+    /// real `crSkeletonData` parent (handles intermediate bones like `SKEL_Spine_Root` cleanly!).
+    pub real_parent_canon: [u8; NUM_CANON_BONES],
+    /// Un-rotated bind object rotation of bone `b`'s real `crSkeletonData` parent.
+    pub real_parent_bind_rot: [Quat; NUM_CANON_BONES],
     /// Measured segment lengths & vertical reference planes for ped-adaptive IK scaling
     /// (works identically in GTA VI waist-origin `z_foot ≈ -0.92 m, z_pelvis ≈ -0.02 m`
     /// AND floor-origin `z_foot ≈ +0.08 m, z_pelvis ≈ +0.96 m` coordinates!).
@@ -211,6 +216,8 @@ impl PedBindRig {
             bind_pos: [[0.0; 3]; NUM_CANON_BONES],
             bind_rot: [Quat::IDENTITY; NUM_CANON_BONES],
             bind_local_rot: [Quat::IDENTITY; NUM_CANON_BONES],
+            real_parent_canon: [u8::MAX; NUM_CANON_BONES],
+            real_parent_bind_rot: [Quat::IDENTITY; NUM_CANON_BONES],
             pelvis_z: 0.96,
             ankle_z: 0.08,
             hip_above_ankle: 0.88,
@@ -311,10 +318,13 @@ impl PedBindRig {
         self.r_calf = seg(B_R_CALF, B_R_FOOT, 0.43);
 
         for b in 0..NUM_CANON_BONES {
-            self.bind_local_rot[b] = match CANON_PARENT[b] {
-                Some(p) => self.bind_rot[p].conj().mul(self.bind_rot[b]),
-                None => self.bind_rot[b],
-            };
+            if self.real_parent_canon[b] == u8::MAX {
+                if let Some(p) = CANON_PARENT[b] {
+                    self.real_parent_canon[b] = p as u8;
+                    self.real_parent_bind_rot[b] = self.bind_rot[p];
+                }
+            }
+            self.bind_local_rot[b] = self.real_parent_bind_rot[b].conj().mul(self.bind_rot[b]);
         }
     }
 
@@ -701,22 +711,33 @@ pub fn solve_vam_frame(
             let target_uarm_dir = v_sub(elbow_pos, shoulder_pos);
             let target_farm_dir = v_sub(hand_solved, elbow_pos);
 
-            // Twist reference: align arm bind forward (+Y) consistently with IK bend plane.
+            // Twist reference: align upper arm smoothly using chest-frame swing-twist clamping
+            // (`+/- 60 deg` axial roll relative to clavicle) to prevent candy-wrapper deltoid/bicep twist!
             let ref_normal = if is_left { plane_n } else { v_scale(plane_n, -1.0) };
-            let delta_uarm = align_segment_with_ref(
+            let raw_uarm = align_segment_with_ref(
                 bind_uarm_dir,
                 target_uarm_dir,
                 [0.0, 0.0, 1.0],
                 ref_normal,
-                0.35,
+                0.22,
             );
-            let delta_farm = align_segment_with_ref(
+            let uarm_axis = v_norm(delta_clav.conj().rotate(target_uarm_dir))
+                .unwrap_or([side_sign * 0.707, 0.0, -0.707]);
+            let (sh_swing, sh_twist) = delta_clav.conj().mul(raw_uarm).swing_twist(uarm_axis);
+            let delta_uarm = delta_clav.mul(sh_swing.mul(sh_twist.clamp_angle(1.05)));
+
+            // Forearm twist stabilized relative to posed upper arm (eliminates elbow pinch).
+            let raw_farm = align_segment_with_ref(
                 bind_farm_dir,
                 target_farm_dir,
                 [0.0, 0.0, 1.0],
                 ref_normal,
-                0.45,
+                0.30,
             );
+            let farm_axis = v_norm(delta_uarm.conj().rotate(target_farm_dir))
+                .unwrap_or([side_sign * 0.707, 0.0, -0.707]);
+            let (el_swing, el_twist) = delta_uarm.conj().mul(raw_farm).swing_twist(farm_axis);
+            let delta_farm = delta_uarm.mul(el_swing.mul(el_twist.clamp_angle(1.15)));
             set_bone!(b_uarm, delta_uarm);
             set_bone!(b_farm, delta_farm);
 
@@ -790,21 +811,31 @@ pub fn solve_vam_frame(
             let target_thigh_dir = v_sub(knee_pos, hip_socket);
             let target_calf_dir = v_sub(foot_solved, knee_pos);
 
-            // Leg bend plane normal points along +/- X (lateral right/left).
-            let delta_thigh = align_segment_with_ref(
+            // Leg bend plane normal points along +/- X; clamp axial hip twist (`+/- 50 deg`)
+            // relative to pelvis so glutes & upper thighs deform smoothly without pinching!
+            let raw_thigh = align_segment_with_ref(
                 bind_thigh_dir,
                 target_thigh_dir,
                 [1.0, 0.0, 0.0],
                 plane_n,
-                0.35,
+                0.25,
             );
-            let delta_calf = align_segment_with_ref(
+            let thigh_axis = v_norm(hip_rot.conj().rotate(target_thigh_dir))
+                .unwrap_or([0.0, 0.0, -1.0]);
+            let (hip_swing, hip_twist) = hip_rot.conj().mul(raw_thigh).swing_twist(thigh_axis);
+            let delta_thigh = hip_rot.mul(hip_swing.mul(hip_twist.clamp_angle(0.87)));
+
+            let raw_calf = align_segment_with_ref(
                 bind_calf_dir,
                 target_calf_dir,
                 [1.0, 0.0, 0.0],
                 plane_n,
-                0.45,
+                0.35,
             );
+            let calf_axis = v_norm(delta_thigh.conj().rotate(target_calf_dir))
+                .unwrap_or([0.0, 0.0, -1.0]);
+            let (knee_swing, knee_twist) = delta_thigh.conj().mul(raw_calf).swing_twist(calf_axis);
+            let delta_calf = delta_thigh.mul(knee_swing.mul(knee_twist.clamp_angle(0.60)));
             set_bone!(b_thigh, delta_thigh);
             set_bone!(b_calf, delta_calf);
 
@@ -822,16 +853,24 @@ pub fn solve_vam_frame(
         }
     }
 
-    // 6. Convert Body World Deltas -> Exact RAGE 9 Local Rotations (`local = inv(W_parent) * W_child`)
-    //    Guarantees 0.00 deg rest error on ANY ped skeleton!
+    // 6. Convert Body World Deltas -> Exact RAGE 9 Local Rotations using each bone's REAL
+    //    `crSkeletonData` parent (`real_parent_canon` + `real_parent_bind_rot`), guaranteeing
+    //    0.00 deg rest error even across intermediate bones like `SKEL_Spine_Root`!
     let mut world_obj = [Quat::IDENTITY; NUM_CANON_BONES];
     for b in 0..NUM_BODY_BONES {
         world_obj[b] = wd[b].mul(rig.bind_rot[b]);
         out.world_delta[b] = wd[b];
-        out.local_rot[b] = match CANON_PARENT[b] {
-            Some(p) => world_obj[p].conj().mul(world_obj[b]),
-            None => world_obj[b],
-        };
+        if b == B_ROOT {
+            out.local_rot[b] = world_obj[b];
+        } else {
+            let pc = rig.real_parent_canon[b] as usize;
+            let parent_obj = if pc < NUM_CANON_BONES {
+                wd[pc].mul(rig.real_parent_bind_rot[b])
+            } else {
+                rig.real_parent_bind_rot[b]
+            };
+            out.local_rot[b] = parent_obj.conj().mul(world_obj[b]);
+        }
     }
 
     // 7. 30 Finger Bones (`SKEL_{L,R}_Finger00..42`) from VaM Left/RightHandFingerControl params
@@ -1131,5 +1170,67 @@ mod tests {
         assert!(abs_f32(in_place.root_delta[0]) < 1e-5 && abs_f32(in_place.root_delta[1]) < 1e-5);
         assert!(abs_f32(full.root_delta[0] - 0.8) < 0.02);
         assert!(abs_f32(full.root_delta[1] - 0.5) < 0.02);
+    }
+
+    #[test]
+    fn real_parent_compensation_handles_intermediate_spine_root_with_zero_error() {
+        let mut rig = gta6_waist_origin_rig();
+        // Simulate an intermediate `SKEL_Spine_Root` rotated 90 deg around Z between `SKEL_ROOT`
+        // and `SKEL_Spine0`, while `SKEL_Spine0` has its own non-identity bind rotation!
+        let q_spine_root_bind = Quat::from_axis_angle([0.0, 0.0, 1.0], 1.5708);
+        rig.bind_rot[B_SPINE0] = Quat::from_axis_angle([1.0, 0.0, 0.0], 0.35);
+        rig.real_parent_canon[B_SPINE0] = B_ROOT as u8;
+        rig.real_parent_bind_rot[B_SPINE0] = q_spine_root_bind;
+        rig.recompute_metrics();
+
+        let json = br#"{"Animation":{"Clips":[{"AnimationName":"Twist","AnimationLength":"0.5","Loop":"0","Controllers":[
+            {"Controller":"hipControl","X":[{"t":"0","v":"0","c":"2"}],"Y":[{"t":"0","v":"1.05","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0.2588","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"0.9659","c":"2"}]},
+            {"Controller":"chestControl","X":[{"t":"0","v":"0","c":"2"}],"Y":[{"t":"0","v":"1.26","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"-0.2588","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"0.9659","c":"2"}]},
+            {"Controller":"headControl","X":[{"t":"0","v":"0","c":"2"}],"Y":[{"t":"0","v":"1.62","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]}
+        ]}]}}"#;
+        let arch = parse_vam_scene_json(json, "Twist", 0, 0).expect("parse");
+        let clip = &arch.clips[0];
+        let sf = clip.sample(0.0, None);
+        let pose = solve_vam_frame(clip, &sf, &rig, RootMotionMode::InPlace, false);
+
+        // Reconstruct m_Object[SKEL_Spine0] = (wd[ROOT] * q_spine_root_bind) * local_rot[B_SPINE0]
+        let reconstructed = q_spine_root_bind.mul(pose.local_rot[B_SPINE0]);
+        let expected = pose.world_delta[B_SPINE0].mul(rig.bind_rot[B_SPINE0]);
+        assert!(
+            reconstructed.angle_between(expected) < 1e-4,
+            "real_parent_bind_rot compensation drift: {}",
+            reconstructed.angle_between(expected)
+        );
+    }
+
+    #[test]
+    fn swing_twist_clamps_prevent_arm_and_thigh_candy_wrapper_twist() {
+        let rig = gta6_waist_origin_rig();
+        // Extreme overhead arm raise + high cross-body kick to stress axial roll twist!
+        let json = br#"{"Animation":{"Clips":[{"AnimationName":"Extreme","AnimationLength":"0.5","Loop":"0","Controllers":[
+            {"Controller":"hipControl","X":[{"t":"0","v":"0","c":"2"}],"Y":[{"t":"0","v":"1.05","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"chestControl","X":[{"t":"0","v":"0","c":"2"}],"Y":[{"t":"0","v":"1.26","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"lHandControl","X":[{"t":"0","v":"0.25","c":"2"}],"Y":[{"t":"0","v":"1.75","c":"2"}],"Z":[{"t":"0","v":"-0.25","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"lElbowControl","X":[{"t":"0","v":"-0.20","c":"2"}],"Y":[{"t":"0","v":"1.55","c":"2"}],"Z":[{"t":"0","v":"0.35","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"lFootControl","X":[{"t":"0","v":"0.30","c":"2"}],"Y":[{"t":"0","v":"0.75","c":"2"}],"Z":[{"t":"0","v":"0.45","c":"2"}],"RotX":[{"t":"0","v":"0.585","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"0.811","c":"2"}]},
+            {"Controller":"lKneeControl","X":[{"t":"0","v":"-0.45","c":"2"}],"Y":[{"t":"0","v":"0.95","c":"2"}],"Z":[{"t":"0","v":"0.25","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]}
+        ]}]}}"#;
+        let arch = parse_vam_scene_json(json, "Extreme", 0, 0).expect("parse");
+        let clip = &arch.clips[0];
+        let sf = clip.sample(0.0, None);
+        let pose = solve_vam_frame(clip, &sf, &rig, RootMotionMode::InPlace, false);
+
+        // Verify upper-arm & thigh axial twist stays strictly within anatomical limits!
+        let sh_rel = pose.world_delta[B_L_CLAVICLE].conj().mul(pose.world_delta[B_L_UPPER_ARM]);
+        let uarm_bind = rig.bind_dir(B_L_UPPER_ARM, B_L_FOREARM, [-0.707, 0.0, -0.707]);
+        let uarm_dir_in_clav = sh_rel.rotate(uarm_bind);
+        let (_, sh_tw) = sh_rel.swing_twist(uarm_dir_in_clav);
+        assert!(sh_tw.angle_between(Quat::IDENTITY) <= 1.07, "shoulder twist exceeded clamp: {}", sh_tw.angle_between(Quat::IDENTITY));
+
+        let hip_rel = pose.world_delta[B_PELVIS].conj().mul(pose.world_delta[B_L_THIGH]);
+        let thigh_bind = rig.bind_dir(B_L_THIGH, B_L_CALF, [0.0, 0.0, -1.0]);
+        let thigh_dir_in_pel = hip_rel.rotate(thigh_bind);
+        let (_, hip_tw) = hip_rel.swing_twist(thigh_dir_in_pel);
+        assert!(hip_tw.angle_between(Quat::IDENTITY) <= 0.89, "hip twist exceeded clamp: {}", hip_tw.angle_between(Quat::IDENTITY));
     }
 }

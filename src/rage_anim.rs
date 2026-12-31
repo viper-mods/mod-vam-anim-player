@@ -1,21 +1,28 @@
-//! Full-body + 30-finger + strand-hair + native FaceEngine RAGE 9 animation driver for GTA VI
-//! (`1.0.2.1`), using safe `E9 rel32` / `FF 25` detour chaining across all co-installed mods
-//! (Appearance Menu, Spicy Manager, Hot-CofVIe, VISF, VI CBBE):
+//! Full-body + 30-finger + native Rockstar corrective helper bones (`RB_*`, `BM_*`, `MH_*`,
+//! `SEC_*`) + strand-hair + native FaceEngine RAGE 9 animation driver for GTA VI (`1.0.2.1`),
+//! using safe `E9 rel32` / `FF 25` detour chaining across all co-installed mods (Appearance Menu,
+//! Spicy Manager, Hot-CofVIe, VISF, VI CBBE):
 //!
-//! 1. **Body & 30 Fingers (`crSkeleton::PoseAndUpdateFused` @ `0x04DA_5740` + `crSkeleton::Update`
-//!    @ `0x04DA_4DB0`)**: writes exact solved local rotations (`m_Local[].rot`) and idempotent root
-//!    displacement onto `SKEL_ROOT` while preserving 100% of live bone scales (`m_Local[].scale`,
-//!    keeping Appearance Menu & VI CBBE morphs intact), then rebuilds all `m_Object[]` matrices in
-//!    topological parent-before-child order across `part0` + `part1+` (up to 2,048 bones).
-//! 2. **Strand Hair Sync (`smhGroomInstance::UpdateBBox` @ `0x04ED_DD90` +
+//! 1. **Pre-Expression `crFrame` Injection (`crExpressions::ProcessAll` @ `0x0011_B580`)**:
+//!    caches up to 16 `crFrameData*` layouts lock-free (eliminating double-buffer ping-pong misses
+//!    & log spam) and writes all 57 real-parent-compensated `SKEL_*` `BoneRotation`s (never
+//!    touching `SKEL_ROOT` or `BoneTranslation` in `crFrame`!) plus `FacialTranslation` +
+//!    `GenericControl` switches BEFORE calling original `ProcessAll`, so Rockstar's expression
+//!    engine natively drives EVERY `RB_*` arm/wrist roll, `BM_*`/`MH_*` bicep/elbow/thigh/knee/
+//!    glute morph, `SEC_*` secondary bone, and FaceEngine from the live dance pose!
+//! 2. **Native Pre-FK `frame_data` Injection (`crSkeleton::PoseAndUpdateFused` @ `0x04DA_5740`)**:
+//!    writes solved `SKEL_*` rotations, `SKEL_ROOT` translation, and intermediate non-canonical
+//!    bind rotations directly into `frame_data` via `map[bone_idx]` (`ChannelRecord`) BEFORE
+//!    calling `POSE_ORIG`, so Rockstar's real SIMD FK, Appearance Menu scales/jiggle, and
+//!    `spicy_manager`'s 18 `soft_genital_rig` bones all execute natively on top of the dancing
+//!    pelvis & thighs with ZERO post-FK overwrite and ZERO stretching! Any bone absent from
+//!    `frame_data` falls back to a surgical subtree-only post-pass that never touches `SKEL_Pelvis`
+//!    or unrelated helper/genital bones.
+//! 3. **Strand Hair Sync (`smhGroomInstance::UpdateBBox` @ `0x04ED_DD90` +
 //!    `smhGroomInstance::BuildSimDispatch` @ `0x051F_C540`)**: keeps GTA VI's strand-hair
 //!    quantization AABB centered on the dancing ped's posed `SKEL_Head` and routes active hair
 //!    through Rockstar's skinned `smh_pose` path while dancing (with a clean one-shot sim reset on
 //!    stop) so hair never detaches or flashes.
-//! 3. **Native FaceEngine (`crExpressions::ProcessAll` @ `0x0011_B580`, facial-only)**: caches up
-//!    to 16 `crFrameData*` layouts lock-free (eliminating double-buffer ping-pong misses & log
-//!    spam) and writes ONLY `FacialTranslation` + `GenericControl` switches with `NaN`/sentinel
-//!    guards — never touching `BoneRotation`/`BoneTranslation` in `crFrame`.
 //! 4. **Zero-Cost Idle Fast-Path**: hooks install lazily on first Play; when idle or on any
 //!    non-target ped, every detour executes a single read-only atomic check with ZERO `fetch_add` /
 //!    cache-line writes.
@@ -139,6 +146,38 @@ pub(crate) const MAX_PROP_NODES: usize = 2048;
 /// Multi-buffer `crFrameData*` cache capacity (covers double/triple-buffered frames & outfit swaps).
 pub const DESC_CACHE_CAP: usize = 16;
 const MAX_GROOMS: usize = 32;
+pub(crate) const MAX_INTER_BONES: usize = 8;
+
+/// Exact 12-byte channel map record consumed by `crSkeleton::PoseAndUpdateFused(skel, frame_data, map)`.
+/// Float index in `frame_data` is `(raw & 0x7FFF) as usize` (byte offset `* 4`). Bit 15 (`0x8000`)
+/// marks a shared read-only stand-in channel; `0xFFFF` marks an unmapped channel.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChannelRecord {
+    pub translation: u16,
+    pub rotation: u16,
+    pub scale: u16,
+    pub unused0: u16,
+    pub unused1: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<ChannelRecord>() == 12);
+
+/// Intermediate non-canonical bone sitting on the ancestry chain between two canonical bones
+/// (e.g. `SKEL_Spine_Root` between `SKEL_ROOT` and `SKEL_Spine0`), held at its bind local
+/// rotation so real-parent local rotations achieve exact `0.00 deg` FK reconstruction.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NeutralInterBone {
+    pub bone_idx: i32,
+    pub bind_local_rot: Quat,
+}
+
+impl NeutralInterBone {
+    pub const EMPTY: Self = Self {
+        bone_idx: -1,
+        bind_local_rot: Quat::IDENTITY,
+    };
+}
 
 /// Local/object 48-byte bone transform (`TransformV`, identical ABI to RAGE 9 `crSkeleton`).
 #[repr(C)]
@@ -443,14 +482,18 @@ impl PropNode {
     };
 }
 
-/// Cached topological `crSkeleton` propagation table + live bind rotations.
+/// Cached topological `crSkeleton` propagation table + live bind rotations + `ChannelRecord` map indices.
 #[derive(Clone, Copy)]
 pub(crate) struct SkelPoseCache {
     pub skel_ptr: usize,
+    pub total_bones: u32,
     pub active_bones: u32,
     pub prop_len: usize,
     pub head_slot: u16,
     pub root_bind_local_trans: [f32; 3],
+    pub canon_bone_idx: [i32; NUM_CANON_BONES],
+    pub inter_len: usize,
+    pub inter_bones: [NeutralInterBone; MAX_INTER_BONES],
     pub prop_nodes: [PropNode; MAX_PROP_NODES],
     pub bind_rot: [Quat; NUM_CANON_BONES],
 }
@@ -458,10 +501,14 @@ pub(crate) struct SkelPoseCache {
 impl SkelPoseCache {
     pub const EMPTY: Self = Self {
         skel_ptr: 0,
+        total_bones: 0,
         active_bones: 0,
         prop_len: 0,
         head_slot: INVALID_OFF,
         root_bind_local_trans: [0.0; 3],
+        canon_bone_idx: [-1; NUM_CANON_BONES],
+        inter_len: 0,
+        inter_bones: [NeutralInterBone::EMPTY; MAX_INTER_BONES],
         prop_nodes: [PropNode::EMPTY; MAX_PROP_NODES],
         bind_rot: [Quat::IDENTITY; NUM_CANON_BONES],
     };
@@ -522,6 +569,12 @@ static BLEND_OUT_FROM_W_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000);
 static BLEND_DUR_US: AtomicU64 = AtomicU64::new(250_000);
 static LIVE_CLIP_TIME_BITS: AtomicU32 = AtomicU32::new(0);
 static LIVE_BLEND_DONE: AtomicBool = AtomicBool::new(false);
+static LAST_EVAL_US: AtomicU64 = AtomicU64::new(0);
+static LAST_MISSING_MASK: AtomicU64 = AtomicU64::new(0);
+static LAST_EXPR_VALUES_PTR: AtomicUsize = AtomicUsize::new(0);
+static LAST_EXPR_BODY_MASK: AtomicU64 = AtomicU64::new(0);
+static LAST_EXPR_US: AtomicU64 = AtomicU64::new(0);
+static FIRST_FRAME_LOGGED: AtomicBool = AtomicBool::new(false);
 
 static DESC_CACHE: MultiDescCache = MultiDescCache::new();
 static BAD_DESCS: [AtomicUsize; DESC_CACHE_CAP] = [const { AtomicUsize::new(0) }; DESC_CACHE_CAP];
@@ -690,10 +743,19 @@ pub fn eval_render_timing(
 }
 
 /// Evaluates the active render-thread clip at `now_us` (ZERO heap allocations, ~10 us!),
-/// publishes the solved pose into `PLAN_RING` for paired `crSkeleton::Update` + FaceEngine,
-/// and returns `Some((pose, weight))` while active.
+/// deduplicating calls within the same `< 500 us` frame so `crExpressions::ProcessAll` and
+/// `crSkeleton::PoseAndUpdateFused` consume the exact bit-identical pose with zero time skew!
 #[inline]
 pub(crate) fn eval_live_render_pose(now_us: u64) -> Option<(SolvedPose, f32)> {
+    let last_us = LAST_EVAL_US.load(Ordering::Acquire);
+    if last_us != 0 && now_us.saturating_sub(last_us) < 500 {
+        let p_idx = PLAN_IDX.load(Ordering::Acquire);
+        let plan = unsafe { &*PLAN_RING[p_idx].0.get() };
+        if plan.active && plan.weight > 1e-3 {
+            return Some((plan.pose, plan.weight));
+        }
+    }
+
     let idx = CLIP_IDX.load(Ordering::Acquire) & 1;
     let slot = unsafe { (*CLIP_RING[idx].0.get()).as_ref() }?;
     let epoch_us = PLAY_EPOCH_US.load(Ordering::Acquire);
@@ -727,8 +789,8 @@ pub(crate) fn eval_live_render_pose(now_us: u64) -> Option<(SolvedPose, f32)> {
     let sampled = slot.clip.sample(clip_time, Some(loop_anim));
     let solved = solve_vam_frame(&slot.clip, &sampled, &slot.rig, root_motion, facial);
 
-    // Mirror into PLAN_RING so paired `crSkeleton::Update` & `crExpressions::ProcessAll` on the
-    // same frame read this exact render-FPS frame without re-solving IK!
+    // Mirror into PLAN_RING so paired `crExpressions::ProcessAll`, `PoseAndUpdateFused`, and
+    // `crSkeleton::Update` on the same frame read this exact render-FPS frame without re-solving IK!
     let next = (PLAN_IDX.load(Ordering::Relaxed) + 1) & 3;
     unsafe {
         *PLAN_RING[next].0.get() = PosePlan {
@@ -738,6 +800,7 @@ pub(crate) fn eval_live_render_pose(now_us: u64) -> Option<(SolvedPose, f32)> {
         };
     }
     PLAN_IDX.store(next, Ordering::Release);
+    LAST_EVAL_US.store(now_us.max(1), Ordering::Release);
     FACIAL_ACTIVE.store(solved.face_active, Ordering::Release);
     Some((solved, weight))
 }
@@ -795,6 +858,12 @@ pub fn start_render_playback(
     BLEND_DUR_US.store((blend_ms.max(16) as u64) * 1000, Ordering::Release);
     LIVE_CLIP_TIME_BITS.store(0.0f32.to_bits(), Ordering::Release);
     LIVE_BLEND_DONE.store(false, Ordering::Release);
+    LAST_EVAL_US.store(0, Ordering::Release);
+    LAST_MISSING_MASK.store(0, Ordering::Release);
+    LAST_EXPR_VALUES_PTR.store(0, Ordering::Release);
+    LAST_EXPR_BODY_MASK.store(0, Ordering::Release);
+    LAST_EXPR_US.store(0, Ordering::Release);
+    FIRST_FRAME_LOGGED.store(false, Ordering::Release);
 
     let pnext = (PLAN_IDX.load(Ordering::Relaxed) + 1) & 3;
     unsafe {
@@ -832,6 +901,7 @@ pub fn update_render_options(
     PLAY_LOOP.store(loop_anim, Ordering::Release);
     PLAY_ROOT_FULL.store(root_motion == RootMotionMode::Full, Ordering::Release);
     PLAY_FACIAL.store(facial, Ordering::Release);
+    LAST_EVAL_US.store(0, Ordering::Release);
     if !facial {
         FACIAL_ACTIVE.store(false, Ordering::Release);
     }
@@ -850,6 +920,7 @@ pub fn update_render_rig(target_ped: usize, target_skel: usize, rig: PedBindRig)
     }
     TARGET_PED.store(target_ped, Ordering::Release);
     TARGET_SKEL.store(target_skel, Ordering::Release);
+    LAST_EVAL_US.store(0, Ordering::Release);
     PLAYING_ACTIVE.store(was_active && target_skel != 0, Ordering::Release);
 }
 
@@ -864,6 +935,7 @@ pub fn begin_render_blend_out(now_us: u64) {
     let cur_w = smoothstep01((now_us.saturating_sub(bin_us) as f32) / (bdur_us as f32));
     BLEND_OUT_FROM_W_BITS.store(cur_w.to_bits(), Ordering::Release);
     BLEND_OUT_START_US.store(now_us.max(1), Ordering::Release);
+    LAST_EVAL_US.store(0, Ordering::Release);
 }
 
 #[inline]
@@ -908,6 +980,12 @@ pub fn clear_pose() {
     TARGET_HEAD_SLOT.store(-1, Ordering::Release);
     BLEND_OUT_START_US.store(0, Ordering::Release);
     LIVE_BLEND_DONE.store(false, Ordering::Release);
+    LAST_EVAL_US.store(0, Ordering::Release);
+    LAST_MISSING_MASK.store(0, Ordering::Release);
+    LAST_EXPR_VALUES_PTR.store(0, Ordering::Release);
+    LAST_EXPR_BODY_MASK.store(0, Ordering::Release);
+    LAST_EXPR_US.store(0, Ordering::Release);
+    FIRST_FRAME_LOGGED.store(false, Ordering::Release);
     arm_post_exit_groom_resets();
     wait_in_flight_drain();
     unsafe {
@@ -1056,50 +1134,277 @@ pub(crate) fn parse_frame_dof_entries(desc_ptr: usize, raw: &[u8]) -> Option<Val
     Some(out)
 }
 
-/// Applies ONLY `FacialTranslation` + `GenericControl` facial switches onto a validated `crFrame`
-/// float buffer (`values`), never touching `BoneRotation` or `BoneTranslation` channels.
-pub(crate) unsafe fn apply_facial_to_crframe(
+#[inline]
+unsafe fn read_f32_4(p: *const f32) -> [f32; 4] {
+    [
+        core::ptr::read_unaligned(p),
+        core::ptr::read_unaligned(p.add(1)),
+        core::ptr::read_unaligned(p.add(2)),
+        core::ptr::read_unaligned(p.add(3)),
+    ]
+}
+
+#[inline]
+unsafe fn write_f32_4(p: *mut f32, v: [f32; 4]) {
+    core::ptr::write_unaligned(p, v[0]);
+    core::ptr::write_unaligned(p.add(1), v[1]);
+    core::ptr::write_unaligned(p.add(2), v[2]);
+    core::ptr::write_unaligned(p.add(3), v[3]);
+}
+
+/// Returns `true` if a 4-float RAGE 9 channel holds the `0xFFFF_FFFF` (`NaN`) invalid sentinel
+/// or any non-finite float.
+#[inline]
+fn is_sentinel_4(v: &[f32; 4]) -> bool {
+    v.iter().all(|f| f.to_bits() == 0xFFFF_FFFF) || !v.iter().all(|f| f.is_finite())
+}
+
+/// Pre-expression `crFrame` writer (`crExpressions::ProcessAll` @ `0x0011_B580`):
+/// 1. Writes all active real-parent-compensated `SKEL_*` `BoneRotation`s (`b = 1..58`, NEVER
+///    touching `SKEL_ROOT` or `BoneTranslation` so hair `CopyJob` stays 100% untouched!) onto
+///    non-sentinel `crFrame` channels BEFORE Rockstar's expression engine runs — natively driving
+///    every `RB_*` arm/wrist roll, `BM_*`/`MH_*` bicep/elbow/thigh/knee/glute helper, and `SEC_*`!
+/// 2. Writes `FacialTranslation` + `GenericControl` switches when `pose.face_active && vd.face_dofs > 0`.
+///
+/// Returns `(body_written_mask, body_written_count, face_written_count)`.
+pub(crate) unsafe fn apply_body_and_facial_to_crframe(
     values: *mut f32,
     vd: &ValidatedDesc,
     pose: &SolvedPose,
     weight: f32,
-) -> u64 {
-    if values.is_null() || !pose.face_active || vd.face_dofs == 0 || weight <= 1e-3 {
-        return 0;
+) -> (u64, u64, u64) {
+    if values.is_null() || weight <= 1e-3 {
+        return (0, 0, 0);
     }
     let w = weight.clamp(0.0, 1.0);
-    let mut written = 0u64;
+    let mut body_mask = 0u64;
+    let mut body_written = 0u64;
 
-    for sw in vd.switch_off {
-        if sw != INVALID_OFF && (sw as usize) < vd.max_float_idx {
-            core::ptr::write_unaligned(values.add(sw as usize), 1.0f32);
+    if vd.body_dofs > 0 && pose.bone_mask != 0 {
+        // Start at `b = 1` (`SKEL_Pelvis`..`SKEL_R_Finger42`): NEVER write `B_ROOT` rotation or
+        // `BoneTranslation` in `crExpressions::ProcessAll`!
+        for b in 1..NUM_CANON_BONES {
+            if (pose.bone_mask & (1u64 << b)) == 0 {
+                continue;
+            }
+            let off = vd.bone_rot_off[b];
+            if off == INVALID_OFF || (off as usize) + 4 > vd.max_float_idx {
+                continue;
+            }
+            let p = values.add(off as usize);
+            let cur = read_f32_4(p);
+            if is_sentinel_4(&cur) {
+                continue;
+            }
+            let q_cur = Quat::from_array(cur).normalized();
+            let q_out = if w >= 0.999 {
+                pose.local_rot[b]
+            } else {
+                Quat::slerp(q_cur, pose.local_rot[b], w)
+            };
+            write_f32_4(p, q_out.to_array());
+            body_mask |= 1u64 << b;
+            body_written += 1;
         }
     }
-    for fi in 0..NUM_RAGE_FACE_OUTPUTS {
-        let off = vd.face_off[fi];
-        if off == INVALID_OFF {
+
+    let mut face_written = 0u64;
+    if pose.face_active && vd.face_dofs > 0 {
+        for sw in vd.switch_off {
+            if sw != INVALID_OFF && (sw as usize) < vd.max_float_idx {
+                core::ptr::write_unaligned(values.add(sw as usize), 1.0f32);
+            }
+        }
+        for fi in 0..NUM_RAGE_FACE_OUTPUTS {
+            let off = vd.face_off[fi];
+            if off == INVALID_OFF {
+                continue;
+            }
+            let fw = pose.face_writes[fi];
+            if vd.face_is_pair[fi] && fw.is_pair {
+                if (off as usize) + 2 <= vd.max_float_idx {
+                    let p = values.add(off as usize);
+                    let cx = core::ptr::read_unaligned(p);
+                    let cy = core::ptr::read_unaligned(p.add(1));
+                    core::ptr::write_unaligned(p, blend_frame_scalar(cx, fw.x, w));
+                    core::ptr::write_unaligned(p.add(1), blend_frame_scalar(cy, fw.y, w));
+                    face_written += 1;
+                }
+            } else if !vd.face_is_pair[fi] && !fw.is_pair {
+                if (off as usize) < vd.max_float_idx {
+                    let p = values.add(off as usize);
+                    let cx = core::ptr::read_unaligned(p);
+                    core::ptr::write_unaligned(p, blend_frame_scalar(cx, fw.x, w));
+                    face_written += 1;
+                }
+            }
+        }
+    }
+
+    (body_mask, body_written, face_written)
+}
+
+#[inline]
+fn valid_channel_idx(raw: u16) -> Option<usize> {
+    if raw == 0xFFFF || (raw & 0x8000) != 0 {
+        return None;
+    }
+    let ch = (raw & 0x7FFF) as usize;
+    (ch <= 32_760).then_some(ch)
+}
+
+/// Native pre-FK `frame_data` writer executed BEFORE `POSE_ORIG(skel, frame_data, map)` inside
+/// `crSkeleton::PoseAndUpdateFused` (`0x04DA_5740`):
+/// - Writes `SKEL_ROOT` rotation + translation, intermediate non-canonical bone bind rotations,
+///   and all mapped canonical `SKEL_*` rotations directly into `frame_data` via `map[bone_idx]`.
+/// - Skips `0xFFFF` unmapped channels, `(raw & 0x8000) != 0` shared read-only stand-ins, and
+///   `0xFFFF_FFFF` (`NaN`) sentinels.
+/// - Leaves EVERY `RB_*`, `BM_*`, `MH_*`, `SEC_*`, `part1+`, and `spicy_manager` genital channel
+///   100% untouched so Rockstar SIMD FK, Appearance Menu, and `spicy_manager`'s 18 `soft_genital_rig`
+///   bones execute natively on top of the dancing pelvis & thighs with ZERO stretching!
+///
+/// Returns `(written_bone_mask, root_trans_written, inter_written)`.
+pub(crate) unsafe fn apply_pose_to_frame_data(
+    frame_data: *mut f32,
+    map: *const ChannelRecord,
+    total_bones: usize,
+    cache: &SkelPoseCache,
+    pose: &SolvedPose,
+    weight: f32,
+    root_obj: RawTransformV,
+    already_blended_mask: u64,
+) -> (u64, bool, u32) {
+    if frame_data.is_null()
+        || map.is_null()
+        || (frame_data as usize & 3) != 0
+        || total_bones == 0
+        || weight <= 1e-3
+    {
+        return (0, false, 0);
+    }
+    let w = weight.clamp(0.0, 1.0);
+    let mut written_mask = 0u64;
+    let mut root_t_written = false;
+    let mut inter_written = 0u32;
+
+    let root_obj_q = Quat::from_array(root_obj.rot).normalized();
+    let inv_sx = if root_obj.scale[0].is_finite() && root_obj.scale[0].abs() > 0.05 {
+        1.0 / root_obj.scale[0]
+    } else {
+        1.0
+    };
+    let inv_sy = if root_obj.scale[1].is_finite() && root_obj.scale[1].abs() > 0.05 {
+        1.0 / root_obj.scale[1]
+    } else {
+        1.0
+    };
+    let inv_sz = if root_obj.scale[2].is_finite() && root_obj.scale[2].abs() > 0.05 {
+        1.0 / root_obj.scale[2]
+    } else {
+        1.0
+    };
+
+    // 1. SKEL_ROOT rotation (cancels m_RootObj so m_Object[SKEL_ROOT].rot == IDENTITY) + translation.
+    if (pose.bone_mask & (1u64 << B_ROOT)) != 0 {
+        let rbi = cache.canon_bone_idx[B_ROOT];
+        if rbi >= 0 && (rbi as usize) < total_bones {
+            let rec = core::ptr::read_unaligned(map.add(rbi as usize));
+            let mut root_rot_ok = false;
+            if let Some(ch) = valid_channel_idx(rec.rotation) {
+                let p = frame_data.add(ch);
+                let cur = read_f32_4(p);
+                if !is_sentinel_4(&cur) {
+                    let target_local_q = root_obj_q.conj();
+                    let q_out = if w >= 0.999 {
+                        target_local_q
+                    } else {
+                        Quat::slerp(Quat::from_array(cur).normalized(), target_local_q, w)
+                    };
+                    write_f32_4(p, q_out.to_array());
+                    root_rot_ok = true;
+                }
+            }
+            if let Some(ch) = valid_channel_idx(rec.translation) {
+                let p = frame_data.add(ch);
+                let cur = read_f32_4(p);
+                if !is_sentinel_4(&cur) {
+                    let d_local = root_obj_q.conj().rotate(pose.root_delta);
+                    let target_t = [
+                        cache.root_bind_local_trans[0] + d_local[0] * inv_sx,
+                        cache.root_bind_local_trans[1] + d_local[1] * inv_sy,
+                        cache.root_bind_local_trans[2] + d_local[2] * inv_sz,
+                    ];
+                    let out_t = [
+                        cur[0] + (target_t[0] - cur[0]) * w,
+                        cur[1] + (target_t[1] - cur[1]) * w,
+                        cur[2] + (target_t[2] - cur[2]) * w,
+                        cur[3],
+                    ];
+                    write_f32_4(p, out_t);
+                    root_t_written = true;
+                }
+            }
+            if root_rot_ok && root_t_written {
+                written_mask |= 1u64 << B_ROOT;
+            }
+        }
+    }
+
+    // 2. Neutralize intermediate non-canonical bones (e.g. `SKEL_Spine_Root`) to their bind local
+    //    rotation so real-parent `local_rot[b]` reconstructs exact `m_Object[b]`!
+    for i in 0..cache.inter_len.min(MAX_INTER_BONES) {
+        let ib = cache.inter_bones[i];
+        if ib.bone_idx < 0 || (ib.bone_idx as usize) >= total_bones {
             continue;
         }
-        let fw = pose.face_writes[fi];
-        if vd.face_is_pair[fi] && fw.is_pair {
-            if (off as usize) + 2 <= vd.max_float_idx {
-                let p = values.add(off as usize);
-                let cx = core::ptr::read_unaligned(p);
-                let cy = core::ptr::read_unaligned(p.add(1));
-                core::ptr::write_unaligned(p, blend_frame_scalar(cx, fw.x, w));
-                core::ptr::write_unaligned(p.add(1), blend_frame_scalar(cy, fw.y, w));
-                written += 1;
-            }
-        } else if !vd.face_is_pair[fi] && !fw.is_pair {
-            if (off as usize) < vd.max_float_idx {
-                let p = values.add(off as usize);
-                let cx = core::ptr::read_unaligned(p);
-                core::ptr::write_unaligned(p, blend_frame_scalar(cx, fw.x, w));
-                written += 1;
+        let rec = core::ptr::read_unaligned(map.add(ib.bone_idx as usize));
+        if let Some(ch) = valid_channel_idx(rec.rotation) {
+            let p = frame_data.add(ch);
+            let cur = read_f32_4(p);
+            if !is_sentinel_4(&cur) {
+                let q_out = if w >= 0.999 {
+                    ib.bind_local_rot
+                } else {
+                    Quat::slerp(Quat::from_array(cur).normalized(), ib.bind_local_rot, w)
+                };
+                write_f32_4(p, q_out.to_array());
+                inter_written += 1;
             }
         }
     }
-    written
+
+    // 3. Canonical body + 30 finger rotations (`b = 1..58`).
+    for b in 1..NUM_CANON_BONES {
+        if (pose.bone_mask & (1u64 << b)) == 0 {
+            continue;
+        }
+        let bi = cache.canon_bone_idx[b];
+        if bi < 0 || (bi as usize) >= total_bones {
+            continue;
+        }
+        let rec = core::ptr::read_unaligned(map.add(bi as usize));
+        if let Some(ch) = valid_channel_idx(rec.rotation) {
+            let p = frame_data.add(ch);
+            let cur = read_f32_4(p);
+            if !is_sentinel_4(&cur) {
+                if (already_blended_mask & (1u64 << b)) != 0 && w < 0.999 {
+                    // Already blended by `crExpressions::ProcessAll` on this exact `frame_data`
+                    // during fade-in/out; skip double-blending!
+                    written_mask |= 1u64 << b;
+                    continue;
+                }
+                let q_out = if w >= 0.999 {
+                    pose.local_rot[b]
+                } else {
+                    Quat::slerp(Quat::from_array(cur).normalized(), pose.local_rot[b], w)
+                };
+                write_f32_4(p, q_out.to_array());
+                written_mask |= 1u64 << b;
+            }
+        }
+    }
+
+    (written_mask, root_t_written, inter_written)
 }
 
 /// Pure GTA VI `1.0.2.1` global bone parent resolver:
@@ -1130,13 +1435,14 @@ pub fn resolve_global_parent(
 /// Applies `pose` onto a RAGE 9 `crSkeleton` `pose_buf` (`m_Local[0..active]`, `m_RootObj` at
 /// `active`, `m_Object[0..active]` at `active + 1`) in parent-before-child topological order.
 ///
-/// Key invariants (proven across `PoseAndUpdateFused` + `crSkeleton::Update`):
-/// - Preserves 100% of live bone scales (`m_Local[slot].scale`) and `trans[3]` so Appearance Menu
-///   & VI CBBE morphs stay completely intact.
-/// - Writes exact local rotations onto `m_Local[slot].rot` AND rebuilds all `m_Object[0..active]`
-///   matrices (including all `BM_*`, `MH_*`, `RB_*`, `SEC_*`, and `part1+` clothing/accessories).
-/// - 100% idempotent when called a second time in the same frame from `crSkeleton::Update`
-///   (`is_fused = false`) — zero double-adding of `root_delta` and zero double-blending!
+/// **Surgical subtree mode (`only_bone_mask`)**:
+/// - Only updates canonical bones whose bit is set in `only_bone_mask` AND their strict
+///   topological descendants — skipping every other slot in `m_Local[]` & `m_Object[]`!
+/// - When `only_bone_mask == 0`, returns immediately (zero touches!).
+/// - When `only_bone_mask` contains only missing finger tracks (bits `28..58`), `SKEL_Pelvis`,
+///   Rockstar's `RB_*`/`BM_*`/`MH_*` helper bones, and `spicy_manager`'s 18 `soft_genital_rig`
+///   bones remain 100% untouched!
+/// - Pass `u64::MAX` for full-body fallback when `frame_data` could not be written pre-FK.
 pub(crate) unsafe fn apply_pose_to_skeleton_buffer<F>(
     buf: usize,
     active: usize,
@@ -1144,12 +1450,20 @@ pub(crate) unsafe fn apply_pose_to_skeleton_buffer<F>(
     pose: &SolvedPose,
     weight: f32,
     is_fused: bool,
+    only_bone_mask: u64,
     mut compute_unremapped_parent: F,
 ) -> u64
 where
     F: FnMut(i32) -> Option<RawTransformV>,
 {
-    if buf == 0 || active == 0 || active > 4096 || cache.prop_len == 0 || weight <= 1e-3 {
+    let effective_mask = pose.bone_mask & only_bone_mask;
+    if buf == 0
+        || active == 0
+        || active > 4096
+        || cache.prop_len == 0
+        || weight <= 1e-3
+        || effective_mask == 0
+    {
         return 0;
     }
     let w = weight.clamp(0.0, 1.0);
@@ -1175,6 +1489,9 @@ where
         RawTransformV::IDENTITY
     };
 
+    // Stack bitset tracking which `slot`s were modified so ONLY their strict descendants rebuild
+    // `m_Object[slot]`, leaving unrelated helper/genital bones 100% intact!
+    let mut touched = [0u64; 64]; // 4096 bits
     let mut written = 0u64;
     let n = cache.prop_len.min(MAX_PROP_NODES);
     for i in 0..n {
@@ -1183,6 +1500,15 @@ where
         if slot >= active {
             continue;
         }
+        let ci = node.canon_idx as usize;
+        let is_direct = ci < NUM_CANON_BONES && (effective_mask & (1u64 << ci)) != 0;
+        let parent_touched = node.parent_slot != INVALID_OFF
+            && (node.parent_slot as usize) < active
+            && ((touched[(node.parent_slot as usize) >> 6] >> ((node.parent_slot as usize) & 63)) & 1) != 0;
+        if !is_direct && !parent_touched {
+            continue;
+        }
+
         let local_ptr = (buf + slot * TRANSFORM_V_SIZE) as *mut RawTransformV;
         let mut local = core::ptr::read_unaligned(local_ptr);
         if !local.rot.iter().all(|v| v.is_finite())
@@ -1206,10 +1532,7 @@ where
         let parent_q = Quat::from_array(parent_obj.rot).normalized();
         let cur_local_q = Quat::from_array(local.rot).normalized();
 
-        let ci = node.canon_idx as usize;
-        if ci == B_ROOT {
-            // Neutralize any idle root yaw/lean so m_Object[SKEL_ROOT].rot == IDENTITY when w == 1,
-            // and apply exact idempotent root translation offset relative to bind local trans!
+        if is_direct && ci == B_ROOT {
             let target_local_q = parent_q.conj();
             if is_fused {
                 local.rot = Quat::slerp(cur_local_q, target_local_q, w).to_array();
@@ -1237,7 +1560,7 @@ where
             }
             core::ptr::write_unaligned(local_ptr, local);
             written += 1;
-        } else if ci < NUM_CANON_BONES && (pose.bone_mask & (1u64 << ci)) != 0 {
+        } else if is_direct {
             let target_obj_q = pose.world_delta[ci].mul(cache.bind_rot[ci]);
             let target_local_q = parent_q.conj().mul(target_obj_q);
             if is_fused {
@@ -1252,6 +1575,7 @@ where
 
         let new_obj = RawTransformV::compose_scaled(parent_obj, local);
         core::ptr::write_unaligned((obj_base + slot * TRANSFORM_V_SIZE) as *mut RawTransformV, new_obj);
+        touched[slot >> 6] |= 1u64 << (slot & 63);
     }
 
     written
@@ -1646,15 +1970,21 @@ mod runtime {
 
         let mut cache = SkelPoseCache::EMPTY;
         cache.skel_ptr = skel;
+        cache.total_bones = total as u32;
         cache.active_bones = active as u32;
         cache.root_bind_local_trans = root_local_t;
 
         let mut slot_to_canon = vec![NO_CANON_BONE; active];
+        let mut bone_to_canon = vec![NO_CANON_BONE; total];
         let mut found_any = false;
         for b in 0..NUM_CANON_BONES {
             if let Some(bi) = skeleton_bone_index(skel, CANON_BONE_HASHES[b])
                 .and_then(|v| usize::try_from(v).ok())
             {
+                if bi < total {
+                    cache.canon_bone_idx[b] = bi as i32;
+                    bone_to_canon[bi] = b as u8;
+                }
                 if let Some(obj) = bind_obj_of(&view, bi, part0_count, total, &part0_parents, &extra_parents, &mut memo, 0) {
                     let pos = root_inv.rotate([obj.trans[0], obj.trans[1], obj.trans[2]]);
                     let rot = root_inv.mul(Quat::from_array(obj.rot).normalized());
@@ -1678,6 +2008,52 @@ mod runtime {
                 }
             } else {
                 rig.present[b] = false;
+            }
+        }
+
+        // Resolve each canonical bone's REAL `crSkeletonData` parent bind rotation and nearest
+        // canonical ancestor (handling intermediate bones like `SKEL_Spine_Root` cleanly with
+        // 0.00 deg error!), and record any intermediate non-canonical bones to hold at bind rot!
+        for b in 1..NUM_CANON_BONES {
+            let bi_i = cache.canon_bone_idx[b];
+            if !rig.present[b] || bi_i < 0 {
+                continue;
+            }
+            if let Some(direct_p) = parent_of(bi_i as usize) {
+                if let Some(p_obj) = bind_obj_of(&view, direct_p, part0_count, total, &part0_parents, &extra_parents, &mut memo, 0) {
+                    let p_rot = root_inv.mul(Quat::from_array(p_obj.rot).normalized());
+                    if p_rot.is_finite() {
+                        rig.real_parent_bind_rot[b] = p_rot;
+                    }
+                }
+                let mut cur = direct_p;
+                for _ in 0..16 {
+                    let pc = bone_to_canon[cur];
+                    if pc != NO_CANON_BONE {
+                        rig.real_parent_canon[b] = pc;
+                        break;
+                    }
+                    // Record intermediate non-canonical bone so `apply_pose_to_frame_data` holds
+                    // it at its bind local rotation instead of letting idle lean bleed through!
+                    if cache.inter_len < MAX_INTER_BONES
+                        && !(0..cache.inter_len).any(|k| cache.inter_bones[k].bone_idx == cur as i32)
+                    {
+                        if let Some(loc) = view.read_bind_local(cur) {
+                            let q = Quat::from_array(loc.rot).normalized();
+                            if q.is_finite() {
+                                cache.inter_bones[cache.inter_len] = NeutralInterBone {
+                                    bone_idx: cur as i32,
+                                    bind_local_rot: q,
+                                };
+                                cache.inter_len += 1;
+                            }
+                        }
+                    }
+                    match parent_of(cur) {
+                        Some(next_p) if next_p != cur => cur = next_p,
+                        _ => break,
+                    }
+                }
             }
         }
 
@@ -1734,7 +2110,8 @@ mod runtime {
         if found_any {
             rig.recompute_metrics();
             viper::log!(
-                "vam-anim: bind rig skel={skel:#x} (part0={part0_count} total={total} active={active} part1_linked={part1_linked} | pel_z={:+.2}m ankle_z={:+.2}m span={:.2}m head_z={:+.2}m)",
+                "vam-anim: bind rig skel={skel:#x} (part0={part0_count} total={total} active={active} part1_linked={part1_linked} inter={} | pel_z={:+.2}m ankle_z={:+.2}m span={:.2}m head_z={:+.2}m)",
+                cache.inter_len,
                 rig.pelvis_z,
                 rig.ankle_z,
                 rig.hip_above_ankle,
@@ -1802,11 +2179,14 @@ mod runtime {
             );
             return;
         };
+        let body_n = validated.body_dofs;
         let face_n = validated.face_dofs;
         if DESC_CACHE.insert(validated) {
-            FACE_DOFS_FOUND.store(face_n, Ordering::Relaxed);
+            if face_n > 0 {
+                FACE_DOFS_FOUND.store(face_n, Ordering::Relaxed);
+            }
             viper::log!(
-                "vam-anim: cached crFrameData #{}/{} {seen:#x} ({count} DOFs, {face_n}/21 facial channels)",
+                "vam-anim: cached crFrameData #{}/{} {seen:#x} ({count} DOFs, {body_n}/58 body rots, {face_n}/21 facial channels)",
                 DESC_CACHE.len(),
                 DESC_CACHE_CAP,
             );
@@ -1814,35 +2194,43 @@ mod runtime {
     }
 
     #[inline]
-    unsafe fn apply_skel_pose_common(skel: usize, is_fused: bool) {
-        let c_idx = SKEL_CACHE_IDX.load(Ordering::Acquire);
-        let cache = &*SKEL_CACHE_RING[c_idx].0.get();
-        if cache.skel_ptr != skel || cache.prop_len == 0 {
-            return;
+    unsafe fn read_current_root_obj(skel: usize, active: usize) -> RawTransformV {
+        let buf = core::ptr::read_volatile((skel + SKEL_BUFFER_OFF) as *const usize);
+        if !valid_ptr(buf) || active == 0 || active > 4096 {
+            return RawTransformV::IDENTITY;
         }
-        // On `PoseAndUpdateFused` (`is_fused = true`), evaluate the VaM clip directly at native
-        // render FPS (`60–120 FPS`) using monotonic `sys::now_us()` (zero heap allocs, ~10 us)!
-        // On paired `crSkeleton::Update` (`is_fused = false`), reuse the exact same frame from
-        // `PLAN_RING` idempotently!
-        let (pose, weight) = if is_fused {
-            if let Some((p, w)) = eval_live_render_pose(sys::now_us()) {
-                (p, w)
-            } else {
-                let p_idx = PLAN_IDX.load(Ordering::Acquire);
-                let plan = &*PLAN_RING[p_idx].0.get();
-                if !plan.active || plan.weight <= 1e-3 {
-                    return;
-                }
-                (plan.pose, plan.weight)
+        let raw = core::ptr::read_unaligned((buf + active * TRANSFORM_V_SIZE) as *const RawTransformV);
+        if raw.rot.iter().all(|v| v.is_finite())
+            && raw.trans[0].is_finite()
+            && raw.trans[1].is_finite()
+            && raw.trans[2].is_finite()
+        {
+            RawTransformV {
+                rot: Quat::from_array(raw.rot).normalized().to_array(),
+                trans: raw.trans,
+                scale: if raw.scale[0].is_finite() && raw.scale[0] > 0.01 {
+                    raw.scale
+                } else {
+                    [1.0, 1.0, 1.0, 0.0]
+                },
             }
         } else {
-            let p_idx = PLAN_IDX.load(Ordering::Acquire);
-            let plan = &*PLAN_RING[p_idx].0.get();
-            if !plan.active || plan.weight <= 1e-3 {
-                return;
-            }
-            (plan.pose, plan.weight)
-        };
+            RawTransformV::IDENTITY
+        }
+    }
+
+    #[inline]
+    unsafe fn apply_skel_surgical_fallback(
+        skel: usize,
+        cache: &SkelPoseCache,
+        pose: &SolvedPose,
+        weight: f32,
+        is_fused: bool,
+        missing_mask: u64,
+    ) {
+        if missing_mask == 0 || cache.skel_ptr != skel || cache.prop_len == 0 {
+            return;
+        }
         let buf = core::ptr::read_volatile((skel + SKEL_BUFFER_OFF) as *const usize);
         let active = core::ptr::read_volatile((skel + SKEL_ACTIVE_BONES_OFF) as *const i32);
         if !valid_ptr(buf) || active <= 0 || active as u32 != cache.active_bones {
@@ -1859,9 +2247,10 @@ mod runtime {
             buf,
             active as usize,
             cache,
-            &pose,
+            pose,
             weight,
             is_fused,
+            missing_mask,
             |parent_bi| {
                 let f = compute_fn?;
                 #[repr(C, align(16))]
@@ -1876,27 +2265,103 @@ mod runtime {
         }
     }
 
-    /// Chained post-hook on `crSkeleton::PoseAndUpdateFused(skel, frame_data, map)` (`0x04DA_5740`).
-    /// Zero-write 1-instruction fast-path when idle or on any non-target ped!
+    /// Chained pre-FK + surgical-fallback detour on `crSkeleton::PoseAndUpdateFused(skel, frame_data, map)`
+    /// (`0x04DA_5740`):
+    /// - Zero-write 1-instruction fast-path when idle or on any non-target ped!
+    /// - Writes solved `SKEL_*` rotations & `SKEL_ROOT` translation directly into `frame_data`
+    ///   BEFORE calling `POSE_ORIG`, so Rockstar SIMD FK, Appearance Menu scales/jiggle, and
+    ///   `spicy_manager`'s 18 `soft_genital_rig` bones all run natively on the dancing pelvis!
+    /// - Only touches `m_Object[]` after `POSE_ORIG` for bones absent from `frame_data` (surgical
+    ///   subtree-only, never overwriting `SKEL_Pelvis`, `RB_*`/`BM_*`/`MH_*`, or genital bones!).
     extern "win64" fn skel_pose_update_detour(skel: usize, frame_data: usize, map: usize) {
         let orig_addr = POSE_ORIG.load(Ordering::Acquire);
         let orig: extern "win64" fn(usize, usize, usize) = unsafe { core::mem::transmute(orig_addr) };
-        orig(skel, frame_data, map);
 
-        if !PLAYING_ACTIVE.load(Ordering::Relaxed) {
+        if !PLAYING_ACTIVE.load(Ordering::Relaxed)
+            || skel == 0
+            || skel != TARGET_SKEL.load(Ordering::Relaxed)
+        {
+            orig(skel, frame_data, map);
             return;
         }
-        if skel == 0 || skel != TARGET_SKEL.load(Ordering::Relaxed) {
-            return;
-        }
+
         IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
         POSE_HITS.fetch_add(1, Ordering::Relaxed);
-        unsafe { apply_skel_pose_common(skel, true) };
+
+        let now_us = sys::now_us();
+        let active_pose = eval_live_render_pose(now_us).or_else(|| {
+            let p_idx = PLAN_IDX.load(Ordering::Acquire);
+            let plan = unsafe { &*PLAN_RING[p_idx].0.get() };
+            (plan.active && plan.weight > 1e-3).then_some((plan.pose, plan.weight))
+        });
+
+        let c_idx = SKEL_CACHE_IDX.load(Ordering::Acquire);
+        let cache = unsafe { &*SKEL_CACHE_RING[c_idx].0.get() };
+        let mut missing_mask = 0u64;
+
+        if let Some((ref pose, weight)) = active_pose {
+            if cache.skel_ptr == skel && cache.total_bones > 0 && valid_ptr(frame_data) && valid_ptr(map) {
+                let root_obj = unsafe { read_current_root_obj(skel, cache.active_bones as usize) };
+                let expr_ptr = LAST_EXPR_VALUES_PTR.load(Ordering::Acquire);
+                let expr_us = LAST_EXPR_US.load(Ordering::Acquire);
+                let already_blended = if expr_ptr == frame_data && now_us.saturating_sub(expr_us) < 4000 {
+                    LAST_EXPR_BODY_MASK.load(Ordering::Acquire)
+                } else {
+                    0
+                };
+                let (written_mask, root_t_ok, inter_n) = unsafe {
+                    apply_pose_to_frame_data(
+                        frame_data as *mut f32,
+                        map as *const ChannelRecord,
+                        cache.total_bones as usize,
+                        cache,
+                        pose,
+                        weight,
+                        root_obj,
+                        already_blended,
+                    )
+                };
+                if written_mask != 0 {
+                    DOFS_WRITTEN.fetch_add(written_mask.count_ones() as u64, Ordering::Relaxed);
+                }
+                missing_mask = pose.bone_mask & !written_mask;
+                LAST_MISSING_MASK.store(missing_mask, Ordering::Release);
+
+                if !FIRST_FRAME_LOGGED.swap(true, Ordering::AcqRel) {
+                    viper::log!(
+                        "vam-anim: native pre-FK active (frame_data={}/{} bones, root_t={}, inter={}, surgical_post={})",
+                        written_mask.count_ones(),
+                        pose.bone_mask.count_ones(),
+                        root_t_ok,
+                        inter_n,
+                        missing_mask.count_ones(),
+                    );
+                }
+            } else {
+                missing_mask = pose.bone_mask;
+                LAST_MISSING_MASK.store(missing_mask, Ordering::Release);
+            }
+        }
+
+        // Run Rockstar's SIMD PoseAndUpdateFused + Appearance Menu + spicy_manager soft_genital_rig!
+        orig(skel, frame_data, map);
+
+        if missing_mask != 0 {
+            if let Some((ref pose, weight)) = active_pose {
+                unsafe {
+                    apply_skel_surgical_fallback(skel, cache, pose, weight, true, missing_mask);
+                }
+            }
+        }
+
         IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// Chained post-hook on `crSkeleton::Update(skel)` (`0x04DA_4DB0`).
-    /// Re-applies our pose idempotently if any downstream IK/secondary pass re-runs `Update`.
+    /// When all bones were written natively pre-FK (`LAST_MISSING_MASK == 0`), `m_Local[]` ALREADY
+    /// holds the exact dance pose AND `UPD_ORIG` runs Rockstar FK + `spicy_manager`'s 18 genital
+    /// bones natively — so we do ZERO post-FK writes! Only runs surgical subtree fallback if a
+    /// clip/outfit lacked channels in `frame_data`.
     extern "win64" fn skel_update_detour(skel: usize) {
         let orig_addr = UPD_ORIG.load(Ordering::Acquire);
         let orig: extern "win64" fn(usize) = unsafe { core::mem::transmute(orig_addr) };
@@ -1908,16 +2373,31 @@ mod runtime {
         if skel == 0 || skel != TARGET_SKEL.load(Ordering::Relaxed) {
             return;
         }
+        let missing = LAST_MISSING_MASK.load(Ordering::Acquire);
+        if missing == 0 {
+            return;
+        }
         IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
         UPD_HITS.fetch_add(1, Ordering::Relaxed);
-        unsafe { apply_skel_pose_common(skel, false) };
+        let c_idx = SKEL_CACHE_IDX.load(Ordering::Acquire);
+        let cache = unsafe { &*SKEL_CACHE_RING[c_idx].0.get() };
+        let p_idx = PLAN_IDX.load(Ordering::Acquire);
+        let plan = unsafe { &*PLAN_RING[p_idx].0.get() };
+        if plan.active && plan.weight > 1e-3 {
+            unsafe {
+                apply_skel_surgical_fallback(skel, cache, &plan.pose, plan.weight, false, missing);
+            }
+        }
         IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
     }
 
-    /// Lock-free FACIAL-ONLY pre-expression detour on `crExpressions::ProcessAll` (`0x0011_B580`).
-    /// - Zero-write fast-path whenever idle, facial disabled, or non-target ped.
+    /// Lock-free pre-expression detour on `crExpressions::ProcessAll` (`0x0011_B580`):
+    /// - Zero-write fast-path whenever idle or non-target ped.
     /// - Multi-slot 16-entry `DESC_CACHE` eliminates double-buffer ping-pong misses & log spam.
-    /// - Writes ONLY `FacialTranslation` + `GenericControl` switches (never body/root tracks!).
+    /// - Writes ALL 57 real-parent-compensated `SKEL_*` `BoneRotation`s (`b = 1..58`, NEVER
+    ///   `SKEL_ROOT` or `BoneTranslation`!) BEFORE `EXPR_ORIG`, so Rockstar natively computes
+    ///   EVERY `RB_*` arm/wrist roll, `BM_*`/`MH_*` bicep/elbow/thigh/knee/glute morph, `SEC_*`,
+    ///   and FaceEngine from the live dance pose!
     extern "C" fn expr_process_all_detour(
         a1: usize,
         frame_proxy: usize,
@@ -1932,7 +2412,7 @@ mod runtime {
         let orig: extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> u64 =
             unsafe { core::mem::transmute(orig_addr) };
 
-        if !PLAYING_ACTIVE.load(Ordering::Relaxed) || !FACIAL_ACTIVE.load(Ordering::Relaxed) {
+        if !PLAYING_ACTIVE.load(Ordering::Relaxed) {
             return orig(a1, frame_proxy, a3, a4, a5, a6, a7, a8);
         }
         if !valid_ptr(frame_proxy) {
@@ -1956,17 +2436,27 @@ mod runtime {
                 let desc = core::ptr::read_unaligned((frame + FRAME_OFF_DESC) as *const usize);
                 if valid_ptr(values) && valid_ptr(desc) {
                     if let Some(vd) = DESC_CACHE.lookup(desc) {
-                        let p_idx = PLAN_IDX.load(Ordering::Acquire);
-                        let plan = &*PLAN_RING[p_idx].0.get();
-                        if plan.active && plan.pose.face_active && plan.weight > 1e-3 {
-                            let w = apply_facial_to_crframe(
+                        let now_us = sys::now_us();
+                        let active_pose = eval_live_render_pose(now_us).or_else(|| {
+                            let p_idx = PLAN_IDX.load(Ordering::Acquire);
+                            let plan = &*PLAN_RING[p_idx].0.get();
+                            (plan.active && plan.weight > 1e-3).then_some((plan.pose, plan.weight))
+                        });
+                        if let Some((ref pose, weight)) = active_pose {
+                            let (body_mask, body_w, face_w) = apply_body_and_facial_to_crframe(
                                 values as *mut f32,
                                 vd,
-                                &plan.pose,
-                                plan.weight,
+                                pose,
+                                weight,
                             );
-                            if w > 0 {
-                                DOFS_WRITTEN.fetch_add(w, Ordering::Relaxed);
+                            if body_mask != 0 {
+                                LAST_EXPR_VALUES_PTR.store(values, Ordering::Release);
+                                LAST_EXPR_BODY_MASK.store(body_mask, Ordering::Release);
+                                LAST_EXPR_US.store(now_us, Ordering::Release);
+                            }
+                            let total_w = body_w + face_w;
+                            if total_w > 0 {
+                                DOFS_WRITTEN.fetch_add(total_w, Ordering::Relaxed);
                             }
                         }
                     } else {
@@ -2358,7 +2848,7 @@ mod runtime {
                     any_chained = true;
                 }
                 viper::log!(
-                    "vam-anim: crExpressions::ProcessAll @ {RVA_CR_EXPR_PROCESS_ALL:#x} hooked facial-only ({mode}, orig={:#x})",
+                    "vam-anim: crExpressions::ProcessAll @ {RVA_CR_EXPR_PROCESS_ALL:#x} hooked pre-expr body+face ({mode}, orig={:#x})",
                     EXPR_ORIG.load(Ordering::Acquire)
                 );
             }
@@ -2538,48 +3028,223 @@ mod tests {
     }
 
     #[test]
-    fn crframe_facial_writer_handles_sentinel_nan_and_never_touches_body_dofs() {
+    fn crframe_pre_expr_writes_body_rots_and_face_but_never_root_or_helpers() {
         let mut vd = ValidatedDesc::EMPTY;
         vd.desc_ptr = 0x10f209048;
-        vd.max_float_idx = 16;
-        vd.bone_rot_off[B_PELVIS] = 0; // floats 0..4
-        vd.root_trans_off = 4; // floats 4..8
-        vd.face_off[0] = 8; // jaw pair: floats 8..10
+        vd.max_float_idx = 32;
+        vd.bone_rot_off[B_ROOT] = 0; // floats 0..4 (MUST NEVER be touched in crExpressions!)
+        vd.root_trans_off = 4; // floats 4..8 (MUST NEVER be touched in crExpressions!)
+        vd.bone_rot_off[B_PELVIS] = 8; // floats 8..12 (MUST be written!)
+        vd.bone_rot_off[B_L_UPPER_ARM] = 12; // floats 12..16 (sentinel -> MUST be skipped!)
+        // floats 16..20 represent a Rockstar helper bone (RB_L_ArmRoll -> MUST be untouched!)
+        vd.face_off[0] = 20; // jaw pair: floats 20..22
         vd.face_is_pair[0] = true;
-        vd.face_off[1] = 10; // lid.a scalar: float 10
-        vd.switch_off = [12, 13];
+        vd.face_off[1] = 22; // lid.a scalar: float 22
+        vd.switch_off = [24, 25];
+        vd.body_dofs = 3;
         vd.face_dofs = 2;
 
-        let mut frame = [0.0f32; 16];
-        // Populate body & root channels with distinct sentinel values that MUST remain untouched!
-        frame[0] = 0.11;
-        frame[1] = 0.22;
-        frame[2] = 0.33;
-        frame[3] = 0.91;
-        frame[4] = 1.25;
-        frame[5] = -0.50;
-        frame[6] = 0.75;
-        // Put RAGE 9 invalid sentinel (0xFFFF_FFFF = NaN) into jaw.y and lid.a!
-        frame[8] = 0.0;
-        frame[9] = f32::from_bits(0xFFFF_FFFF);
-        frame[10] = f32::from_bits(0xFFFF_FFFF);
+        let mut frame = [0.0f32; 32];
+        // Root rot & root trans (MUST stay untouched!)
+        frame[0..4].copy_from_slice(&[0.0, 0.0, 0.7071, 0.7071]);
+        frame[4..8].copy_from_slice(&[1.25, -0.50, 0.75, 0.0]);
+        // Pelvis idle rot (valid -> WILL be blended to dance pose!)
+        frame[8..12].copy_from_slice(&[0.0, 0.0, 0.0, 1.0]);
+        // Upper arm sentinel (0xFFFF_FFFF -> MUST be skipped!)
+        for f in &mut frame[12..16] {
+            *f = f32::from_bits(0xFFFF_FFFF);
+        }
+        // Helper bone RB_L_ArmRoll (MUST remain untouched for Rockstar expressions to overwrite!)
+        frame[16..20].copy_from_slice(&[0.11, 0.22, 0.33, 0.91]);
+        // Facial sentinels
+        frame[20] = 0.0;
+        frame[21] = f32::from_bits(0xFFFF_FFFF);
+        frame[22] = f32::from_bits(0xFFFF_FFFF);
 
         let mut pose = SolvedPose::default();
+        let q_pel = Quat::from_axis_angle([0.0, 0.0, 1.0], 0.60);
+        pose.bone_mask = (1u64 << B_ROOT) | (1u64 << B_PELVIS) | (1u64 << B_L_UPPER_ARM);
+        pose.local_rot[B_ROOT] = Quat::from_axis_angle([1.0, 0.0, 0.0], 1.0);
+        pose.local_rot[B_PELVIS] = q_pel;
+        pose.local_rot[B_L_UPPER_ARM] = Quat::from_axis_angle([0.0, 1.0, 0.0], 0.80);
         pose.face_active = true;
         pose.face_writes[0] = crate::ik_solver::RageFaceWrite { id: 0xFFA7_2C3E, is_pair: true, x: 0.2, y: -0.5 };
         pose.face_writes[1] = crate::ik_solver::RageFaceWrite { id: 0x3CAA_0E93, is_pair: false, x: -0.8, y: 0.0 };
 
-        let written = unsafe { apply_facial_to_crframe(frame.as_mut_ptr(), &vd, &pose, 0.5) };
-        assert_eq!(written, 2);
-        // Body & root tracks MUST be 100% untouched!
-        assert_eq!(&frame[0..7], &[0.11, 0.22, 0.33, 0.91, 1.25, -0.50, 0.75]);
+        let (body_mask, body_w, face_w) =
+            unsafe { apply_body_and_facial_to_crframe(frame.as_mut_ptr(), &vd, &pose, 1.0) };
+        assert_eq!(body_mask, 1u64 << B_PELVIS);
+        assert_eq!(body_w, 1);
+        assert_eq!(face_w, 2);
+
+        // SKEL_ROOT rot, SKEL_ROOT trans, sentinel channel, and helper bone MUST be 100% untouched!
+        assert_eq!(&frame[0..4], &[0.0, 0.0, 0.7071, 0.7071]);
+        assert_eq!(&frame[4..8], &[1.25, -0.50, 0.75, 0.0]);
+        assert!(frame[12..16].iter().all(|f| f.to_bits() == 0xFFFF_FFFF));
+        assert_eq!(&frame[16..20], &[0.11, 0.22, 0.33, 0.91]);
+
+        // SKEL_Pelvis MUST now carry the exact solved local rotation for Rockstar expressions!
+        let written_pel = Quat::from_array([frame[8], frame[9], frame[10], frame[11]]);
+        assert!(written_pel.angle_between(q_pel) < 1e-5);
+
         // Facial channels MUST be finite and cleanly blended even from 0xFFFF_FFFF sentinels!
-        assert!(abs_f32(frame[8] - 0.10) < 1e-5);
-        assert!(frame[9].is_finite() && abs_f32(frame[9] - (-0.25)) < 1e-5);
-        assert!(frame[10].is_finite() && abs_f32(frame[10] - (-0.40)) < 1e-5);
-        // GenericControl switches set to 1.0
-        assert_eq!(frame[12], 1.0);
-        assert_eq!(frame[13], 1.0);
+        assert!(abs_f32(frame[20] - 0.20) < 1e-5);
+        assert!(frame[21].is_finite() && abs_f32(frame[21] - (-0.50)) < 1e-5);
+        assert!(frame[22].is_finite() && abs_f32(frame[22] - (-0.80)) < 1e-5);
+        assert_eq!(frame[24], 1.0);
+        assert_eq!(frame[25], 1.0);
+    }
+
+    #[test]
+    fn pre_fk_frame_data_and_surgical_subtree_preserve_spicy_genital_rig_and_helpers() {
+        use crate::ik_solver::B_L_FINGER_BASE;
+        // Synthetic skeleton with 8 bones:
+        // 0: SKEL_ROOT (mapped rot + trans)
+        // 1: SKEL_Spine_Root (intermediate non-canonical bone -> held at bind rot!)
+        // 2: SKEL_Pelvis (mapped rot)
+        // 3: SKEL_L_UpperArm (mapped rot)
+        // 4: RB_L_ArmRoll (Rockstar helper bone -> MUST NOT be touched!)
+        // 5: SPICY_GENITAL_0 (spicy_manager soft_genital_rig spare bone -> MUST NOT be touched!)
+        // 6: SKEL_L_Finger00 (unmapped 0xFFFF in frame_data -> surgical post-pass ONLY!)
+        // 7: SKEL_L_Finger01 (child of Finger00 -> surgical descendant!)
+        let total = 8usize;
+        let mut frame_data = [0.0f32; 40];
+        // Initialize all channels to idle quats / translations
+        frame_data[0..4].copy_from_slice(&[0.0, 0.0, 0.0, 1.0]); // root rot
+        frame_data[4..8].copy_from_slice(&[0.0, 0.0, 0.0, 0.0]); // root trans
+        frame_data[8..12].copy_from_slice(&[0.0, 0.3, 0.0, 0.9539]); // idle Spine_Root lean
+        frame_data[12..16].copy_from_slice(&[0.0, 0.0, 0.0, 1.0]); // pelvis rot
+        frame_data[16..20].copy_from_slice(&[0.0, 0.0, 0.0, 1.0]); // upper arm rot
+        frame_data[20..24].copy_from_slice(&[0.25, 0.0, 0.0, 0.9682]); // RB_L_ArmRoll (MUST stay!)
+        frame_data[24..28].copy_from_slice(&[0.0, 0.5, 0.0, 0.866]); // shared 0x8000 stand-in (MUST stay!)
+
+        let mut map = [ChannelRecord {
+            translation: 0xFFFF,
+            rotation: 0xFFFF,
+            scale: 0xFFFF,
+            unused0: 0,
+            unused1: 0,
+        }; 8];
+        map[0].rotation = 0;
+        map[0].translation = 4;
+        map[1].rotation = 8;
+        map[2].rotation = 12;
+        map[3].rotation = 16;
+        map[4].rotation = 20;
+        // Finger00 intentionally has 0x8000 shared stand-in -> skipped pre-FK, falls to surgical post!
+        map[6].rotation = 0x8000 | 24;
+
+        let mut cache = SkelPoseCache::EMPTY;
+        cache.skel_ptr = 0x2000_0000;
+        cache.total_bones = total as u32;
+        cache.active_bones = total as u32;
+        cache.canon_bone_idx[B_ROOT] = 0;
+        cache.canon_bone_idx[B_PELVIS] = 2;
+        cache.canon_bone_idx[B_L_UPPER_ARM] = 3;
+        cache.canon_bone_idx[B_L_FINGER_BASE] = 6;
+        cache.canon_bone_idx[B_L_FINGER_BASE + 1] = 7;
+        let q_inter_bind = Quat::from_axis_angle([0.0, 0.0, 1.0], 0.25);
+        cache.inter_len = 1;
+        cache.inter_bones[0] = NeutralInterBone { bone_idx: 1, bind_local_rot: q_inter_bind };
+
+        cache.prop_len = 8;
+        cache.prop_nodes[0] = PropNode { slot: 0, parent_slot: INVALID_OFF, parent_bone_idx: -1, canon_idx: B_ROOT as u8 };
+        cache.prop_nodes[1] = PropNode { slot: 1, parent_slot: 0, parent_bone_idx: 0, canon_idx: NO_CANON_BONE };
+        cache.prop_nodes[2] = PropNode { slot: 2, parent_slot: 0, parent_bone_idx: 0, canon_idx: B_PELVIS as u8 };
+        cache.prop_nodes[3] = PropNode { slot: 3, parent_slot: 1, parent_bone_idx: 1, canon_idx: B_L_UPPER_ARM as u8 };
+        cache.prop_nodes[4] = PropNode { slot: 4, parent_slot: 3, parent_bone_idx: 3, canon_idx: NO_CANON_BONE }; // RB_L_ArmRoll
+        cache.prop_nodes[5] = PropNode { slot: 5, parent_slot: 0, parent_bone_idx: 0, canon_idx: NO_CANON_BONE }; // SPICY_GENITAL_0
+        cache.prop_nodes[6] = PropNode { slot: 6, parent_slot: 3, parent_bone_idx: 3, canon_idx: B_L_FINGER_BASE as u8 };
+        cache.prop_nodes[7] = PropNode { slot: 7, parent_slot: 6, parent_bone_idx: 6, canon_idx: (B_L_FINGER_BASE + 1) as u8 };
+
+        let q180 = Quat::from_rot_z(core::f32::consts::PI);
+        let mut root_obj = RawTransformV::IDENTITY;
+        root_obj.rot = q180.to_array();
+
+        let q_pel = Quat::from_axis_angle([0.0, 0.0, 1.0], 0.50);
+        let q_arm = Quat::from_axis_angle([0.0, 1.0, 0.0], 0.90);
+        let q_fin = Quat::from_axis_angle([0.0, 0.0, 1.0], 0.70);
+        let mut pose = SolvedPose::default();
+        pose.root_delta = [0.10, -0.05, -0.15];
+        pose.bone_mask = (1u64 << B_ROOT)
+            | (1u64 << B_PELVIS)
+            | (1u64 << B_L_UPPER_ARM)
+            | (1u64 << B_L_FINGER_BASE);
+        pose.local_rot[B_PELVIS] = q_pel;
+        pose.local_rot[B_L_UPPER_ARM] = q_arm;
+        pose.world_delta[B_L_FINGER_BASE] = q_fin;
+
+        // 1. Pre-FK write into frame_data BEFORE POSE_ORIG
+        let (written_mask, root_t_ok, inter_n) = unsafe {
+            apply_pose_to_frame_data(
+                frame_data.as_mut_ptr(),
+                map.as_ptr(),
+                total,
+                &cache,
+                &pose,
+                1.0,
+                root_obj,
+                0,
+            )
+        };
+        assert!(root_t_ok);
+        assert_eq!(inter_n, 1);
+        assert_eq!(written_mask, (1u64 << B_ROOT) | (1u64 << B_PELVIS) | (1u64 << B_L_UPPER_ARM));
+        let missing_mask = pose.bone_mask & !written_mask;
+        assert_eq!(missing_mask, 1u64 << B_L_FINGER_BASE);
+
+        // Verify root rot cancels 180 deg m_RootObj, root trans is rotated by conj(q180),
+        // Spine_Root is neutralized to bind rot, and RB_L_ArmRoll + shared stand-in are untouched!
+        assert!(Quat::from_array([frame_data[0], frame_data[1], frame_data[2], frame_data[3]]).angle_between(q180.conj()) < 1e-5);
+        assert!(abs_f32(frame_data[4] - (-0.10)) < 1e-5);
+        assert!(abs_f32(frame_data[5] - 0.05) < 1e-5);
+        assert!(abs_f32(frame_data[6] - (-0.15)) < 1e-5);
+        assert!(Quat::from_array([frame_data[8], frame_data[9], frame_data[10], frame_data[11]]).angle_between(q_inter_bind) < 1e-5);
+        assert_eq!(&frame_data[20..24], &[0.25, 0.0, 0.0, 0.9682]); // RB_L_ArmRoll untouched!
+        assert_eq!(&frame_data[24..28], &[0.0, 0.5, 0.0, 0.866]); // shared 0x8000 stand-in untouched!
+
+        // 2. Simulate POSE_ORIG + spicy_manager populating m_Object[] with custom genital transform!
+        let mut skel_buf = vec![RawTransformV::IDENTITY; 2 * total + 1];
+        skel_buf[total] = root_obj;
+        let obj_off = total + 1;
+        // Distinct Rockstar RB_L_ArmRoll + spicy_manager soft_genital_rig transforms in m_Object[]
+        let helper_obj_sentinel = RawTransformV {
+            rot: [0.1, 0.2, 0.3, 0.9273],
+            trans: [-0.25, 0.05, 0.35, 0.0],
+            scale: [1.0, 1.0, 1.0, 0.0],
+        };
+        let genital_obj_sentinel = RawTransformV {
+            rot: [0.0, 0.0, 0.4, 0.9165],
+            trans: [0.0, 0.08, -0.09, 0.0],
+            scale: [1.0, 1.0, 1.0, 0.0],
+        };
+        skel_buf[obj_off + 4] = helper_obj_sentinel;
+        skel_buf[obj_off + 5] = genital_obj_sentinel;
+        skel_buf[7].trans = [0.04, 0.0, 0.0, 0.0]; // Finger01 child length = 4cm
+
+        // Run surgical post-pass ONLY for `missing_mask` (Finger00)!
+        let post_w = unsafe {
+            apply_pose_to_skeleton_buffer(
+                skel_buf.as_mut_ptr() as usize,
+                total,
+                &cache,
+                &pose,
+                1.0,
+                true,
+                missing_mask,
+                |_| None,
+            )
+        };
+        assert_eq!(post_w, 1);
+
+        // Finger00 AND its child Finger01 MUST be updated!
+        assert!(Quat::from_array(skel_buf[obj_off + 6].rot).angle_between(q_fin) < 1e-4);
+        assert!(Quat::from_array(skel_buf[obj_off + 7].rot).angle_between(q_fin) < 1e-4);
+        // RB_L_ArmRoll AND spicy_manager's genital rig MUST be 100% BIT-IDENTICAL / UNTOUCHED!
+        assert_eq!(skel_buf[obj_off + 4].trans, helper_obj_sentinel.trans);
+        assert_eq!(skel_buf[obj_off + 4].rot, helper_obj_sentinel.rot);
+        assert_eq!(skel_buf[obj_off + 5].trans, genital_obj_sentinel.trans);
+        assert_eq!(skel_buf[obj_off + 5].rot, genital_obj_sentinel.rot);
     }
 
     #[test]
@@ -2637,7 +3302,7 @@ mod tests {
 
         // Pass 1: crSkeleton::PoseAndUpdateFused (is_fused = true)
         let w1 = unsafe {
-            apply_pose_to_skeleton_buffer(buf.as_mut_ptr() as usize, active, &cache, &pose, 1.0, true, |_| None)
+            apply_pose_to_skeleton_buffer(buf.as_mut_ptr() as usize, active, &cache, &pose, 1.0, true, u64::MAX, |_| None)
         };
         assert_eq!(w1, 5);
         let obj_off = active + 1;
@@ -2659,7 +3324,7 @@ mod tests {
         // Pass 2: crSkeleton::Update (is_fused = false) in the SAME frame MUST be 100% idempotent
         // (ZERO double-adding of root_delta, ZERO drift)!
         let _ = unsafe {
-            apply_pose_to_skeleton_buffer(buf.as_mut_ptr() as usize, active, &cache, &pose, 1.0, false, |_| None)
+            apply_pose_to_skeleton_buffer(buf.as_mut_ptr() as usize, active, &cache, &pose, 1.0, false, u64::MAX, |_| None)
         };
         assert!(abs_f32(buf[obj_off].trans[2] - snap_root_z) < 1e-5, "double-added root_delta!");
         assert!(abs_f32(buf[obj_off + 5].trans[2] - snap_acc_pos[2]) < 1e-5, "accessory drifted!");
@@ -2668,7 +3333,7 @@ mod tests {
         // crSkeleton::Update, Pass 3 restores the exact dance pose!
         buf[4].rot = Quat::IDENTITY.to_array();
         let _ = unsafe {
-            apply_pose_to_skeleton_buffer(buf.as_mut_ptr() as usize, active, &cache, &pose, 1.0, false, |_| None)
+            apply_pose_to_skeleton_buffer(buf.as_mut_ptr() as usize, active, &cache, &pose, 1.0, false, u64::MAX, |_| None)
         };
         let restored_q = Quat::from_array(buf[obj_off + 4].rot);
         assert!(restored_q.angle_between(q_arm) < 1e-4);

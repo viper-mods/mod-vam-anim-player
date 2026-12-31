@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.0-beta.5
+
+- **Native Rockstar Corrective Helper Bones (`RB_*`, `BM_*`, `MH_*`, `SEC_*`) via Pre-Expression `crFrame` Injection (`0x0011_B580`):** `crExpressions::ProcessAll` now writes all 57 real-parent-compensated `SKEL_*` `BoneRotation`s into `crFrame` BEFORE Rockstar evaluates expressions (never touching `SKEL_ROOT` translation so hair `CopyJob` stays clean). Rockstar's own expression engine now natively drives `RB_L/R_ArmRoll`, `RB_L/R_Wrist01`, `BM_L/R_Bicep`, `MH_L/R_Elbow`, `BM_L/R_Butt`, `MH_L/R_Butt`, `BM_L/R_Thigh*`, `MH_L/R_Knee`, and `SEC_L/R_*_Breast` for the exact dancing pose!
+- **Pre-`POSE_ORIG` `frame_data` Pose Injection (`0x04DA_5740`) — Full `spicy_manager` (`soft_genital_rig`) & `Appearance Menu` Compatibility:** Moved `SKEL_*` pose injection to BEFORE `POSE_ORIG(skel, frame_data, map)` via `ChannelRecord` (`map[bone_idx]`, guarding `0x8000` stand-ins and `0xFFFF_FFFF` sentinels). Rockstar's SIMD `PoseAndUpdateFused`, `Appearance Menu` / `vi_body` scales & jiggle, AND `spicy_manager`'s 18 GPU-skinned genital bones (`soft_genital_rig`) now all execute natively ON TOP OF the dancing pelvis & thighs — eliminating stretched genitals completely!
+- **Surgical Subtree-Only Post-Fallback:** If any channel (e.g. fingers on an idle clip) is absent/read-only in `frame_data`, only that bone's strict descendants are posed post-FK — never overwriting unrelated spare genital bones or Rockstar helper bones.
+- **Real-Parent Bind Compensation & Anatomical Swing-Twist Clamping (`ik_solver.rs`):** Compensates intermediate bones like `SKEL_Spine_Root` to `0.00 deg` rest error and clamps upper-arm (`±60°`), forearm (`±66°`), and hip (`±50°`) axial twist via swing-twist decomposition to prevent candy-wrapper arm and thigh/glute pinching.
+
 ## v0.1.0-beta.4
 
 - **Fixed GTA VI Waist-Origin Leg & Pelvis Geometry (`ik_solver.rs`):** GTA VI's `crSkeleton` origin sits at waist/pelvis height (`GROUND_LOCAL = -1.0 m`, `SKEL_Pelvis ≈ -0.02 m`, `SKEL_L/R_Foot ≈ -0.92 m`), NOT at the floor (`z = 0`). Removed the erroneous `0.02..0.20` ankle clamp and made `PedBindRig` + `solve_vam_frame` fully coordinate-origin invariant (`hip_above_ankle = pelvis_z - ankle_z`, foot targets anchored to real `rig.ankle_z ≈ -0.92 m`, pelvis grounded relative to `rig.pelvis_z`). Fixes pelvis sinking to the pavement and legs folding upward into the torso!
