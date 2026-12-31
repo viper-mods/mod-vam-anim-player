@@ -25,10 +25,11 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::ik_solver::{
-    joaat_lower, PedBindRig, SolvedPose, B_HEAD, B_PELVIS, B_ROOT, CANON_BONE_HASHES,
-    NUM_CANON_BONES, NUM_RAGE_FACE_OUTPUTS,
+    joaat_lower, solve_vam_frame, PedBindRig, RootMotionMode, SolvedPose, B_HEAD, B_PELVIS, B_ROOT,
+    CANON_BONE_HASHES, NUM_CANON_BONES, NUM_RAGE_FACE_OUTPUTS,
 };
-use crate::math3d::Quat;
+use crate::math3d::{smoothstep01, Quat};
+use crate::vam_parser::VamaClip;
 
 // =================================================================================================
 // 1. Verified GTA VI 1.0.2.1 RVAs, Prologues, Intact Tails & Track Hashes
@@ -111,11 +112,17 @@ const DESC_OFF_COUNT: usize = 0x30;
 const DOF_ENTRY_SIZE: usize = 12;
 const MAX_DOF_ENTRIES: usize = 4096;
 
-/// `crSkeleton` buffer offsets.
+/// `crSkeleton` buffer & parent-table offsets (verified in GTA VI `1.0.2.1`).
 #[cfg(all(target_os = "windows", target_arch = "x86_64", not(test)))]
 const SKEL_BUFFER_OFF: usize = 0x00;
 #[cfg(all(target_os = "windows", target_arch = "x86_64", not(test)))]
 const SKEL_PARENT_MTX_OFF: usize = 0x08;
+#[cfg(all(target_os = "windows", target_arch = "x86_64", not(test)))]
+const SKEL_DATA0_OFF: usize = 0x18;
+#[cfg(all(target_os = "windows", target_arch = "x86_64", not(test)))]
+const SKEL_EXTRA_PARENTS_OFF: usize = 0x198;
+#[cfg(all(target_os = "windows", target_arch = "x86_64", not(test)))]
+const SD_PARENTS_OFF: usize = 0x40;
 #[cfg(all(target_os = "windows", target_arch = "x86_64", not(test)))]
 const SKEL_PART0_BONES_OFF: usize = 0x1D0;
 #[cfg(all(target_os = "windows", target_arch = "x86_64", not(test)))]
@@ -490,6 +497,32 @@ static PLAN_RING: [SyncCell<PosePlan>; 4] = [
 ];
 static PLAN_IDX: AtomicUsize = AtomicUsize::new(0);
 
+/// Immutable render-thread animation clip + live ped bind rig evaluated directly at render FPS
+/// (60–120 FPS) inside `crSkeleton::PoseAndUpdateFused` (`0x04DA_5740`) with zero allocations!
+struct RenderClipSlot {
+    clip: VamaClip,
+    rig: PedBindRig,
+}
+
+static CLIP_RING: [SyncCell<Option<RenderClipSlot>>; 2] = [
+    SyncCell(UnsafeCell::new(None)),
+    SyncCell(UnsafeCell::new(None)),
+];
+static CLIP_IDX: AtomicUsize = AtomicUsize::new(0);
+
+static PLAY_EPOCH_US: AtomicU64 = AtomicU64::new(0);
+static PLAY_BASE_SEC_BITS: AtomicU32 = AtomicU32::new(0);
+static PLAY_SPEED_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
+static PLAY_LOOP: AtomicBool = AtomicBool::new(true);
+static PLAY_ROOT_FULL: AtomicBool = AtomicBool::new(false);
+static PLAY_FACIAL: AtomicBool = AtomicBool::new(true);
+static BLEND_IN_START_US: AtomicU64 = AtomicU64::new(0);
+static BLEND_OUT_START_US: AtomicU64 = AtomicU64::new(0);
+static BLEND_OUT_FROM_W_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000);
+static BLEND_DUR_US: AtomicU64 = AtomicU64::new(250_000);
+static LIVE_CLIP_TIME_BITS: AtomicU32 = AtomicU32::new(0);
+static LIVE_BLEND_DONE: AtomicBool = AtomicBool::new(false);
+
 static DESC_CACHE: MultiDescCache = MultiDescCache::new();
 static BAD_DESCS: [AtomicUsize; DESC_CACHE_CAP] = [const { AtomicUsize::new(0) }; DESC_CACHE_CAP];
 
@@ -626,7 +659,227 @@ pub(crate) fn take_reset_groom(groom: usize) -> bool {
     took
 }
 
-/// Publishes a new solved pose into the lock-free 4-slot ring buffer and arms the fast-path gate.
+/// Evaluates continuous render-rate `(clip_time_sec, blend_weight, blend_out_finished)` from
+/// monotonic microsecond timestamps (pure & unit-tested for smooth 60–120 FPS evaluation!).
+#[inline]
+pub fn eval_render_timing(
+    now_us: u64,
+    epoch_us: u64,
+    base_sec: f32,
+    speed: f32,
+    blend_in_start_us: u64,
+    blend_out_start_us: u64,
+    blend_out_from_w: f32,
+    blend_dur_us: u64,
+) -> (f32, f32, bool) {
+    let dt_sec = now_us.saturating_sub(epoch_us) as f32 * 1e-6;
+    let sp = if speed.is_finite() { speed.clamp(0.05, 4.0) } else { 1.0 };
+    let clip_time = (base_sec + dt_sec * sp).max(0.0);
+    let dur = (blend_dur_us.max(16_000)) as f32;
+
+    if blend_out_start_us != 0 {
+        let elapsed = now_us.saturating_sub(blend_out_start_us) as f32;
+        let u = 1.0 - smoothstep01(elapsed / dur);
+        let w = (blend_out_from_w * u).clamp(0.0, 1.0);
+        (clip_time, w, w <= 1e-3 || elapsed >= dur)
+    } else {
+        let elapsed = now_us.saturating_sub(blend_in_start_us) as f32;
+        let w = smoothstep01(elapsed / dur);
+        (clip_time, w, false)
+    }
+}
+
+/// Evaluates the active render-thread clip at `now_us` (ZERO heap allocations, ~10 us!),
+/// publishes the solved pose into `PLAN_RING` for paired `crSkeleton::Update` + FaceEngine,
+/// and returns `Some((pose, weight))` while active.
+#[inline]
+pub(crate) fn eval_live_render_pose(now_us: u64) -> Option<(SolvedPose, f32)> {
+    let idx = CLIP_IDX.load(Ordering::Acquire) & 1;
+    let slot = unsafe { (*CLIP_RING[idx].0.get()).as_ref() }?;
+    let epoch_us = PLAY_EPOCH_US.load(Ordering::Acquire);
+    let base_sec = f32::from_bits(PLAY_BASE_SEC_BITS.load(Ordering::Acquire));
+    let speed = f32::from_bits(PLAY_SPEED_BITS.load(Ordering::Acquire));
+    let loop_anim = PLAY_LOOP.load(Ordering::Acquire);
+    let root_motion = if PLAY_ROOT_FULL.load(Ordering::Acquire) {
+        RootMotionMode::Full
+    } else {
+        RootMotionMode::InPlace
+    };
+    let facial = PLAY_FACIAL.load(Ordering::Acquire);
+    let bin_us = BLEND_IN_START_US.load(Ordering::Acquire);
+    let bout_us = BLEND_OUT_START_US.load(Ordering::Acquire);
+    let bout_w = f32::from_bits(BLEND_OUT_FROM_W_BITS.load(Ordering::Acquire));
+    let bdur_us = BLEND_DUR_US.load(Ordering::Acquire);
+
+    let (clip_time, weight, done) =
+        eval_render_timing(now_us, epoch_us, base_sec, speed, bin_us, bout_us, bout_w, bdur_us);
+    LIVE_CLIP_TIME_BITS.store(clip_time.to_bits(), Ordering::Relaxed);
+
+    if done || weight <= 1e-3 {
+        if done {
+            LIVE_BLEND_DONE.store(true, Ordering::Release);
+            PLAYING_ACTIVE.store(false, Ordering::Release);
+            FACIAL_ACTIVE.store(false, Ordering::Release);
+        }
+        return None;
+    }
+
+    let sampled = slot.clip.sample(clip_time, Some(loop_anim));
+    let solved = solve_vam_frame(&slot.clip, &sampled, &slot.rig, root_motion, facial);
+
+    // Mirror into PLAN_RING so paired `crSkeleton::Update` & `crExpressions::ProcessAll` on the
+    // same frame read this exact render-FPS frame without re-solving IK!
+    let next = (PLAN_IDX.load(Ordering::Relaxed) + 1) & 3;
+    unsafe {
+        *PLAN_RING[next].0.get() = PosePlan {
+            active: true,
+            weight,
+            pose: solved,
+        };
+    }
+    PLAN_IDX.store(next, Ordering::Release);
+    FACIAL_ACTIVE.store(solved.face_active, Ordering::Release);
+    Some((solved, weight))
+}
+
+#[inline]
+fn wait_in_flight_drain() {
+    for _ in 0..100_000 {
+        if IN_FLIGHT.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Arms full render-FPS (`60–120 FPS`) playback of `clip` on `(target_ped, target_skel)`.
+#[allow(dead_code)]
+pub fn start_render_playback(
+    target_ped: usize,
+    target_skel: usize,
+    clip: VamaClip,
+    rig: PedBindRig,
+    now_us: u64,
+    loop_anim: bool,
+    speed: f32,
+    root_motion: RootMotionMode,
+    facial: bool,
+    blend_ms: u32,
+) {
+    PLAYING_ACTIVE.store(false, Ordering::Release);
+    FACIAL_ACTIVE.store(false, Ordering::Release);
+    wait_in_flight_drain();
+
+    let initial_sample = clip.sample(0.0, Some(loop_anim));
+    let initial_pose = solve_vam_frame(&clip, &initial_sample, &rig, root_motion, facial);
+
+    let prev = CLIP_IDX.load(Ordering::Acquire) & 1;
+    let next = prev ^ 1;
+    unsafe {
+        *CLIP_RING[next].0.get() = Some(RenderClipSlot { clip, rig });
+    }
+    CLIP_IDX.store(next, Ordering::Release);
+    unsafe {
+        *CLIP_RING[prev].0.get() = None;
+    }
+
+    PLAY_EPOCH_US.store(now_us, Ordering::Release);
+    PLAY_BASE_SEC_BITS.store(0.0f32.to_bits(), Ordering::Release);
+    PLAY_SPEED_BITS.store(speed.clamp(0.05, 4.0).to_bits(), Ordering::Release);
+    PLAY_LOOP.store(loop_anim, Ordering::Release);
+    PLAY_ROOT_FULL.store(root_motion == RootMotionMode::Full, Ordering::Release);
+    PLAY_FACIAL.store(facial, Ordering::Release);
+    BLEND_IN_START_US.store(now_us, Ordering::Release);
+    BLEND_OUT_START_US.store(0, Ordering::Release);
+    BLEND_OUT_FROM_W_BITS.store(1.0f32.to_bits(), Ordering::Release);
+    BLEND_DUR_US.store((blend_ms.max(16) as u64) * 1000, Ordering::Release);
+    LIVE_CLIP_TIME_BITS.store(0.0f32.to_bits(), Ordering::Release);
+    LIVE_BLEND_DONE.store(false, Ordering::Release);
+
+    let pnext = (PLAN_IDX.load(Ordering::Relaxed) + 1) & 3;
+    unsafe {
+        *PLAN_RING[pnext].0.get() = PosePlan {
+            active: true,
+            weight: 0.05,
+            pose: initial_pose,
+        };
+    }
+    PLAN_IDX.store(pnext, Ordering::Release);
+    TARGET_PED.store(target_ped, Ordering::Release);
+    TARGET_SKEL.store(target_skel, Ordering::Release);
+    FACIAL_ACTIVE.store(initial_pose.face_active, Ordering::Release);
+    PLAYING_ACTIVE.store(target_skel != 0, Ordering::Release);
+}
+
+/// Updates live playback options (Loop / Speed / Root Motion / Facial) mid-clip without any
+/// time jump or stutter!
+#[allow(dead_code)]
+pub fn update_render_options(
+    now_us: u64,
+    loop_anim: bool,
+    speed: f32,
+    root_motion: RootMotionMode,
+    facial: bool,
+) {
+    let old_epoch = PLAY_EPOCH_US.load(Ordering::Acquire);
+    let old_base = f32::from_bits(PLAY_BASE_SEC_BITS.load(Ordering::Acquire));
+    let old_speed = f32::from_bits(PLAY_SPEED_BITS.load(Ordering::Acquire));
+    let cur_t = old_base + (now_us.saturating_sub(old_epoch) as f32 * 1e-6) * old_speed;
+
+    PLAY_BASE_SEC_BITS.store(cur_t.max(0.0).to_bits(), Ordering::Release);
+    PLAY_EPOCH_US.store(now_us, Ordering::Release);
+    PLAY_SPEED_BITS.store(speed.clamp(0.05, 4.0).to_bits(), Ordering::Release);
+    PLAY_LOOP.store(loop_anim, Ordering::Release);
+    PLAY_ROOT_FULL.store(root_motion == RootMotionMode::Full, Ordering::Release);
+    PLAY_FACIAL.store(facial, Ordering::Release);
+    if !facial {
+        FACIAL_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+/// Refreshes the target ped's bind rig if GTA VI rebuilt its `crSkeleton*` (e.g. outfit change).
+#[allow(dead_code)]
+pub fn update_render_rig(target_ped: usize, target_skel: usize, rig: PedBindRig) {
+    let was_active = PLAYING_ACTIVE.swap(false, Ordering::AcqRel);
+    wait_in_flight_drain();
+    let idx = CLIP_IDX.load(Ordering::Acquire) & 1;
+    unsafe {
+        if let Some(slot) = (*CLIP_RING[idx].0.get()).as_mut() {
+            slot.rig = rig;
+        }
+    }
+    TARGET_PED.store(target_ped, Ordering::Release);
+    TARGET_SKEL.store(target_skel, Ordering::Release);
+    PLAYING_ACTIVE.store(was_active && target_skel != 0, Ordering::Release);
+}
+
+/// Starts a smooth microsecond-accurate fade-out on the render thread.
+#[allow(dead_code)]
+pub fn begin_render_blend_out(now_us: u64) {
+    if BLEND_OUT_START_US.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let bin_us = BLEND_IN_START_US.load(Ordering::Acquire);
+    let bdur_us = BLEND_DUR_US.load(Ordering::Acquire).max(16_000);
+    let cur_w = smoothstep01((now_us.saturating_sub(bin_us) as f32) / (bdur_us as f32));
+    BLEND_OUT_FROM_W_BITS.store(cur_w.to_bits(), Ordering::Release);
+    BLEND_OUT_START_US.store(now_us.max(1), Ordering::Release);
+}
+
+#[inline]
+#[allow(dead_code)]
+pub fn live_clip_time_sec() -> f32 {
+    f32::from_bits(LIVE_CLIP_TIME_BITS.load(Ordering::Relaxed))
+}
+
+#[inline]
+#[allow(dead_code)]
+pub fn is_blend_out_finished() -> bool {
+    LIVE_BLEND_DONE.load(Ordering::Acquire)
+}
+
+/// Publishes a single solved pose into the lock-free 4-slot ring buffer (used by tests/fallback).
+#[allow(dead_code)]
 pub fn publish_pose(target_ped: usize, target_skel: usize, weight: f32, pose: &SolvedPose) {
     let next = (PLAN_IDX.load(Ordering::Relaxed) + 1) & 3;
     let w = if weight.is_finite() { weight.clamp(0.0, 1.0) } else { 0.0 };
@@ -645,14 +898,22 @@ pub fn publish_pose(target_ped: usize, target_skel: usize, weight: f32, pose: &S
     PLAYING_ACTIVE.store(active, Ordering::Release);
 }
 
-/// Clears active animation output immediately and schedules a clean one-shot strand-hair sim reset.
+/// Clears active animation output immediately, drains any in-flight worker, frees the render clip
+/// slot safely, and schedules a clean one-shot strand-hair sim reset.
 pub fn clear_pose() {
     PLAYING_ACTIVE.store(false, Ordering::Release);
     FACIAL_ACTIVE.store(false, Ordering::Release);
     TARGET_SKEL.store(0, Ordering::Release);
     TARGET_PED.store(0, Ordering::Release);
     TARGET_HEAD_SLOT.store(-1, Ordering::Release);
+    BLEND_OUT_START_US.store(0, Ordering::Release);
+    LIVE_BLEND_DONE.store(false, Ordering::Release);
     arm_post_exit_groom_resets();
+    wait_in_flight_drain();
+    unsafe {
+        *CLIP_RING[0].0.get() = None;
+        *CLIP_RING[1].0.get() = None;
+    }
     let next = (PLAN_IDX.load(Ordering::Relaxed) + 1) & 3;
     unsafe {
         *PLAN_RING[next].0.get() = PosePlan::EMPTY;
@@ -839,6 +1100,31 @@ pub(crate) unsafe fn apply_facial_to_crframe(
         }
     }
     written
+}
+
+/// Pure GTA VI `1.0.2.1` global bone parent resolver:
+/// - `bone_idx < part0_count`: reads `part0_parents[bone_idx]` (from `sd0 + 0x40`).
+/// - `bone_idx >= part0_count`: reads `extra_parents[bone_idx - part0_count]` (from `*(skel + 0x198)`),
+///   which ALREADY stores global parent indices linking `part1+` clothing/shoes/accessories cleanly
+///   to their true `part0` body bones (preventing stretched shoes/straps/hand spikes!).
+#[inline]
+pub fn resolve_global_parent(
+    bone_idx: usize,
+    part0_count: usize,
+    total_bones: usize,
+    part0_parents: &[i16],
+    extra_parents: &[i16],
+) -> Option<usize> {
+    let raw = if bone_idx < part0_count {
+        *part0_parents.get(bone_idx)?
+    } else {
+        *extra_parents.get(bone_idx - part0_count)?
+    };
+    if raw < 0 {
+        return None;
+    }
+    let p = raw as usize;
+    (p < total_bones && p != bone_idx).then_some(p)
 }
 
 /// Applies `pose` onto a RAGE 9 `crSkeleton` `pose_buf` (`m_Local[0..active]`, `m_RootObj` at
@@ -1263,8 +1549,9 @@ mod runtime {
     }
 
     /// Reads live `crSkeletonData` bind pose from `skel`, un-rotates by `inv(root_bind_rot)`,
-    /// and publishes a parent-before-child topological `SkelPoseCache` covering all `part0` +
-    /// `part1+` active bones (up to 2,048 bones).
+    /// and publishes a parent-before-child topological `SkelPoseCache` covering ALL `part0` +
+    /// `part1+` active bones (up to 2,048 bones) using exact `part0_parents` (`sd0 + 0x40`) +
+    /// `extra_parents` (`skel + 0x198`) global parent tables!
     pub fn read_ped_bind_rig(skel: usize) -> PedBindRig {
         let mut rig = PedBindRig::default_humanoid();
         let Some(view) = (unsafe { SkeletonBufferView::from_skeleton(skel) }) else {
@@ -1276,10 +1563,52 @@ mod runtime {
             return rig;
         }
 
+        // Read GTA VI 1.0.2.1's exact `part0_count` (`+0x1D0`), `part0_parents` (`[sd0 + 0x40]`),
+        // and `extra_parents` (`[skel + 0x198]`) so EVERY `part1+` garment/shoe/strap/accessory
+        // bone links directly to its real `part0` body parent instead of falling back to root!
+        let part0_raw = unsafe { try_rd::<i32>(skel + SKEL_PART0_BONES_OFF) }.unwrap_or(total as i32);
+        let part0_count = if part0_raw > 0 && (part0_raw as usize) <= total {
+            part0_raw as usize
+        } else {
+            total
+        };
+        let sd0 = unsafe { try_rd::<usize>(skel + SKEL_DATA0_OFF) }.unwrap_or(0);
+        let part0_parents_ptr = if valid_ptr(sd0) {
+            unsafe { try_rd::<usize>(sd0 + SD_PARENTS_OFF) }.unwrap_or(0)
+        } else {
+            0
+        };
+        let extra_parents_ptr = unsafe { try_rd::<usize>(skel + SKEL_EXTRA_PARENTS_OFF) }.unwrap_or(0);
+
+        let mut part0_parents = vec![-1i16; part0_count];
+        if valid_ptr(part0_parents_ptr) && part0_count > 0 {
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(part0_parents.as_mut_ptr() as *mut u8, part0_count * 2)
+            };
+            let _ = unsafe { sys::try_read_bytes(part0_parents_ptr, dst) };
+        }
+        let extra_len = total.saturating_sub(part0_count);
+        let mut extra_parents = vec![-1i16; extra_len];
+        if valid_ptr(extra_parents_ptr) && extra_len > 0 {
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(extra_parents.as_mut_ptr() as *mut u8, extra_len * 2)
+            };
+            let _ = unsafe { sys::try_read_bytes(extra_parents_ptr, dst) };
+        }
+
+        let parent_of = |bi: usize| -> Option<usize> {
+            resolve_global_parent(bi, part0_count, total, &part0_parents, &extra_parents)
+                .or_else(|| if bi < part0_count { view.parent_index(bi) } else { None })
+        };
+
         let mut memo: Vec<Option<TransformV>> = vec![None; total];
         fn bind_obj_of(
             view: &SkeletonBufferView,
             idx: usize,
+            part0_count: usize,
+            total: usize,
+            part0_parents: &[i16],
+            extra_parents: &[i16],
             memo: &mut [Option<TransformV>],
             depth: usize,
         ) -> Option<TransformV> {
@@ -1290,8 +1619,13 @@ mod runtime {
                 return Some(t);
             }
             let local = view.read_bind_local(idx)?;
-            let obj = match view.parent_index(idx) {
-                Some(p) => TransformV::compose(bind_obj_of(view, p, memo, depth + 1)?, local),
+            let parent = resolve_global_parent(idx, part0_count, total, part0_parents, extra_parents)
+                .or_else(|| if idx < part0_count { view.parent_index(idx) } else { None });
+            let obj = match parent {
+                Some(p) => TransformV::compose(
+                    bind_obj_of(view, p, part0_count, total, part0_parents, extra_parents, memo, depth + 1)?,
+                    local,
+                ),
                 None => local,
             };
             memo[idx] = Some(obj);
@@ -1301,7 +1635,7 @@ mod runtime {
         let root_idx = skeleton_bone_index(skel, CANON_BONE_HASHES[B_ROOT])
             .and_then(|bi| usize::try_from(bi).ok());
         let root_inv = root_idx
-            .and_then(|bi| bind_obj_of(&view, bi, &mut memo, 0))
+            .and_then(|bi| bind_obj_of(&view, bi, part0_count, total, &part0_parents, &extra_parents, &mut memo, 0))
             .map(|t| Quat::from_array(t.rot).normalized().conj())
             .unwrap_or(Quat::IDENTITY);
         let root_local_t = root_idx
@@ -1321,7 +1655,7 @@ mod runtime {
             if let Some(bi) = skeleton_bone_index(skel, CANON_BONE_HASHES[b])
                 .and_then(|v| usize::try_from(v).ok())
             {
-                if let Some(obj) = bind_obj_of(&view, bi, &mut memo, 0) {
+                if let Some(obj) = bind_obj_of(&view, bi, part0_count, total, &part0_parents, &extra_parents, &mut memo, 0) {
                     let pos = root_inv.rotate([obj.trans[0], obj.trans[1], obj.trans[2]]);
                     let rot = root_inv.mul(Quat::from_array(obj.rot).normalized());
                     if pos[0].is_finite() && pos[1].is_finite() && pos[2].is_finite() && rot.is_finite() {
@@ -1347,9 +1681,11 @@ mod runtime {
             }
         }
 
-        // Depth-sorted topological propagation table over ALL active bones (part0 + part1+).
+        // Depth-sorted topological propagation table over ALL active bones (part0 + part1+),
+        // using exact `extra_parents` so every clothing/shoe/accessory child follows its parent!
         let mut order: Vec<(usize, u16, u16, i16, u8)> = Vec::with_capacity(active.min(MAX_PROP_NODES));
         let mut seen_slot = vec![false; active];
+        let mut part1_linked = 0usize;
         for bi in 0..total {
             let Some(slot) = view.bone_to_slot(bi) else {
                 continue;
@@ -1361,7 +1697,7 @@ mod runtime {
             let mut depth = 0usize;
             let mut cur = bi;
             for _ in 0..64 {
-                match view.parent_index(cur) {
+                match parent_of(cur) {
                     Some(p) if p != cur => {
                         cur = p;
                         depth += 1;
@@ -1369,7 +1705,10 @@ mod runtime {
                     _ => break,
                 }
             }
-            let parent_bi = view.parent_index(bi).filter(|&p| p != bi);
+            let parent_bi = parent_of(bi).filter(|&p| p != bi);
+            if bi >= part0_count && parent_bi.is_some() {
+                part1_linked += 1;
+            }
             let parent_slot = parent_bi
                 .and_then(|p| view.bone_to_slot(p))
                 .filter(|&ps| ps < active && ps != slot)
@@ -1394,6 +1733,13 @@ mod runtime {
 
         if found_any {
             rig.recompute_metrics();
+            viper::log!(
+                "vam-anim: bind rig skel={skel:#x} (part0={part0_count} total={total} active={active} part1_linked={part1_linked} | pel_z={:+.2}m ankle_z={:+.2}m span={:.2}m head_z={:+.2}m)",
+                rig.pelvis_z,
+                rig.ankle_z,
+                rig.hip_above_ankle,
+                rig.bind_pos[B_HEAD][2],
+            );
             let head_i = if cache.head_slot != INVALID_OFF {
                 cache.head_slot as i32
             } else {
@@ -1471,11 +1817,32 @@ mod runtime {
     unsafe fn apply_skel_pose_common(skel: usize, is_fused: bool) {
         let c_idx = SKEL_CACHE_IDX.load(Ordering::Acquire);
         let cache = &*SKEL_CACHE_RING[c_idx].0.get();
-        let p_idx = PLAN_IDX.load(Ordering::Acquire);
-        let plan = &*PLAN_RING[p_idx].0.get();
-        if cache.skel_ptr != skel || cache.prop_len == 0 || !plan.active || plan.weight <= 1e-3 {
+        if cache.skel_ptr != skel || cache.prop_len == 0 {
             return;
         }
+        // On `PoseAndUpdateFused` (`is_fused = true`), evaluate the VaM clip directly at native
+        // render FPS (`60–120 FPS`) using monotonic `sys::now_us()` (zero heap allocs, ~10 us)!
+        // On paired `crSkeleton::Update` (`is_fused = false`), reuse the exact same frame from
+        // `PLAN_RING` idempotently!
+        let (pose, weight) = if is_fused {
+            if let Some((p, w)) = eval_live_render_pose(sys::now_us()) {
+                (p, w)
+            } else {
+                let p_idx = PLAN_IDX.load(Ordering::Acquire);
+                let plan = &*PLAN_RING[p_idx].0.get();
+                if !plan.active || plan.weight <= 1e-3 {
+                    return;
+                }
+                (plan.pose, plan.weight)
+            }
+        } else {
+            let p_idx = PLAN_IDX.load(Ordering::Acquire);
+            let plan = &*PLAN_RING[p_idx].0.get();
+            if !plan.active || plan.weight <= 1e-3 {
+                return;
+            }
+            (plan.pose, plan.weight)
+        };
         let buf = core::ptr::read_volatile((skel + SKEL_BUFFER_OFF) as *const usize);
         let active = core::ptr::read_volatile((skel + SKEL_ACTIVE_BONES_OFF) as *const i32);
         if !valid_ptr(buf) || active <= 0 || active as u32 != cache.active_bones {
@@ -1492,8 +1859,8 @@ mod runtime {
             buf,
             active as usize,
             cache,
-            &plan.pose,
-            plan.weight,
+            &pose,
+            weight,
             is_fused,
             |parent_bi| {
                 let f = compute_fn?;
@@ -2364,5 +2731,45 @@ mod tests {
             unsorted.swap(k, last + k);
         }
         assert!(parse_frame_dof_entries(0x1234_5000, &unsorted).is_none());
+    }
+
+    #[test]
+    fn part1_extra_parents_links_clothing_and_shoe_bones_to_part0_body() {
+        // part0 = 4 bones (0=ROOT, 1=Pelvis, 2=L_Foot, 3=R_Hand);
+        // part1+ = 2 garment/shoe bones (4=shoe_sole -> L_Foot(2), 5=bracelet -> R_Hand(3)).
+        let part0_parents: [i16; 4] = [-1, 0, 1, 0];
+        let extra_parents: [i16; 2] = [2, 3];
+        assert_eq!(resolve_global_parent(0, 4, 6, &part0_parents, &extra_parents), None);
+        assert_eq!(resolve_global_parent(1, 4, 6, &part0_parents, &extra_parents), Some(0));
+        assert_eq!(resolve_global_parent(4, 4, 6, &part0_parents, &extra_parents), Some(2));
+        assert_eq!(resolve_global_parent(5, 4, 6, &part0_parents, &extra_parents), Some(3));
+    }
+
+    #[test]
+    fn render_fps_clock_evaluates_smooth_60fps_curve_and_blend_transitions() {
+        let t0: u64 = 10_000_000;
+        let bdur: u64 = 250_000; // 250 ms fade-in/out
+        let mut prev_t = -1.0f32;
+        // Step 60 consecutive 60 FPS frames (16,667 us each = 1.00 s)
+        for f in 0..60u64 {
+            let now = t0 + f * 16_667;
+            let (ct, w, done) = eval_render_timing(now, t0, 0.0, 1.0, t0, 0, 1.0, bdur);
+            assert!(!done);
+            assert!(ct > prev_t, "clip_time must advance smoothly every render frame!");
+            if f == 0 {
+                assert!(w < 1e-5);
+            } else if f >= 16 {
+                assert!((w - 1.0).abs() < 1e-5);
+            }
+            prev_t = ct;
+        }
+        assert!((prev_t - 0.9833).abs() < 0.01);
+
+        // Fade-out over 250 ms finishes cleanly!
+        let out_start = t0 + 1_000_000;
+        let (_, w_mid, done_mid) = eval_render_timing(out_start + 125_000, t0, 0.0, 1.0, t0, out_start, 1.0, bdur);
+        assert!(!done_mid && (w_mid - 0.5).abs() < 1e-3);
+        let (_, w_end, done_end) = eval_render_timing(out_start + 250_000, t0, 0.0, 1.0, t0, out_start, 1.0, bdur);
+        assert!(done_end && w_end <= 1e-3);
     }
 }

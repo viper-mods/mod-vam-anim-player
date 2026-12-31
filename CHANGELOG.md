@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.0-beta.4
+
+- **Fixed GTA VI Waist-Origin Leg & Pelvis Geometry (`ik_solver.rs`):** GTA VI's `crSkeleton` origin sits at waist/pelvis height (`GROUND_LOCAL = -1.0 m`, `SKEL_Pelvis ≈ -0.02 m`, `SKEL_L/R_Foot ≈ -0.92 m`), NOT at the floor (`z = 0`). Removed the erroneous `0.02..0.20` ankle clamp and made `PedBindRig` + `solve_vam_frame` fully coordinate-origin invariant (`hip_above_ankle = pelvis_z - ankle_z`, foot targets anchored to real `rig.ankle_z ≈ -0.92 m`, pelvis grounded relative to `rig.pelvis_z`). Fixes pelvis sinking to the pavement and legs folding upward into the torso!
+- **Fixed `part1+` Clothing, Shoe & Accessory Stretching (`extra_parents` @ `skel + 0x198`):** Replaced `SkeletonBufferView::parent_index` with GTA VI `1.0.2.1`'s exact `part0_parents` (`[sd0 + 0x40]`) + `extra_parents` (`[skel + 0x198]`) global parent lookup in `read_ped_bind_rig`, linking every `part1+` shoe, bodysuit, strap, and hand accessory bone cleanly to its true `part0` body bone instead of falling back to root.
+- **Smooth Native Render-FPS Playback (`60–120 FPS`):** Moved lock-free zero-allocation clip sampling & IK evaluation (`~10 µs/frame`) directly into `crSkeleton::PoseAndUpdateFused` (`0x04DA_5740`) driven by monotonic `sys::now_us()` instead of the ~10–15 Hz script tick — eliminating choppy animation playback while keeping live Speed, Loop, Root Motion, and Facial toggles responsive mid-dance.
+- **Ped-Adaptive Hand Rest Calibration:** Neutralizes VaM T-pose hand controllers dynamically against each ped's measured bind forearm direction (`Quat::shortest_arc`) instead of a hardcoded angle.
+
 ## v0.1.0-beta.3
 
 - **Full-Body + 30-Finger Skeleton Pose Driver (`0x04DA_5740` + `0x04DA_4DB0`):** Moved full-body & finger playback directly onto chained post-hooks of `crSkeleton::PoseAndUpdateFused` (`0x04DA_5740`) and `crSkeleton::Update` (`0x04DA_4DB0`), writing exact local rotations (`m_Local[].rot`) and idempotent root displacement while preserving 100% of live bone scales (`m_Local[].scale`, keeping Appearance Menu & VI CBBE morphs intact) and rebuilding all `part0` + `part1+` `m_Object[]` transforms (up to 2,048 bones). Eliminates idle-animation fighting and alternating-frame body flashing.

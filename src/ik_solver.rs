@@ -187,9 +187,12 @@ pub struct PedBindRig {
     pub bind_rot: [Quat; NUM_CANON_BONES],
     /// Exact bind-local rotations (`inv(bind_rot[parent]) * bind_rot[b]`).
     pub bind_local_rot: [Quat; NUM_CANON_BONES],
-    /// Measured segment lengths for ped-adaptive IK scaling.
-    pub hip_z: f32,
+    /// Measured segment lengths & vertical reference planes for ped-adaptive IK scaling
+    /// (works identically in GTA VI waist-origin `z_foot ≈ -0.92 m, z_pelvis ≈ -0.02 m`
+    /// AND floor-origin `z_foot ≈ +0.08 m, z_pelvis ≈ +0.96 m` coordinates!).
+    pub pelvis_z: f32,
     pub ankle_z: f32,
+    pub hip_above_ankle: f32,
     pub l_upper_arm: f32,
     pub l_forearm: f32,
     pub r_upper_arm: f32,
@@ -201,16 +204,16 @@ pub struct PedBindRig {
 }
 
 impl PedBindRig {
-    /// Standard GTA VI humanoid bind rig (matches Lucia / Jason `vi_skeleton` proportions)
-    /// used as fallback and for offline unit tests.
+    /// Standard floor-origin humanoid bind rig (used as fallback and for offline unit tests).
     pub fn default_humanoid() -> Self {
         let mut rig = Self {
             present: [true; NUM_CANON_BONES],
             bind_pos: [[0.0; 3]; NUM_CANON_BONES],
             bind_rot: [Quat::IDENTITY; NUM_CANON_BONES],
             bind_local_rot: [Quat::IDENTITY; NUM_CANON_BONES],
-            hip_z: 0.96,
+            pelvis_z: 0.96,
             ankle_z: 0.08,
+            hip_above_ankle: 0.88,
             l_upper_arm: 0.29,
             l_forearm: 0.25,
             r_upper_arm: 0.29,
@@ -272,19 +275,31 @@ impl PedBindRig {
         };
         let min_ankle = if self.present[B_L_FOOT] && self.present[B_R_FOOT] {
             self.bind_pos[B_L_FOOT][2].min(self.bind_pos[B_R_FOOT][2])
+        } else if self.present[B_L_FOOT] {
+            self.bind_pos[B_L_FOOT][2]
+        } else if self.present[B_R_FOOT] {
+            self.bind_pos[B_R_FOOT][2]
         } else {
-            0.08
+            -0.92
         };
-        self.ankle_z = if min_ankle.is_finite() { min_ankle.clamp(0.02, 0.20) } else { 0.08 };
-        let hip_raw = if self.present[B_PELVIS] {
-            self.bind_pos[B_PELVIS][2] - self.bind_pos[B_ROOT][2]
+        // NEVER clamp ankle_z to positive [0.02..0.20]: GTA VI's crSkeleton origin sits at waist
+        // height (GROUND_LOCAL = -1.0 m), so SKEL_L/R_Foot live at z ≈ -0.92 m!
+        self.ankle_z = if min_ankle.is_finite() && min_ankle > -2.5 && min_ankle < 2.5 {
+            min_ankle
         } else {
-            0.96
+            -0.92
         };
-        self.hip_z = if hip_raw.is_finite() && hip_raw > 0.45 && hip_raw < 1.50 {
-            hip_raw
+        let pel_z = if self.present[B_PELVIS] && self.bind_pos[B_PELVIS][2].is_finite() {
+            self.bind_pos[B_PELVIS][2]
         } else {
-            0.96
+            self.ankle_z + 0.90
+        };
+        self.pelvis_z = pel_z;
+        let span = self.pelvis_z - self.ankle_z;
+        self.hip_above_ankle = if span.is_finite() && span > 0.40 && span < 1.50 {
+            span
+        } else {
+            0.88
         };
         self.l_upper_arm = seg(B_L_UPPER_ARM, B_L_FOREARM, 0.29);
         self.l_forearm = seg(B_L_FOREARM, B_L_HAND, 0.25);
@@ -446,12 +461,12 @@ fn vam_rest_foot_quat() -> Quat {
     Quat::from_axis_angle([1.0, 0.0, 0.0], -1.25)
 }
 
-/// Rest-pose orientation of VaM `lHandControl` / `rHandControl` relative to GTA VI A-pose hands:
-/// GTA VI's bind hands hang ~45 deg downward from horizontal, whereas DAZ G2F T-pose hands are horizontal.
+/// Rest-pose orientation of VaM `lHandControl` / `rHandControl` relative to this ped's live
+/// forearm-to-hand bind direction (automatically handles A-pose 45 deg, T-pose 0 deg, or
+/// hanging 90 deg arms without hardcoded angles!).
 #[inline]
-fn vam_rest_hand_quat(is_left: bool) -> Quat {
-    let roll = if is_left { -0.785 } else { 0.785 }; // +/- 45 deg around +Y forward
-    Quat::from_axis_angle([0.0, 1.0, 0.0], roll)
+fn vam_rest_hand_quat(side_sign: f32, bind_farm_dir: [f32; 3]) -> Quat {
+    Quat::shortest_arc([side_sign, 0.0, 0.0], bind_farm_dir)
 }
 
 /// Maps the 16 canonical VaM facial channels onto GTA VI's 21 verified `FacialTranslation` IDs.
@@ -512,16 +527,21 @@ pub fn solve_vam_frame(
 
     // Un-yaw rotation aligning frame-0 VaM facing direction onto GTA VI +Y forward.
     let q_unyaw = Quat::from_rot_z(-clip.anchor_yaw_rad);
-    let scale_z = (rig.hip_z / VAM_REF_HIP_Z).clamp(0.70, 1.35);
+    // Scale vertically using ped's TRUE hip-above-ankle height (coordinate-origin invariant:
+    // works identically for GTA VI waist-origin `pelvis≈0, ankle≈-0.92` and floor-origin rigs!).
+    let vam_hip_above_foot = (VAM_REF_HIP_Z - 0.044).max(0.50);
+    let scale_z = (rig.hip_above_ankle / vam_hip_above_foot).clamp(0.70, 1.35);
 
-    // Helper: convert a VaM controller into anchored RAGE 9 Z-up coordinates.
+    // Helper: convert a VaM controller into anchored RAGE 9 Z-up coordinates in the ped's
+    // live skeleton Z frame (so `p_raw.z == clip.min_foot_z` lands at `rig.ankle_z` and
+    // standing hip lands right at `rig.pelvis_z`!).
     let ctrl_r = |c: VamCtrl| -> Option<([f32; 3], Quat)> {
         let sc = frame.ctrls[c as usize];
         if !sc.present || !v_is_finite(sc.pos_u) || !sc.rot_u.is_finite() {
             return None;
         }
         let p_raw = unity_pos_to_rage(sc.pos_u);
-        // Strip frame-0 horizontal offset and rotate by -anchor_yaw; rebase floor height.
+        // Strip frame-0 horizontal offset and rotate by -anchor_yaw; map floor height to rig.ankle_z.
         let p_rel = [
             p_raw[0] - clip.anchor_hip_r[0],
             p_raw[1] - clip.anchor_hip_r[1],
@@ -536,7 +556,7 @@ pub fn solve_vam_frame(
     // 1. Root & Pelvis
     let (hip_pos, hip_rot) = ctrl_r(VamCtrl::Hip)
         .or_else(|| ctrl_r(VamCtrl::Pelvis))
-        .unwrap_or(([0.0, 0.0, rig.hip_z], Quat::IDENTITY));
+        .unwrap_or(([0.0, 0.0, rig.pelvis_z], Quat::IDENTITY));
 
     // In-place strips ongoing XY travel so the ped dances on the spot; Full preserves travel.
     let root_xy = match root_motion {
@@ -546,9 +566,10 @@ pub fn solve_vam_frame(
     let shift_xy = [hip_pos[0] - root_xy[0], hip_pos[1] - root_xy[1]];
     let adj = |p: [f32; 3]| -> [f32; 3] { [p[0] - shift_xy[0], p[1] - shift_xy[1], p[2]] };
 
-    // Clamp pelvis Z so feet/pelvis never tunnel below asphalt (`z >= 0.12 m`).
-    let hip_z_clamped = hip_pos[2].clamp(0.18, rig.hip_z * 1.45);
-    out.root_delta = [root_xy[0], root_xy[1], hip_z_clamped - rig.hip_z];
+    // Clamp pelvis Z relative to this ped's real ankle plane so hips never sink below pavement
+    // while preserving full squats, kneeling, and jumps!
+    let hip_z_clamped = hip_pos[2].clamp(rig.ankle_z + 0.14, rig.pelvis_z + 0.55);
+    out.root_delta = [root_xy[0], root_xy[1], hip_z_clamped - rig.pelvis_z];
 
     let mut wd = [Quat::IDENTITY; NUM_CANON_BONES];
     let mut mask = 0u64;
@@ -699,9 +720,9 @@ pub fn solve_vam_frame(
             set_bone!(b_uarm, delta_uarm);
             set_bone!(b_farm, delta_farm);
 
-            // Hand orientation: VaM hand controller neutralized by G2F->A-pose rest offset,
+            // Hand orientation: VaM hand controller neutralized by ped-adaptive T-pose -> bind rest offset,
             // softly clamped within anatomical wrist range (+/- 80 deg) relative to forearm.
-            let raw_hand_delta = hand_rot_raw.mul(vam_rest_hand_quat(is_left).conj());
+            let raw_hand_delta = hand_rot_raw.mul(vam_rest_hand_quat(side_sign, bind_farm_dir).conj());
             let wrist_rel = delta_farm.conj().mul(raw_hand_delta).clamp_angle(1.40);
             set_bone!(b_hand, delta_farm.mul(wrist_rel));
         } else {
@@ -891,6 +912,87 @@ mod tests {
         assert!(pose.world_delta[B_PELVIS].angle_between(Quat::IDENTITY) < 1e-3);
         assert!(pose.world_delta[B_SPINE5].angle_between(Quat::IDENTITY) < 1e-2);
         assert!(pose.world_delta[B_HEAD].angle_between(Quat::IDENTITY) < 1e-3);
+    }
+
+    /// Builds a realistic GTA VI RAGE 9 waist-origin bind rig (`GROUND_LOCAL = -1.0 m`,
+    /// `SKEL_ROOT = 0.0`, `SKEL_Pelvis = -0.02`, `SKEL_L/R_Foot = -0.92`, `SKEL_Head = +0.66`)
+    /// with non-identity L/R flipped bone bind rotations (matching GTA VI `crSkeletonData`).
+    fn gta6_waist_origin_rig() -> PedBindRig {
+        let mut rig = PedBindRig::default_humanoid();
+        for b in 0..NUM_CANON_BONES {
+            if b != B_ROOT {
+                rig.bind_pos[b][2] -= 1.00;
+            }
+        }
+        // Real GTA VI limbs have non-identity local axes (+X along bone, flipped signs on L vs R)!
+        rig.bind_rot[B_PELVIS] = Quat::from_axis_angle([0.0, 0.0, 1.0], 1.5708);
+        rig.bind_rot[B_L_THIGH] = Quat::from_axis_angle([0.0, 1.0, 0.0], 1.5708);
+        rig.bind_rot[B_L_CALF] = Quat::from_axis_angle([0.0, 1.0, 0.0], 1.5708);
+        rig.bind_rot[B_L_FOOT] = Quat::from_axis_angle([1.0, 0.0, 0.0], -0.45);
+        rig.bind_rot[B_R_THIGH] = Quat::from_axis_angle([0.0, 1.0, 0.0], -1.5708)
+            .mul(Quat::from_axis_angle([0.0, 0.0, 1.0], core::f32::consts::PI));
+        rig.bind_rot[B_R_CALF] = rig.bind_rot[B_R_THIGH];
+        rig.bind_rot[B_R_FOOT] = Quat::from_axis_angle([1.0, 0.0, 0.0], 0.45);
+        rig.bind_rot[B_L_UPPER_ARM] = Quat::from_axis_angle([0.0, 1.0, 0.0], 0.785);
+        rig.bind_rot[B_R_UPPER_ARM] = Quat::from_axis_angle([0.0, 1.0, 0.0], -0.785)
+            .mul(Quat::from_axis_angle([1.0, 0.0, 0.0], core::f32::consts::PI));
+        rig.recompute_metrics();
+        rig
+    }
+
+    #[test]
+    fn gta6_waist_origin_rig_keeps_pelvis_upright_and_legs_pointing_down() {
+        let rig = gta6_waist_origin_rig();
+        assert!(rig.ankle_z < -0.80 && rig.ankle_z > -1.00, "ankle_z={}", rig.ankle_z);
+        assert!(rig.pelvis_z < 0.05 && rig.pelvis_z > -0.10, "pelvis_z={}", rig.pelvis_z);
+        assert!(rig.hip_above_ankle > 0.80 && rig.hip_above_ankle < 1.00);
+
+        // Standing VaM rest pose (hip Y=1.05, l/rFoot Y=0.044, knees forward at Y=0.53)
+        let json = br#"{"Animation":{"Clips":[{"AnimationName":"Stand","AnimationLength":"0.5","Loop":"0","Controllers":[
+            {"Controller":"hipControl","X":[{"t":"0","v":"0","c":"2"}],"Y":[{"t":"0","v":"1.05","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"chestControl","X":[{"t":"0","v":"0","c":"2"}],"Y":[{"t":"0","v":"1.26","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"headControl","X":[{"t":"0","v":"0","c":"2"}],"Y":[{"t":"0","v":"1.62","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"lFootControl","X":[{"t":"0","v":"-0.095","c":"2"}],"Y":[{"t":"0","v":"0.044","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0.585","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"0.811","c":"2"}]},
+            {"Controller":"rFootControl","X":[{"t":"0","v":"0.095","c":"2"}],"Y":[{"t":"0","v":"0.044","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0.585","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"0.811","c":"2"}]},
+            {"Controller":"lKneeControl","X":[{"t":"0","v":"-0.095","c":"2"}],"Y":[{"t":"0","v":"0.53","c":"2"}],"Z":[{"t":"0","v":"0.08","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"rKneeControl","X":[{"t":"0","v":"0.095","c":"2"}],"Y":[{"t":"0","v":"0.53","c":"2"}],"Z":[{"t":"0","v":"0.08","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]}
+        ]}]}}"#;
+        let arch = parse_vam_scene_json(json, "Stand", 0, 0).expect("parse");
+        let clip = &arch.clips[0];
+        let sf = clip.sample(0.0, None);
+        let pose = solve_vam_frame(clip, &sf, &rig, RootMotionMode::InPlace, false);
+
+        // Pelvis must stay upright at standing height (root_delta.z ≈ 0, NEVER sinking to pavement!)
+        assert!(abs_f32(pose.root_delta[2]) < 0.05, "pelvis sank! root_delta={:?}", pose.root_delta);
+        // Both thighs & calves MUST point straight DOWN (-Z), NEVER folding up into torso!
+        for &(b, name) in &[
+            (B_L_THIGH, "L_Thigh"),
+            (B_L_CALF, "L_Calf"),
+            (B_R_THIGH, "R_Thigh"),
+            (B_R_CALF, "R_Calf"),
+        ] {
+            let dir = pose.world_delta[b].rotate([0.0, 0.0, -1.0]);
+            assert!(dir[2] < -0.92, "{name} folded upward! dir={dir:?}");
+        }
+        // Feet must remain flat (residual tilt < 15 deg from identity)
+        assert!(pose.world_delta[B_L_FOOT].angle_between(Quat::IDENTITY) < 0.25);
+        assert!(pose.world_delta[B_R_FOOT].angle_between(Quat::IDENTITY) < 0.25);
+
+        // Also test real 012-Cyber-Striptease frame 0 on the GTA VI waist-origin rig!
+        let p012 = fixture_path("cyber-striptease/Saves/scene/CuddleMocap/012 Cyber Striptease.json.gz");
+        if let Some(bytes) = gunzip_file(&p012) {
+            let a012 = parse_vam_scene_json(&bytes, "012", bytes.len() as u64, 1).expect("parse 012");
+            let c0 = &a012.clips[0];
+            let f0 = c0.sample(0.0, None);
+            let p0 = solve_vam_frame(c0, &f0, &rig, RootMotionMode::InPlace, true);
+            assert!(abs_f32(p0.root_delta[2]) < 0.12, "012 frame 0 pelvis sank: {:?}", p0.root_delta);
+            let lt = p0.world_delta[B_L_THIGH].rotate([0.0, 0.0, -1.0]);
+            let rt = p0.world_delta[B_R_THIGH].rotate([0.0, 0.0, -1.0]);
+            let lc = p0.world_delta[B_L_CALF].rotate([0.0, 0.0, -1.0]);
+            let rc = p0.world_delta[B_R_CALF].rotate([0.0, 0.0, -1.0]);
+            assert!(lt[2] < -0.75 && rt[2] < -0.75, "012 thighs folded up! lt={lt:?} rt={rt:?}");
+            assert!(lc[2] < -0.75 && rc[2] < -0.75, "012 calves folded up! lc={lc:?} rc={rc:?}");
+        }
     }
 
     /// Inflates a `.json.gz` file using `miniz_oxide` (zero extra test dependencies!).

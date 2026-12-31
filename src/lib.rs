@@ -35,8 +35,6 @@ use viper::{Flow, Game, Key, Mod, Ped, Result, TaskId};
 use viper::TaskId;
 
 use crate::fs_scan::{cache_path_for, ScannedFile};
-#[cfg(not(test))]
-use crate::ik_solver::solve_vam_frame;
 use crate::ik_solver::{PedBindRig, RootMotionMode};
 #[cfg(not(test))]
 use crate::math3d::abs_f32;
@@ -569,7 +567,7 @@ fn player_wants_cancel(g: &Game<'_>) -> bool {
 }
 
 #[cfg(not(test))]
-fn begin_blend_out(st: &mut ModState, now_ms: u64) {
+fn begin_blend_out(g: &Game<'_>, st: &mut ModState, now_ms: u64) {
     let bms = st.blend_ms;
     if let Some(pb) = st.playback.as_mut() {
         if pb.phase == PlayPhase::Active {
@@ -577,7 +575,21 @@ fn begin_blend_out(st: &mut ModState, now_ms: u64) {
             pb.phase = PlayPhase::BlendingOut;
             pb.blend_out_start_ms = now_ms;
             pb.blend_out_from_w = cur_w;
+            rage_anim::begin_render_blend_out(monotonic_now_us(g));
         }
+    }
+}
+
+#[cfg(not(test))]
+fn sync_live_render_options(g: &Game<'_>, st: &ModState) {
+    if st.playback.is_some() {
+        rage_anim::update_render_options(
+            monotonic_now_us(g),
+            st.loop_anim,
+            st.speed(),
+            st.root_motion,
+            st.facial_enabled,
+        );
     }
 }
 
@@ -600,7 +612,7 @@ fn start_clip_playback(
         return Ok(());
     }
 
-    let (target_mode, clip_label) = {
+    let (target_mode, clip_label, clip_clone, loop_anim, speed, root_motion, facial, blend_ms) = {
         let mut st = state.borrow_mut();
         let arch = match st.ensure_source_loaded(source_idx) {
             Ok(a) => a,
@@ -618,7 +630,17 @@ fn start_clip_playback(
         } else {
             format!("{} / {}", cl.segment, cl.name)
         };
-        (st.target_mode, lbl)
+        let clip_clone = cl.clone();
+        (
+            st.target_mode,
+            lbl,
+            clip_clone,
+            st.loop_anim,
+            st.speed(),
+            st.root_motion,
+            st.facial_enabled,
+            st.blend_ms,
+        )
     };
 
     let Some(ped) = find_target_ped(g, target_mode, 0) else {
@@ -640,6 +662,20 @@ fn start_clip_playback(
     let rig = rage_anim::read_ped_bind_rig(skel);
     let now_us = monotonic_now_us(g);
     let ped_addr = ped.address();
+
+    // Hand clip + live rig directly to the render-FPS solver (60–120 FPS inside PoseAndUpdateFused!).
+    rage_anim::start_render_playback(
+        ped_addr,
+        skel,
+        clip_clone,
+        rig,
+        now_us,
+        loop_anim,
+        speed,
+        root_motion,
+        facial,
+        blend_ms,
+    );
 
     {
         let mut st = state.borrow_mut();
@@ -695,8 +731,6 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             menu_open,
             speed,
             loop_anim,
-            root_motion,
-            facial,
             blend_ms,
             elapsed_in_ms,
         ) = {
@@ -708,8 +742,6 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                 st.menu_open,
                 st.speed(),
                 st.loop_anim,
-                st.root_motion,
-                st.facial_enabled,
                 st.blend_ms,
                 pb.elapsed_in_ms,
             )
@@ -746,7 +778,7 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             if st.playback.as_ref().is_some_and(|p| p.phase == PlayPhase::Active) {
                 viper::log!("vam-anim: blending out (player movement/combat input)");
             }
-            begin_blend_out(&mut st, now_ms);
+            begin_blend_out(g, &mut st, now_ms);
         }
 
         // Refresh bind rig if ped skeleton rebuilt (e.g., outfit change or body pack swap).
@@ -757,17 +789,24 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         if let Some(pb) = st.playback.as_mut() {
             if pb.last_skel_ptr != skel {
                 pb.last_skel_ptr = skel;
-                pb.bind_rig = rage_anim::read_ped_bind_rig(skel);
+                let new_rig = rage_anim::read_ped_bind_rig(skel);
+                pb.bind_rig = new_rig;
+                rage_anim::update_render_rig(ped.address(), skel, new_rig);
             }
         }
 
-        // Advance monotonic microsecond timeline and compute smooth blend weight.
-        let (phase, clip_time, weight, rig, src_idx, clip_idx) = {
+        // Mirror render-thread clip time for UI & check blend-out / non-looping completion.
+        let (phase, clip_time, weight, src_idx, clip_idx) = {
             let pb = st.playback.as_mut().unwrap();
             let dt_us = now_us.saturating_sub(pb.last_tick_us).min(250_000);
             pb.last_tick_us = now_us;
             pb.elapsed_in_ms = pb.elapsed_in_ms.saturating_add(dt_us / 1000);
-            pb.clip_time_sec += (dt_us as f32 * 1e-6) * speed;
+            let live_t = rage_anim::live_clip_time_sec();
+            if live_t > 0.0 && live_t.is_finite() {
+                pb.clip_time_sec = live_t;
+            } else {
+                pb.clip_time_sec += (dt_us as f32 * 1e-6) * speed;
+            }
             let w = compute_blend_weight(
                 pb.phase,
                 pb.elapsed_in_ms,
@@ -775,26 +814,22 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                 pb.blend_out_from_w,
                 blend_ms,
             );
-            (pb.phase, pb.clip_time_sec, w, pb.bind_rig, pb.source_idx, pb.clip_idx)
+            (pb.phase, pb.clip_time_sec, w, pb.source_idx, pb.clip_idx)
         };
 
-        if phase == PlayPhase::BlendingOut && weight <= 1e-3 {
+        if phase == PlayPhase::BlendingOut && (weight <= 1e-3 || rage_anim::is_blend_out_finished()) {
             rage_anim::clear_pose();
             st.playback = None;
             st.tick_task = None;
             return Ok(Flow::Stop);
         }
 
-        let Some((solved, clip_dur)) = st
+        let Some(clip_dur) = st
             .sources
             .get(src_idx)
             .and_then(|s| s.loaded.as_ref())
             .and_then(|a| a.clips.get(clip_idx))
-            .map(|clip| {
-                let sampled = clip.sample(clip_time, Some(loop_anim));
-                let solved = solve_vam_frame(clip, &sampled, &rig, root_motion, facial);
-                (solved, clip.duration_sec)
-            })
+            .map(|clip| clip.duration_sec)
         else {
             rage_anim::clear_pose();
             st.playback = None;
@@ -805,10 +840,9 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         // End-of-clip smooth blend-out when non-looping.
         if !loop_anim && phase == PlayPhase::Active && clip_time >= clip_dur {
             viper::log!("vam-anim: blending out (clip finished)");
-            begin_blend_out(&mut st, now_ms);
+            begin_blend_out(g, &mut st, now_ms);
         }
 
-        rage_anim::publish_pose(ped.address(), skel, weight, &solved);
         Ok(Flow::Continue)
     });
     state.borrow_mut().tick_task = Some(id);
@@ -1008,10 +1042,12 @@ impl MenuHandler for VamAnimMenu {
                         ROW_LOOP => {
                             st.loop_anim = on;
                             let _ = g.store().set(K_LOOP, if on { "true" } else { "false" });
+                            sync_live_render_options(g, &st);
                         }
                         ROW_FACIAL => {
                             st.facial_enabled = on;
                             let _ = g.store().set(K_FACIAL, if on { "true" } else { "false" });
+                            sync_live_render_options(g, &st);
                         }
                         ROW_CANCEL_MOVE => {
                             st.cancel_on_move = on;
@@ -1043,7 +1079,7 @@ impl MenuHandler for VamAnimMenu {
                     if let Some((si, ci)) = action {
                         start_clip_playback(g, &self.state, si, ci)?;
                     } else if self.state.borrow().playback.is_some() {
-                        begin_blend_out(&mut self.state.borrow_mut(), g.now_ms());
+                        begin_blend_out(g, &mut self.state.borrow_mut(), g.now_ms());
                         let _ = g.notify("Stopping VaM animation...");
                     } else {
                         menu.push(self.build_files_page());
@@ -1069,6 +1105,7 @@ impl MenuHandler for VamAnimMenu {
                     let (idx, sp) = {
                         let mut st = self.state.borrow_mut();
                         st.speed_idx = (st.speed_idx + 1) % SPEED_PRESETS.len();
+                        sync_live_render_options(g, &st);
                         (st.speed_idx, st.speed())
                     };
                     let _ = g.store().set(K_SPEED_IDX, idx);
@@ -1084,6 +1121,7 @@ impl MenuHandler for VamAnimMenu {
                             RootMotionMode::InPlace => RootMotionMode::Full,
                             RootMotionMode::Full => RootMotionMode::InPlace,
                         };
+                        sync_live_render_options(g, &st);
                         st.root_motion
                     };
                     let _ = g.store().set(
@@ -1205,7 +1243,7 @@ fn register(m: &mut Mod) {
                 (s.playback.is_some(), s.last_selected_clip)
             };
             if playing {
-                begin_blend_out(&mut st.borrow_mut(), g.now_ms());
+                begin_blend_out(g, &mut st.borrow_mut(), g.now_ms());
                 let _ = g.notify("Stopping VaM animation...");
             } else if let Some((si, ci)) = last {
                 start_clip_playback(g, &st, si, ci)?;
