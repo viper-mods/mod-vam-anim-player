@@ -259,6 +259,7 @@ pub struct AnimHookDiagnostics {
     pub dofs_written: u64,
     pub face_dofs_found: u32,
     pub cached_descs: u32,
+    pub active_slots: u32,
     pub pose_hooked: bool,
     pub hair_hooked: bool,
     pub face_hooked: bool,
@@ -537,13 +538,8 @@ impl ChainRestore {
 struct SyncCell<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for SyncCell<T> {}
 
-static PLAN_RING: [SyncCell<PosePlan>; 4] = [
-    SyncCell(UnsafeCell::new(PosePlan::EMPTY)),
-    SyncCell(UnsafeCell::new(PosePlan::EMPTY)),
-    SyncCell(UnsafeCell::new(PosePlan::EMPTY)),
-    SyncCell(UnsafeCell::new(PosePlan::EMPTY)),
-];
-static PLAN_IDX: AtomicUsize = AtomicUsize::new(0);
+/// Maximum simultaneous animated ped slots (Slot 0 = Actor A, Slot 1 = Partner B).
+pub const MAX_SLOTS: usize = 2;
 
 /// Immutable render-thread animation clip + live ped bind rig + smooth temporal pole filter
 /// evaluated directly at render FPS (60–120 FPS) inside `crExpressions::ProcessAll` /
@@ -554,14 +550,71 @@ struct RenderClipSlot {
     temporal: UnsafeCell<LimbIkTemporalState>,
 }
 
-static TEMPORAL_BUSY: AtomicBool = AtomicBool::new(false);
+/// Complete lock-free per-actor playback state (one per simultaneous ped slot).
+struct ActorSlotState {
+    active: AtomicBool,
+    target_ped: AtomicUsize,
+    target_skel: AtomicUsize,
+    head_slot: AtomicI32,
+    plan_ring: [SyncCell<PosePlan>; 4],
+    plan_idx: AtomicUsize,
+    clip_ring: [SyncCell<Option<RenderClipSlot>>; 2],
+    clip_idx: AtomicUsize,
+    skel_cache_ring: [SyncCell<SkelPoseCache>; 2],
+    skel_cache_idx: AtomicUsize,
+    last_eval_us: AtomicU64,
+    last_missing_mask: AtomicU64,
+    last_expr_values_ptr: AtomicUsize,
+    last_expr_body_mask: AtomicU64,
+    last_expr_us: AtomicU64,
+    first_frame_logged: AtomicBool,
+    temporal_busy: AtomicBool,
+}
 
-static CLIP_RING: [SyncCell<Option<RenderClipSlot>>; 2] = [
-    SyncCell(UnsafeCell::new(None)),
-    SyncCell(UnsafeCell::new(None)),
-];
-static CLIP_IDX: AtomicUsize = AtomicUsize::new(0);
+impl ActorSlotState {
+    const fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            target_ped: AtomicUsize::new(0),
+            target_skel: AtomicUsize::new(0),
+            head_slot: AtomicI32::new(-1),
+            plan_ring: [
+                SyncCell(UnsafeCell::new(PosePlan::EMPTY)),
+                SyncCell(UnsafeCell::new(PosePlan::EMPTY)),
+                SyncCell(UnsafeCell::new(PosePlan::EMPTY)),
+                SyncCell(UnsafeCell::new(PosePlan::EMPTY)),
+            ],
+            plan_idx: AtomicUsize::new(0),
+            clip_ring: [SyncCell(UnsafeCell::new(None)), SyncCell(UnsafeCell::new(None))],
+            clip_idx: AtomicUsize::new(0),
+            skel_cache_ring: [
+                SyncCell(UnsafeCell::new(SkelPoseCache::EMPTY)),
+                SyncCell(UnsafeCell::new(SkelPoseCache::EMPTY)),
+            ],
+            skel_cache_idx: AtomicUsize::new(0),
+            last_eval_us: AtomicU64::new(0),
+            last_missing_mask: AtomicU64::new(0),
+            last_expr_values_ptr: AtomicUsize::new(0),
+            last_expr_body_mask: AtomicU64::new(0),
+            last_expr_us: AtomicU64::new(0),
+            first_frame_logged: AtomicBool::new(false),
+            temporal_busy: AtomicBool::new(false),
+        }
+    }
 
+    fn reset_counters(&self) {
+        self.last_eval_us.store(0, Ordering::Release);
+        self.last_missing_mask.store(0, Ordering::Release);
+        self.last_expr_values_ptr.store(0, Ordering::Release);
+        self.last_expr_body_mask.store(0, Ordering::Release);
+        self.last_expr_us.store(0, Ordering::Release);
+        self.first_frame_logged.store(false, Ordering::Release);
+    }
+}
+
+static SLOTS: [ActorSlotState; MAX_SLOTS] = [ActorSlotState::new(), ActorSlotState::new()];
+
+/// Shared microsecond master clock synchronizing Slot 0 (Actor A) & Slot 1 (Partner B) with 0 drift!
 static PLAY_EPOCH_US: AtomicU64 = AtomicU64::new(0);
 static PLAY_BASE_SEC_BITS: AtomicU32 = AtomicU32::new(0);
 static PLAY_SPEED_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
@@ -574,21 +627,9 @@ static BLEND_OUT_FROM_W_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000);
 static BLEND_DUR_US: AtomicU64 = AtomicU64::new(250_000);
 static LIVE_CLIP_TIME_BITS: AtomicU32 = AtomicU32::new(0);
 static LIVE_BLEND_DONE: AtomicBool = AtomicBool::new(false);
-static LAST_EVAL_US: AtomicU64 = AtomicU64::new(0);
-static LAST_MISSING_MASK: AtomicU64 = AtomicU64::new(0);
-static LAST_EXPR_VALUES_PTR: AtomicUsize = AtomicUsize::new(0);
-static LAST_EXPR_BODY_MASK: AtomicU64 = AtomicU64::new(0);
-static LAST_EXPR_US: AtomicU64 = AtomicU64::new(0);
-static FIRST_FRAME_LOGGED: AtomicBool = AtomicBool::new(false);
 
 static DESC_CACHE: MultiDescCache = MultiDescCache::new();
 static BAD_DESCS: [AtomicUsize; DESC_CACHE_CAP] = [const { AtomicUsize::new(0) }; DESC_CACHE_CAP];
-
-static SKEL_CACHE_RING: [SyncCell<SkelPoseCache>; 2] = [
-    SyncCell(UnsafeCell::new(SkelPoseCache::EMPTY)),
-    SyncCell(UnsafeCell::new(SkelPoseCache::EMPTY)),
-];
-static SKEL_CACHE_IDX: AtomicUsize = AtomicUsize::new(0);
 
 static POSE_RESTORE: SyncCell<ChainRestore> = SyncCell(UnsafeCell::new(ChainRestore::EMPTY));
 static UPD_RESTORE: SyncCell<ChainRestore> = SyncCell(UnsafeCell::new(ChainRestore::EMPTY));
@@ -602,9 +643,6 @@ static FACIAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static GROOM_RESET_PENDING: AtomicBool = AtomicBool::new(false);
 
 static IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
-static TARGET_PED: AtomicUsize = AtomicUsize::new(0);
-static TARGET_SKEL: AtomicUsize = AtomicUsize::new(0);
-static TARGET_HEAD_SLOT: AtomicI32 = AtomicI32::new(-1);
 static SEEN_DESC_PTR: AtomicUsize = AtomicUsize::new(0);
 
 static POSE_ORIG: AtomicUsize = AtomicUsize::new(0);
@@ -637,7 +675,36 @@ pub fn is_playing_active() -> bool {
 #[inline]
 #[allow(dead_code)]
 pub fn target_skel() -> usize {
-    TARGET_SKEL.load(Ordering::Relaxed)
+    SLOTS[0].target_skel.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn find_slot_by_skel(skel: usize) -> Option<usize> {
+    if skel == 0 {
+        return None;
+    }
+    for s in 0..MAX_SLOTS {
+        if SLOTS[s].active.load(Ordering::Relaxed)
+            && SLOTS[s].target_skel.load(Ordering::Relaxed) == skel
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+#[inline]
+pub fn active_slots_count() -> u32 {
+    if !PLAYING_ACTIVE.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let mut n = 0u32;
+    for s in 0..MAX_SLOTS {
+        if SLOTS[s].active.load(Ordering::Relaxed) {
+            n += 1;
+        }
+    }
+    n
 }
 
 pub(crate) fn track_active_groom(groom: usize) {
@@ -747,22 +814,27 @@ pub fn eval_render_timing(
     }
 }
 
-/// Evaluates the active render-thread clip at `now_us` (ZERO heap allocations, ~10 us!),
-/// deduplicating calls within the same `< 500 us` frame so `crExpressions::ProcessAll` and
-/// `crSkeleton::PoseAndUpdateFused` consume the exact bit-identical pose with zero time skew!
+/// Evaluates the active render-thread clip for `slot_idx` (`0` = Actor A, `1` = Partner B) at
+/// `now_us` from the shared synchronized master clock (ZERO heap allocs, ~10 us!), deduplicating
+/// calls within the same `< 500 us` frame so `crExpressions::ProcessAll` and `PoseAndUpdateFused`
+/// consume the exact bit-identical pose with zero time skew!
 #[inline]
-pub(crate) fn eval_live_render_pose(now_us: u64) -> Option<(SolvedPose, f32)> {
-    let last_us = LAST_EVAL_US.load(Ordering::Acquire);
+pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(SolvedPose, f32)> {
+    if slot_idx >= MAX_SLOTS {
+        return None;
+    }
+    let st = &SLOTS[slot_idx];
+    let last_us = st.last_eval_us.load(Ordering::Acquire);
     if last_us != 0 && now_us.saturating_sub(last_us) < 500 {
-        let p_idx = PLAN_IDX.load(Ordering::Acquire);
-        let plan = unsafe { &*PLAN_RING[p_idx].0.get() };
+        let p_idx = st.plan_idx.load(Ordering::Acquire);
+        let plan = unsafe { &*st.plan_ring[p_idx].0.get() };
         if plan.active && plan.weight > 1e-3 {
             return Some((plan.pose, plan.weight));
         }
     }
 
-    let idx = CLIP_IDX.load(Ordering::Acquire) & 1;
-    let slot = unsafe { (*CLIP_RING[idx].0.get()).as_ref() }?;
+    let idx = st.clip_idx.load(Ordering::Acquire) & 1;
+    let slot = unsafe { (*st.clip_ring[idx].0.get()).as_ref() }?;
     let epoch_us = PLAY_EPOCH_US.load(Ordering::Acquire);
     let base_sec = f32::from_bits(PLAY_BASE_SEC_BITS.load(Ordering::Acquire));
     let speed = f32::from_bits(PLAY_SPEED_BITS.load(Ordering::Acquire));
@@ -780,51 +852,57 @@ pub(crate) fn eval_live_render_pose(now_us: u64) -> Option<(SolvedPose, f32)> {
 
     let (clip_time, weight, done) =
         eval_render_timing(now_us, epoch_us, base_sec, speed, bin_us, bout_us, bout_w, bdur_us);
-    LIVE_CLIP_TIME_BITS.store(clip_time.to_bits(), Ordering::Relaxed);
+    if slot_idx == 0 {
+        LIVE_CLIP_TIME_BITS.store(clip_time.to_bits(), Ordering::Relaxed);
+    }
 
     if done || weight <= 1e-3 {
         if done {
             LIVE_BLEND_DONE.store(true, Ordering::Release);
             PLAYING_ACTIVE.store(false, Ordering::Release);
             FACIAL_ACTIVE.store(false, Ordering::Release);
+            for s in 0..MAX_SLOTS {
+                SLOTS[s].active.store(false, Ordering::Release);
+            }
         }
         return None;
     }
 
     let sampled = slot.clip.sample(clip_time, Some(loop_anim));
-    let solved = if TEMPORAL_BUSY
+    let solved = if st
+        .temporal_busy
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_ok()
     {
-        let st = unsafe { &mut *slot.temporal.get() };
+        let tst = unsafe { &mut *slot.temporal.get() };
         let res = solve_vam_frame_with_state(
             &slot.clip,
             &sampled,
             &slot.rig,
             root_motion,
             facial,
-            Some(st),
+            Some(tst),
             clip_time,
         );
-        TEMPORAL_BUSY.store(false, Ordering::Release);
+        st.temporal_busy.store(false, Ordering::Release);
         res
     } else {
         solve_vam_frame(&slot.clip, &sampled, &slot.rig, root_motion, facial)
     };
 
-    // Mirror into PLAN_RING so paired `crExpressions::ProcessAll`, `PoseAndUpdateFused`, and
-    // `crSkeleton::Update` on the same frame read this exact render-FPS frame without re-solving IK!
-    let next = (PLAN_IDX.load(Ordering::Relaxed) + 1) & 3;
+    let next = (st.plan_idx.load(Ordering::Relaxed) + 1) & 3;
     unsafe {
-        *PLAN_RING[next].0.get() = PosePlan {
+        *st.plan_ring[next].0.get() = PosePlan {
             active: true,
             weight,
             pose: solved,
         };
     }
-    PLAN_IDX.store(next, Ordering::Release);
-    LAST_EVAL_US.store(now_us.max(1), Ordering::Release);
-    FACIAL_ACTIVE.store(solved.face_active, Ordering::Release);
+    st.plan_idx.store(next, Ordering::Release);
+    st.last_eval_us.store(now_us.max(1), Ordering::Release);
+    if solved.face_active {
+        FACIAL_ACTIVE.store(true, Ordering::Release);
+    }
     Some((solved, weight))
 }
 
@@ -838,7 +916,81 @@ fn wait_in_flight_drain() {
     }
 }
 
-/// Arms full render-FPS (`60–120 FPS`) playback of `clip` on `(target_ped, target_skel)`.
+fn arm_slot_clip(
+    slot_idx: usize,
+    target_ped: usize,
+    target_skel: usize,
+    clip: VamaClip,
+    rig: PedBindRig,
+    loop_anim: bool,
+    root_motion: RootMotionMode,
+    facial: bool,
+) -> bool {
+    let st = &SLOTS[slot_idx];
+    let mut initial_temporal = LimbIkTemporalState::EMPTY;
+    let initial_sample = clip.sample(0.0, Some(loop_anim));
+    let initial_pose = solve_vam_frame_with_state(
+        &clip,
+        &initial_sample,
+        &rig,
+        root_motion,
+        facial,
+        Some(&mut initial_temporal),
+        0.0,
+    );
+
+    let prev = st.clip_idx.load(Ordering::Acquire) & 1;
+    let next = prev ^ 1;
+    unsafe {
+        *st.clip_ring[next].0.get() = Some(RenderClipSlot {
+            clip,
+            rig,
+            temporal: UnsafeCell::new(initial_temporal),
+        });
+    }
+    st.clip_idx.store(next, Ordering::Release);
+    unsafe {
+        *st.clip_ring[prev].0.get() = None;
+    }
+    st.reset_counters();
+    let pnext = (st.plan_idx.load(Ordering::Relaxed) + 1) & 3;
+    unsafe {
+        *st.plan_ring[pnext].0.get() = PosePlan {
+            active: true,
+            weight: 0.05,
+            pose: initial_pose,
+        };
+    }
+    st.plan_idx.store(pnext, Ordering::Release);
+    st.target_ped.store(target_ped, Ordering::Release);
+    st.target_skel.store(target_skel, Ordering::Release);
+    st.active.store(target_skel != 0, Ordering::Release);
+    initial_pose.face_active
+}
+
+fn arm_master_clock(
+    now_us: u64,
+    loop_anim: bool,
+    speed: f32,
+    root_motion: RootMotionMode,
+    facial: bool,
+    blend_ms: u32,
+) {
+    PLAY_EPOCH_US.store(now_us, Ordering::Release);
+    PLAY_BASE_SEC_BITS.store(0.0f32.to_bits(), Ordering::Release);
+    PLAY_SPEED_BITS.store(speed.clamp(0.05, 4.0).to_bits(), Ordering::Release);
+    PLAY_LOOP.store(loop_anim, Ordering::Release);
+    PLAY_ROOT_FULL.store(root_motion == RootMotionMode::Full, Ordering::Release);
+    PLAY_FACIAL.store(facial, Ordering::Release);
+    BLEND_IN_START_US.store(now_us, Ordering::Release);
+    BLEND_OUT_START_US.store(0, Ordering::Release);
+    BLEND_OUT_FROM_W_BITS.store(1.0f32.to_bits(), Ordering::Release);
+    BLEND_DUR_US.store((blend_ms.max(16) as u64) * 1000, Ordering::Release);
+    LIVE_CLIP_TIME_BITS.store(0.0f32.to_bits(), Ordering::Release);
+    LIVE_BLEND_DONE.store(false, Ordering::Release);
+}
+
+/// Arms Solo render-FPS (`60–120 FPS`) playback of `clip` on Slot 0 (disabling Slot 1).
 #[allow(dead_code)]
 pub fn start_render_playback(
     target_ped: usize,
@@ -854,70 +1006,62 @@ pub fn start_render_playback(
 ) {
     PLAYING_ACTIVE.store(false, Ordering::Release);
     FACIAL_ACTIVE.store(false, Ordering::Release);
+    for s in 0..MAX_SLOTS {
+        SLOTS[s].active.store(false, Ordering::Release);
+    }
     wait_in_flight_drain();
 
-    let mut initial_temporal = LimbIkTemporalState::EMPTY;
-    let initial_sample = clip.sample(0.0, Some(loop_anim));
-    let initial_pose = solve_vam_frame_with_state(
-        &clip,
-        &initial_sample,
-        &rig,
-        root_motion,
-        facial,
-        Some(&mut initial_temporal),
-        0.0,
-    );
-
-    let prev = CLIP_IDX.load(Ordering::Acquire) & 1;
-    let next = prev ^ 1;
+    // Clear Slot 1 completely in Solo mode.
+    SLOTS[1].target_ped.store(0, Ordering::Release);
+    SLOTS[1].target_skel.store(0, Ordering::Release);
+    SLOTS[1].head_slot.store(-1, Ordering::Release);
+    SLOTS[1].reset_counters();
     unsafe {
-        *CLIP_RING[next].0.get() = Some(RenderClipSlot {
-            clip,
-            rig,
-            temporal: UnsafeCell::new(initial_temporal),
-        });
-    }
-    CLIP_IDX.store(next, Ordering::Release);
-    unsafe {
-        *CLIP_RING[prev].0.get() = None;
+        *SLOTS[1].clip_ring[0].0.get() = None;
+        *SLOTS[1].clip_ring[1].0.get() = None;
     }
 
-    PLAY_EPOCH_US.store(now_us, Ordering::Release);
-    PLAY_BASE_SEC_BITS.store(0.0f32.to_bits(), Ordering::Release);
-    PLAY_SPEED_BITS.store(speed.clamp(0.05, 4.0).to_bits(), Ordering::Release);
-    PLAY_LOOP.store(loop_anim, Ordering::Release);
-    PLAY_ROOT_FULL.store(root_motion == RootMotionMode::Full, Ordering::Release);
-    PLAY_FACIAL.store(facial, Ordering::Release);
-    BLEND_IN_START_US.store(now_us, Ordering::Release);
-    BLEND_OUT_START_US.store(0, Ordering::Release);
-    BLEND_OUT_FROM_W_BITS.store(1.0f32.to_bits(), Ordering::Release);
-    BLEND_DUR_US.store((blend_ms.max(16) as u64) * 1000, Ordering::Release);
-    LIVE_CLIP_TIME_BITS.store(0.0f32.to_bits(), Ordering::Release);
-    LIVE_BLEND_DONE.store(false, Ordering::Release);
-    LAST_EVAL_US.store(0, Ordering::Release);
-    LAST_MISSING_MASK.store(0, Ordering::Release);
-    LAST_EXPR_VALUES_PTR.store(0, Ordering::Release);
-    LAST_EXPR_BODY_MASK.store(0, Ordering::Release);
-    LAST_EXPR_US.store(0, Ordering::Release);
-    FIRST_FRAME_LOGGED.store(false, Ordering::Release);
-
-    let pnext = (PLAN_IDX.load(Ordering::Relaxed) + 1) & 3;
-    unsafe {
-        *PLAN_RING[pnext].0.get() = PosePlan {
-            active: true,
-            weight: 0.05,
-            pose: initial_pose,
-        };
-    }
-    PLAN_IDX.store(pnext, Ordering::Release);
-    TARGET_PED.store(target_ped, Ordering::Release);
-    TARGET_SKEL.store(target_skel, Ordering::Release);
-    FACIAL_ACTIVE.store(initial_pose.face_active, Ordering::Release);
+    arm_master_clock(now_us, loop_anim, speed, root_motion, facial, blend_ms);
+    let face0 = arm_slot_clip(0, target_ped, target_skel, clip, rig, loop_anim, root_motion, facial);
+    FACIAL_ACTIVE.store(face0, Ordering::Release);
     PLAYING_ACTIVE.store(target_skel != 0, Ordering::Release);
 }
 
+/// Arms synchronized 2-Person Paired render-FPS (`60–120 FPS`) playback across Slot 0 (Actor A)
+/// and Slot 1 (Partner B) locked to the exact same `now_us` master clock!
+#[allow(dead_code)]
+pub fn start_paired_render_playback(
+    ped_a: usize,
+    skel_a: usize,
+    clip_a: VamaClip,
+    rig_a: PedBindRig,
+    ped_b: usize,
+    skel_b: usize,
+    clip_b: VamaClip,
+    rig_b: PedBindRig,
+    now_us: u64,
+    loop_anim: bool,
+    speed: f32,
+    root_motion: RootMotionMode,
+    facial: bool,
+    blend_ms: u32,
+) {
+    PLAYING_ACTIVE.store(false, Ordering::Release);
+    FACIAL_ACTIVE.store(false, Ordering::Release);
+    for s in 0..MAX_SLOTS {
+        SLOTS[s].active.store(false, Ordering::Release);
+    }
+    wait_in_flight_drain();
+
+    arm_master_clock(now_us, loop_anim, speed, root_motion, facial, blend_ms);
+    let face0 = arm_slot_clip(0, ped_a, skel_a, clip_a, rig_a, loop_anim, root_motion, facial);
+    let face1 = arm_slot_clip(1, ped_b, skel_b, clip_b, rig_b, loop_anim, root_motion, facial);
+    FACIAL_ACTIVE.store(face0 || face1, Ordering::Release);
+    PLAYING_ACTIVE.store(skel_a != 0 || skel_b != 0, Ordering::Release);
+}
+
 /// Updates live playback options (Loop / Speed / Root Motion / Facial) mid-clip without any
-/// time jump or stutter!
+/// time jump or stutter across all active slots!
 #[allow(dead_code)]
 pub fn update_render_options(
     now_us: u64,
@@ -937,31 +1081,44 @@ pub fn update_render_options(
     PLAY_LOOP.store(loop_anim, Ordering::Release);
     PLAY_ROOT_FULL.store(root_motion == RootMotionMode::Full, Ordering::Release);
     PLAY_FACIAL.store(facial, Ordering::Release);
-    LAST_EVAL_US.store(0, Ordering::Release);
+    for s in 0..MAX_SLOTS {
+        SLOTS[s].last_eval_us.store(0, Ordering::Release);
+    }
     if !facial {
         FACIAL_ACTIVE.store(false, Ordering::Release);
     }
 }
 
-/// Refreshes the target ped's bind rig if GTA VI rebuilt its `crSkeleton*` (e.g. outfit change).
+/// Refreshes a slot's bind rig if GTA VI rebuilt its `crSkeleton*` (e.g. outfit change).
 #[allow(dead_code)]
-pub fn update_render_rig(target_ped: usize, target_skel: usize, rig: PedBindRig) {
+pub fn update_slot_rig(slot_idx: usize, target_ped: usize, target_skel: usize, rig: PedBindRig) {
+    if slot_idx >= MAX_SLOTS {
+        return;
+    }
     let was_active = PLAYING_ACTIVE.swap(false, Ordering::AcqRel);
     wait_in_flight_drain();
-    let idx = CLIP_IDX.load(Ordering::Acquire) & 1;
+    let st = &SLOTS[slot_idx];
+    let idx = st.clip_idx.load(Ordering::Acquire) & 1;
     unsafe {
-        if let Some(slot) = (*CLIP_RING[idx].0.get()).as_mut() {
+        if let Some(slot) = (*st.clip_ring[idx].0.get()).as_mut() {
             slot.rig = rig;
             (*slot.temporal.get()).reset();
         }
     }
-    TARGET_PED.store(target_ped, Ordering::Release);
-    TARGET_SKEL.store(target_skel, Ordering::Release);
-    LAST_EVAL_US.store(0, Ordering::Release);
-    PLAYING_ACTIVE.store(was_active && target_skel != 0, Ordering::Release);
+    st.target_ped.store(target_ped, Ordering::Release);
+    st.target_skel.store(target_skel, Ordering::Release);
+    st.last_eval_us.store(0, Ordering::Release);
+    st.active.store(target_skel != 0, Ordering::Release);
+    PLAYING_ACTIVE.store(was_active && (SLOTS[0].active.load(Ordering::Relaxed) || SLOTS[1].active.load(Ordering::Relaxed)), Ordering::Release);
 }
 
-/// Starts a smooth microsecond-accurate fade-out on the render thread.
+/// Backwards-compatible Slot 0 rig refresh.
+#[allow(dead_code)]
+pub fn update_render_rig(target_ped: usize, target_skel: usize, rig: PedBindRig) {
+    update_slot_rig(0, target_ped, target_skel, rig);
+}
+
+/// Starts a smooth microsecond-accurate fade-out on all active render slots.
 #[allow(dead_code)]
 pub fn begin_render_blend_out(now_us: u64) {
     if BLEND_OUT_START_US.load(Ordering::Acquire) != 0 {
@@ -972,7 +1129,9 @@ pub fn begin_render_blend_out(now_us: u64) {
     let cur_w = smoothstep01((now_us.saturating_sub(bin_us) as f32) / (bdur_us as f32));
     BLEND_OUT_FROM_W_BITS.store(cur_w.to_bits(), Ordering::Release);
     BLEND_OUT_START_US.store(now_us.max(1), Ordering::Release);
-    LAST_EVAL_US.store(0, Ordering::Release);
+    for s in 0..MAX_SLOTS {
+        SLOTS[s].last_eval_us.store(0, Ordering::Release);
+    }
 }
 
 #[inline]
@@ -987,53 +1146,66 @@ pub fn is_blend_out_finished() -> bool {
     LIVE_BLEND_DONE.load(Ordering::Acquire)
 }
 
-/// Publishes a single solved pose into the lock-free 4-slot ring buffer (used by tests/fallback).
+/// Publishes a single solved pose into Slot `slot_idx`'s lock-free 4-slot ring buffer (used by tests).
 #[allow(dead_code)]
-pub fn publish_pose(target_ped: usize, target_skel: usize, weight: f32, pose: &SolvedPose) {
-    let next = (PLAN_IDX.load(Ordering::Relaxed) + 1) & 3;
+pub fn publish_slot_pose(slot_idx: usize, target_ped: usize, target_skel: usize, weight: f32, pose: &SolvedPose) {
+    if slot_idx >= MAX_SLOTS {
+        return;
+    }
+    let st = &SLOTS[slot_idx];
+    let next = (st.plan_idx.load(Ordering::Relaxed) + 1) & 3;
     let w = if weight.is_finite() { weight.clamp(0.0, 1.0) } else { 0.0 };
     let active = target_skel != 0 && w > 1e-3;
     unsafe {
-        *PLAN_RING[next].0.get() = PosePlan {
+        *st.plan_ring[next].0.get() = PosePlan {
             active,
             weight: w,
             pose: *pose,
         };
     }
-    PLAN_IDX.store(next, Ordering::Release);
-    TARGET_PED.store(target_ped, Ordering::Release);
-    TARGET_SKEL.store(target_skel, Ordering::Release);
-    FACIAL_ACTIVE.store(active && pose.face_active, Ordering::Release);
-    PLAYING_ACTIVE.store(active, Ordering::Release);
+    st.plan_idx.store(next, Ordering::Release);
+    st.target_ped.store(target_ped, Ordering::Release);
+    st.target_skel.store(target_skel, Ordering::Release);
+    st.active.store(active, Ordering::Release);
+    if active && pose.face_active {
+        FACIAL_ACTIVE.store(true, Ordering::Release);
+    }
+    let any_active = SLOTS[0].active.load(Ordering::Relaxed) || SLOTS[1].active.load(Ordering::Relaxed);
+    PLAYING_ACTIVE.store(any_active, Ordering::Release);
 }
 
-/// Clears active animation output immediately, drains any in-flight worker, frees the render clip
-/// slot safely, and schedules a clean one-shot strand-hair sim reset.
+#[allow(dead_code)]
+pub fn publish_pose(target_ped: usize, target_skel: usize, weight: f32, pose: &SolvedPose) {
+    publish_slot_pose(0, target_ped, target_skel, weight, pose);
+}
+
+/// Clears ALL active slots immediately, drains any in-flight workers, frees render clip slots
+/// safely, and schedules a clean one-shot strand-hair sim reset for both peds.
 pub fn clear_pose() {
     PLAYING_ACTIVE.store(false, Ordering::Release);
     FACIAL_ACTIVE.store(false, Ordering::Release);
-    TARGET_SKEL.store(0, Ordering::Release);
-    TARGET_PED.store(0, Ordering::Release);
-    TARGET_HEAD_SLOT.store(-1, Ordering::Release);
+    for s in 0..MAX_SLOTS {
+        SLOTS[s].active.store(false, Ordering::Release);
+        SLOTS[s].target_skel.store(0, Ordering::Release);
+        SLOTS[s].target_ped.store(0, Ordering::Release);
+        SLOTS[s].head_slot.store(-1, Ordering::Release);
+        SLOTS[s].reset_counters();
+    }
     BLEND_OUT_START_US.store(0, Ordering::Release);
     LIVE_BLEND_DONE.store(false, Ordering::Release);
-    LAST_EVAL_US.store(0, Ordering::Release);
-    LAST_MISSING_MASK.store(0, Ordering::Release);
-    LAST_EXPR_VALUES_PTR.store(0, Ordering::Release);
-    LAST_EXPR_BODY_MASK.store(0, Ordering::Release);
-    LAST_EXPR_US.store(0, Ordering::Release);
-    FIRST_FRAME_LOGGED.store(false, Ordering::Release);
     arm_post_exit_groom_resets();
     wait_in_flight_drain();
-    unsafe {
-        *CLIP_RING[0].0.get() = None;
-        *CLIP_RING[1].0.get() = None;
+    for s in 0..MAX_SLOTS {
+        unsafe {
+            *SLOTS[s].clip_ring[0].0.get() = None;
+            *SLOTS[s].clip_ring[1].0.get() = None;
+        }
+        let next = (SLOTS[s].plan_idx.load(Ordering::Relaxed) + 1) & 3;
+        unsafe {
+            *SLOTS[s].plan_ring[next].0.get() = PosePlan::EMPTY;
+        }
+        SLOTS[s].plan_idx.store(next, Ordering::Release);
     }
-    let next = (PLAN_IDX.load(Ordering::Relaxed) + 1) & 3;
-    unsafe {
-        *PLAN_RING[next].0.get() = PosePlan::EMPTY;
-    }
-    PLAN_IDX.store(next, Ordering::Release);
 }
 
 pub fn hook_state() -> HookState {
@@ -1056,6 +1228,7 @@ pub fn diagnostics() -> AnimHookDiagnostics {
         dofs_written: DOFS_WRITTEN.load(Ordering::Relaxed),
         face_dofs_found: FACE_DOFS_FOUND.load(Ordering::Relaxed),
         cached_descs: DESC_CACHE.len() as u32,
+        active_slots: active_slots_count(),
         pose_hooked: POSE_HOOKED.load(Ordering::Acquire),
         hair_hooked: HAIR_HOOKED.load(Ordering::Acquire),
         face_hooked: FACE_HOOKED.load(Ordering::Acquire),
@@ -1909,12 +2082,13 @@ mod runtime {
         valid_ptr(s).then_some(s)
     }
 
-    /// Reads live `crSkeletonData` bind pose from `skel`, un-rotates by `inv(root_bind_rot)`,
-    /// and publishes a parent-before-child topological `SkelPoseCache` covering ALL `part0` +
-    /// `part1+` active bones (up to 2,048 bones) using exact `part0_parents` (`sd0 + 0x40`) +
-    /// `extra_parents` (`skel + 0x198`) global parent tables!
-    pub fn read_ped_bind_rig(skel: usize) -> PedBindRig {
+    /// Reads live `crSkeletonData` bind pose from `skel` into `SLOTS[slot_idx]`'s topological
+    /// `SkelPoseCache` covering ALL `part0` + `part1+` active bones (up to 2,048 bones).
+    pub fn read_ped_bind_rig_for_slot(slot_idx: usize, skel: usize) -> PedBindRig {
         let mut rig = PedBindRig::default_humanoid();
+        if slot_idx >= MAX_SLOTS {
+            return rig;
+        }
         let Some(view) = (unsafe { SkeletonBufferView::from_skeleton(skel) }) else {
             return rig;
         };
@@ -2147,7 +2321,7 @@ mod runtime {
         if found_any {
             rig.recompute_metrics();
             viper::log!(
-                "vam-anim: bind rig skel={skel:#x} (part0={part0_count} total={total} active={active} part1_linked={part1_linked} inter={} | pel_z={:+.2}m ankle_z={:+.2}m span={:.2}m head_z={:+.2}m)",
+                "vam-anim: bind rig slot={slot_idx} skel={skel:#x} (part0={part0_count} total={total} active={active} part1_linked={part1_linked} inter={} | pel_z={:+.2}m ankle_z={:+.2}m span={:.2}m head_z={:+.2}m)",
                 cache.inter_len,
                 rig.pelvis_z,
                 rig.ankle_z,
@@ -2159,12 +2333,18 @@ mod runtime {
             } else {
                 -1
             };
-            TARGET_HEAD_SLOT.store(head_i, Ordering::Release);
-            let next = (SKEL_CACHE_IDX.load(Ordering::Relaxed) + 1) & 1;
-            unsafe { *SKEL_CACHE_RING[next].0.get() = cache; }
-            SKEL_CACHE_IDX.store(next, Ordering::Release);
+            let st = &SLOTS[slot_idx];
+            st.head_slot.store(head_i, Ordering::Release);
+            let next = (st.skel_cache_idx.load(Ordering::Relaxed) + 1) & 1;
+            unsafe { *st.skel_cache_ring[next].0.get() = cache; }
+            st.skel_cache_idx.store(next, Ordering::Release);
         }
         rig
+    }
+
+    #[allow(dead_code)]
+    pub fn read_ped_bind_rig(skel: usize) -> PedBindRig {
+        read_ped_bind_rig_for_slot(0, skel)
     }
 
     fn is_bad_desc(desc: usize) -> bool {
@@ -2314,35 +2494,37 @@ mod runtime {
         let orig_addr = POSE_ORIG.load(Ordering::Acquire);
         let orig: extern "win64" fn(usize, usize, usize) = unsafe { core::mem::transmute(orig_addr) };
 
-        if !PLAYING_ACTIVE.load(Ordering::Relaxed)
-            || skel == 0
-            || skel != TARGET_SKEL.load(Ordering::Relaxed)
-        {
+        if !PLAYING_ACTIVE.load(Ordering::Relaxed) {
             orig(skel, frame_data, map);
             return;
         }
+        let Some(slot_idx) = find_slot_by_skel(skel) else {
+            orig(skel, frame_data, map);
+            return;
+        };
 
         IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
         POSE_HITS.fetch_add(1, Ordering::Relaxed);
 
+        let st = &SLOTS[slot_idx];
         let now_us = sys::now_us();
-        let active_pose = eval_live_render_pose(now_us).or_else(|| {
-            let p_idx = PLAN_IDX.load(Ordering::Acquire);
-            let plan = unsafe { &*PLAN_RING[p_idx].0.get() };
+        let active_pose = eval_live_render_pose(slot_idx, now_us).or_else(|| {
+            let p_idx = st.plan_idx.load(Ordering::Acquire);
+            let plan = unsafe { &*st.plan_ring[p_idx].0.get() };
             (plan.active && plan.weight > 1e-3).then_some((plan.pose, plan.weight))
         });
 
-        let c_idx = SKEL_CACHE_IDX.load(Ordering::Acquire);
-        let cache = unsafe { &*SKEL_CACHE_RING[c_idx].0.get() };
+        let c_idx = st.skel_cache_idx.load(Ordering::Acquire);
+        let cache = unsafe { &*st.skel_cache_ring[c_idx].0.get() };
         let mut missing_mask = 0u64;
 
         if let Some((ref pose, weight)) = active_pose {
             if cache.skel_ptr == skel && cache.total_bones > 0 && valid_ptr(frame_data) && valid_ptr(map) {
                 let root_obj = unsafe { read_current_root_obj(skel, cache.active_bones as usize) };
-                let expr_ptr = LAST_EXPR_VALUES_PTR.load(Ordering::Acquire);
-                let expr_us = LAST_EXPR_US.load(Ordering::Acquire);
+                let expr_ptr = st.last_expr_values_ptr.load(Ordering::Acquire);
+                let expr_us = st.last_expr_us.load(Ordering::Acquire);
                 let already_blended = if expr_ptr == frame_data && now_us.saturating_sub(expr_us) < 4000 {
-                    LAST_EXPR_BODY_MASK.load(Ordering::Acquire)
+                    st.last_expr_body_mask.load(Ordering::Acquire)
                 } else {
                     0
                 };
@@ -2362,11 +2544,11 @@ mod runtime {
                     DOFS_WRITTEN.fetch_add(written_mask.count_ones() as u64, Ordering::Relaxed);
                 }
                 missing_mask = pose.bone_mask & !written_mask;
-                LAST_MISSING_MASK.store(missing_mask, Ordering::Release);
+                st.last_missing_mask.store(missing_mask, Ordering::Release);
 
-                if !FIRST_FRAME_LOGGED.swap(true, Ordering::AcqRel) {
+                if !st.first_frame_logged.swap(true, Ordering::AcqRel) {
                     viper::log!(
-                        "vam-anim: native pre-FK active (frame_data={}/{} bones, root_t={}, inter={}, surgical_post={})",
+                        "vam-anim: slot={slot_idx} native pre-FK active (frame_data={}/{} bones, root_t={}, inter={}, surgical_post={})",
                         written_mask.count_ones(),
                         pose.bone_mask.count_ones(),
                         root_t_ok,
@@ -2376,7 +2558,7 @@ mod runtime {
                 }
             } else {
                 missing_mask = pose.bone_mask;
-                LAST_MISSING_MASK.store(missing_mask, Ordering::Release);
+                st.last_missing_mask.store(missing_mask, Ordering::Release);
             }
         }
 
@@ -2394,11 +2576,6 @@ mod runtime {
         IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
     }
 
-    /// Chained post-hook on `crSkeleton::Update(skel)` (`0x04DA_4DB0`).
-    /// When all bones were written natively pre-FK (`LAST_MISSING_MASK == 0`), `m_Local[]` ALREADY
-    /// holds the exact dance pose AND `UPD_ORIG` runs Rockstar FK + `spicy_manager`'s 18 genital
-    /// bones natively — so we do ZERO post-FK writes! Only runs surgical subtree fallback if a
-    /// clip/outfit lacked channels in `frame_data`.
     extern "win64" fn skel_update_detour(skel: usize) {
         let orig_addr = UPD_ORIG.load(Ordering::Acquire);
         let orig: extern "win64" fn(usize) = unsafe { core::mem::transmute(orig_addr) };
@@ -2407,19 +2584,20 @@ mod runtime {
         if !PLAYING_ACTIVE.load(Ordering::Relaxed) {
             return;
         }
-        if skel == 0 || skel != TARGET_SKEL.load(Ordering::Relaxed) {
+        let Some(slot_idx) = find_slot_by_skel(skel) else {
             return;
-        }
-        let missing = LAST_MISSING_MASK.load(Ordering::Acquire);
+        };
+        let st = &SLOTS[slot_idx];
+        let missing = st.last_missing_mask.load(Ordering::Acquire);
         if missing == 0 {
             return;
         }
         IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
         UPD_HITS.fetch_add(1, Ordering::Relaxed);
-        let c_idx = SKEL_CACHE_IDX.load(Ordering::Acquire);
-        let cache = unsafe { &*SKEL_CACHE_RING[c_idx].0.get() };
-        let p_idx = PLAN_IDX.load(Ordering::Acquire);
-        let plan = unsafe { &*PLAN_RING[p_idx].0.get() };
+        let c_idx = st.skel_cache_idx.load(Ordering::Acquire);
+        let cache = unsafe { &*st.skel_cache_ring[c_idx].0.get() };
+        let p_idx = st.plan_idx.load(Ordering::Acquire);
+        let plan = unsafe { &*st.plan_ring[p_idx].0.get() };
         if plan.active && plan.weight > 1e-3 {
             unsafe {
                 apply_skel_surgical_fallback(skel, cache, &plan.pose, plan.weight, false, missing);
@@ -2428,13 +2606,6 @@ mod runtime {
         IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
     }
 
-    /// Lock-free pre-expression detour on `crExpressions::ProcessAll` (`0x0011_B580`):
-    /// - Zero-write fast-path whenever idle or non-target ped.
-    /// - Multi-slot 16-entry `DESC_CACHE` eliminates double-buffer ping-pong misses & log spam.
-    /// - Writes ALL 57 real-parent-compensated `SKEL_*` `BoneRotation`s (`b = 1..58`, NEVER
-    ///   `SKEL_ROOT` or `BoneTranslation`!) BEFORE `EXPR_ORIG`, so Rockstar natively computes
-    ///   EVERY `RB_*` arm/wrist roll, `BM_*`/`MH_*` bicep/elbow/thigh/knee/glute morph, `SEC_*`,
-    ///   and FaceEngine from the live dance pose!
     extern "C" fn expr_process_all_detour(
         a1: usize,
         frame_proxy: usize,
@@ -2449,23 +2620,17 @@ mod runtime {
         let orig: extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> u64 =
             unsafe { core::mem::transmute(orig_addr) };
 
-        if !PLAYING_ACTIVE.load(Ordering::Relaxed) {
-            return orig(a1, frame_proxy, a3, a4, a5, a6, a7, a8);
-        }
-        if !valid_ptr(frame_proxy) {
-            return orig(a1, frame_proxy, a3, a4, a5, a6, a7, a8);
-        }
-        let target = TARGET_SKEL.load(Ordering::Relaxed);
-        if target == 0 {
+        if !PLAYING_ACTIVE.load(Ordering::Relaxed) || !valid_ptr(frame_proxy) {
             return orig(a1, frame_proxy, a3, a4, a5, a6, a7, a8);
         }
         let skel = unsafe { core::ptr::read_unaligned((frame_proxy + PROXY_OFF_SKEL) as *const usize) };
-        if skel != target {
+        let Some(slot_idx) = find_slot_by_skel(skel) else {
             return orig(a1, frame_proxy, a3, a4, a5, a6, a7, a8);
-        }
+        };
 
         IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
         FACE_HITS.fetch_add(1, Ordering::Relaxed);
+        let st = &SLOTS[slot_idx];
         unsafe {
             let frame = core::ptr::read_unaligned((frame_proxy + PROXY_OFF_FRAME) as *const usize);
             if valid_ptr(frame) {
@@ -2474,9 +2639,9 @@ mod runtime {
                 if valid_ptr(values) && valid_ptr(desc) {
                     if let Some(vd) = DESC_CACHE.lookup(desc) {
                         let now_us = sys::now_us();
-                        let active_pose = eval_live_render_pose(now_us).or_else(|| {
-                            let p_idx = PLAN_IDX.load(Ordering::Acquire);
-                            let plan = &*PLAN_RING[p_idx].0.get();
+                        let active_pose = eval_live_render_pose(slot_idx, now_us).or_else(|| {
+                            let p_idx = st.plan_idx.load(Ordering::Acquire);
+                            let plan = &*st.plan_ring[p_idx].0.get();
                             (plan.active && plan.weight > 1e-3).then_some((plan.pose, plan.weight))
                         });
                         if let Some((ref pose, weight)) = active_pose {
@@ -2487,9 +2652,9 @@ mod runtime {
                                 weight,
                             );
                             if body_mask != 0 {
-                                LAST_EXPR_VALUES_PTR.store(values, Ordering::Release);
-                                LAST_EXPR_BODY_MASK.store(body_mask, Ordering::Release);
-                                LAST_EXPR_US.store(now_us, Ordering::Release);
+                                st.last_expr_values_ptr.store(values, Ordering::Release);
+                                st.last_expr_body_mask.store(body_mask, Ordering::Release);
+                                st.last_expr_us.store(now_us, Ordering::Release);
                             }
                             let total_w = body_w + face_w;
                             if total_w > 0 {
@@ -2506,9 +2671,12 @@ mod runtime {
         orig(a1, frame_proxy, a3, a4, a5, a6, a7, a8)
     }
 
-    unsafe fn read_head_obj_pos(skel: usize) -> Option<[f32; 3]> {
-        let hslot = TARGET_HEAD_SLOT.load(Ordering::Relaxed);
-        if hslot < 0 || !valid_ptr(skel) {
+    unsafe fn read_head_obj_pos(slot_idx: usize, skel: usize) -> Option<[f32; 3]> {
+        if slot_idx >= MAX_SLOTS || !valid_ptr(skel) {
+            return None;
+        }
+        let hslot = SLOTS[slot_idx].head_slot.load(Ordering::Relaxed);
+        if hslot < 0 {
             return None;
         }
         let buf = fast_rd::<usize>(skel + SKEL_BUFFER_OFF)?;
@@ -2582,21 +2750,31 @@ mod runtime {
         if !valid_ptr(groom) || !valid_ptr(out_bbox as usize) || !valid_ptr(skel) {
             return;
         }
-        let target_skel = TARGET_SKEL.load(Ordering::Relaxed);
-        if !valid_ptr(target_skel) {
+        let skel_parent = unsafe { fast_rd::<usize>(skel + SKEL_PARENT_MTX_OFF) }.unwrap_or(0);
+        let mut matched_slot: Option<(usize, usize)> = None;
+        for s in 0..MAX_SLOTS {
+            if !SLOTS[s].active.load(Ordering::Relaxed) {
+                continue;
+            }
+            let ts = SLOTS[s].target_skel.load(Ordering::Relaxed);
+            if !valid_ptr(ts) {
+                continue;
+            }
+            let mut m = skel == ts;
+            if !m {
+                let ped = SLOTS[s].target_ped.load(Ordering::Relaxed);
+                let tskel_parent = unsafe { fast_rd::<usize>(ts + SKEL_PARENT_MTX_OFF) }.unwrap_or(0);
+                m = (ped != 0 && skel_parent == ped + ENT_RIGHT_OFF)
+                    || (tskel_parent != 0 && skel_parent == tskel_parent);
+            }
+            if m {
+                matched_slot = Some((s, ts));
+                break;
+            }
+        }
+        let Some((slot_idx, target_skel)) = matched_slot else {
             return;
-        }
-        let mut matched = skel == target_skel;
-        if !matched {
-            let ped = TARGET_PED.load(Ordering::Relaxed);
-            let skel_parent = unsafe { fast_rd::<usize>(skel + SKEL_PARENT_MTX_OFF) }.unwrap_or(0);
-            let tskel_parent = unsafe { fast_rd::<usize>(target_skel + SKEL_PARENT_MTX_OFF) }.unwrap_or(0);
-            matched = (ped != 0 && skel_parent == ped + ENT_RIGHT_OFF)
-                || (tskel_parent != 0 && skel_parent == tskel_parent);
-        }
-        if !matched {
-            return;
-        }
+        };
 
         IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
         HAIR_HITS.fetch_add(1, Ordering::Relaxed);
@@ -2604,7 +2782,7 @@ mod runtime {
 
         unsafe {
             let orig_box = out_bbox.read_unaligned();
-            let head_t = read_head_obj_pos(target_skel);
+            let head_t = read_head_obj_pos(slot_idx, target_skel);
 
             let r14 = fast_rd::<usize>(groom + 0x158).unwrap_or(0);
             let asset = if valid_ptr(r14) {
@@ -2927,6 +3105,10 @@ mod runtime {
     pub fn ped_skel_ptr(_ped: &Ped) -> Option<usize> {
         None
     }
+    pub fn read_ped_bind_rig_for_slot(_slot_idx: usize, _skel: usize) -> PedBindRig {
+        PedBindRig::default_humanoid()
+    }
+    #[allow(dead_code)]
     pub fn read_ped_bind_rig(_skel: usize) -> PedBindRig {
         PedBindRig::default_humanoid()
     }
@@ -2941,7 +3123,7 @@ mod runtime {
 
 #[cfg(not(test))]
 pub use runtime::{
-    install_hooks, ped_skel_ptr, read_ped_bind_rig, uninstall_hooks, validate_pending_desc,
+    install_hooks, ped_skel_ptr, read_ped_bind_rig_for_slot, uninstall_hooks, validate_pending_desc,
 };
 
 #[cfg(test)]
@@ -3377,8 +3559,11 @@ mod tests {
         let _ = B_L_HAND;
     }
 
+    static SLOT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn idle_fast_path_and_groom_reset_lifecycle() {
+        let _g = SLOT_TEST_LOCK.lock().unwrap();
         let mut pose = SolvedPose::default();
         pose.face_active = true;
         publish_pose(0x1000, 0x2000, 1.0, &pose);
@@ -3473,5 +3658,38 @@ mod tests {
         assert!(!done_mid && (w_mid - 0.5).abs() < 1e-3);
         let (_, w_end, done_end) = eval_render_timing(out_start + 250_000, t0, 0.0, 1.0, t0, out_start, 1.0, bdur);
         assert!(done_end && w_end <= 1e-3);
+    }
+
+    #[test]
+    fn two_slot_paired_dispatch_isolates_skeletons_and_clears_cleanly() {
+        let _g = SLOT_TEST_LOCK.lock().unwrap();
+        clear_pose();
+        assert_eq!(active_slots_count(), 0);
+        assert_eq!(find_slot_by_skel(0xAAAA_1000), None);
+        assert_eq!(find_slot_by_skel(0xBBBB_2000), None);
+
+        let mut pose_a = SolvedPose::default();
+        pose_a.bone_mask = 1u64 << B_PELVIS;
+        pose_a.local_rot[B_PELVIS] = Quat::from_rot_z(0.4);
+        let mut pose_b = SolvedPose::default();
+        pose_b.bone_mask = 1u64 << B_PELVIS;
+        pose_b.local_rot[B_PELVIS] = Quat::from_rot_z(-0.7);
+        pose_b.face_active = true;
+
+        publish_slot_pose(0, 0x1111_0000, 0xAAAA_1000, 1.0, &pose_a);
+        publish_slot_pose(1, 0x2222_0000, 0xBBBB_2000, 0.85, &pose_b);
+
+        assert!(is_playing_active());
+        assert_eq!(active_slots_count(), 2);
+        assert_eq!(find_slot_by_skel(0xAAAA_1000), Some(0));
+        assert_eq!(find_slot_by_skel(0xBBBB_2000), Some(1));
+        assert_eq!(find_slot_by_skel(0xCCCC_3000), None);
+        assert_eq!(diagnostics().active_slots, 2);
+
+        clear_pose();
+        assert!(!is_playing_active());
+        assert_eq!(active_slots_count(), 0);
+        assert_eq!(find_slot_by_skel(0xAAAA_1000), None);
+        assert_eq!(find_slot_by_skel(0xBBBB_2000), None);
     }
 }

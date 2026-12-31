@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.0-beta.1
+
+Paired / 2-Person Virt-A-Mate scene playback beta:
+
+- **Multi-`Person` VaM Scene Parser + `.vama` v3 Cache (`vam_parser.rs`):** Extracts both primary (`Actor A`) and secondary (`Partner B`) `Person` atoms from `.var`/`.json` scenes across all three VaM partner patterns: Partner B's own `VamTimeline` clips, cross-atom Timeline curves authored on Actor A targeting Partner B (e.g. `TheDUDE`'s knees in `012 Cyber Striptease`), and static initial scene poses stored in `Person` storables (compact 1-frame partner clip when static). Preserves exact shared scene-world `control` offset `(rel_pos_r, rel_yaw_rad)` and upgrades `.vama` cache version to `v3` automatically.
+- **Synchronized 2-Slot Render-FPS Pipeline (`rage_anim.rs`):** Expands pre-expression `crExpressions::ProcessAll` (`0x0011_B580`), pre-FK `crSkeleton::PoseAndUpdateFused` (`0x04DA_5740`), `crSkeleton::Update` (`0x04DA_4DB0`), and `smhGroomInstance` strand-hair sync (`0x04ED_DD90`, `0x051F_C540`) to 2 independent actor slots locked to a single microsecond master clock — giving both peds native `RB_*`/`BM_*`/`MH_*`/`SEC_*` corrective morphs, FaceEngine expressions, `spicy_manager` genital compatibility, and head-locked strand hair simultaneously.
+- **Shared World Anchor, Partner Finder, Swap Roles & Live Spacing (`lib.rs`, `.ui.html`):**
+  - `Playback Mode`: `Solo` (100% identical to `v0.1.0`) or `Paired (2-Person)`.
+  - `Partner Finder`: `Auto (Companion / Follower / Nearest)` prioritizing active Story Companions (Jason/Lucia) then closest alive on-foot NPC/follower within `20 m`, or `Nearest NPC`.
+  - `Swap Roles (A <-> B)` with bit-exact relative scene geometry invariance, plus `Partner Spacing` (`-0.20 m .. +0.20 m`) that nudges partner alignment live mid-playback.
+  - Uses verified GTA VI `1.0.2.1` `FREEZE_ENTITY_POSITION` & `SET_ENTITY_COLLISION` natives during paired playback and unconditionally unfreezes + restores collision on stop, cancel, death, vehicle entry, or unload.
+
 ## v0.1.0
 
 First stable release of **VaM Animation Player** for GTA VI (VIper):

@@ -151,10 +151,38 @@
     <div class="section-title">Default Playback Settings</div>
     <div class="grid">
       <div class="field">
-        <label for="default_target">Default Target Ped</label>
+        <label for="default_paired_mode">Default Playback Mode</label>
+        <select id="default_paired_mode">
+          <option value="solo" selected>Solo (1 Person)</option>
+          <option value="paired">Paired (2-Person Scene)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="default_target">Solo Target Ped</label>
         <select id="default_target">
           <option value="player">Player Ped</option>
           <option value="nearest_npc">Nearest NPC</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="default_partner_mode">Paired Partner Finder</label>
+        <select id="default_partner_mode">
+          <option value="auto" selected>Auto (Companion / Follower / Nearest)</option>
+          <option value="nearest_npc">Nearest NPC</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="default_partner_spacing">Paired Partner Spacing</label>
+        <select id="default_partner_spacing">
+          <option value="-0.20">-0.20 m (Closer)</option>
+          <option value="-0.15">-0.15 m</option>
+          <option value="-0.10">-0.10 m</option>
+          <option value="-0.05">-0.05 m</option>
+          <option value="0.0" selected>0.00 m (Exact VaM Stage)</option>
+          <option value="0.05">+0.05 m</option>
+          <option value="0.10">+0.10 m</option>
+          <option value="0.15">+0.15 m</option>
+          <option value="0.20">+0.20 m (Further)</option>
         </select>
       </div>
       <div class="field">
@@ -170,7 +198,7 @@
         </select>
       </div>
       <div class="field">
-        <label for="default_root_motion">Root Motion Mode</label>
+        <label for="default_root_motion">Solo Root Motion Mode</label>
         <select id="default_root_motion">
           <option value="in_place" selected>In-Place (Keep Ped Anchored)</option>
           <option value="full">Full (Follow VaM Stage Travel)</option>
@@ -186,6 +214,16 @@
   <div class="card">
     <div class="section-title">Behavior &amp; Retargeting</div>
     <div class="toggles">
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Swap Paired Roles (A &harr; B)</strong>
+          <span>When enabled, you play Partner B and the nearby companion/NPC plays Actor A.</span>
+        </div>
+        <label class="switch">
+          <input id="default_swap_roles" type="checkbox" />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
       <div class="toggle-row">
         <div class="toggle-copy">
           <strong>Loop Animations</strong>
@@ -230,7 +268,11 @@
 
 <script>
 const DEFAULTS = {
+  default_paired_mode: "solo",
   default_target: "player",
+  default_partner_mode: "auto",
+  default_partner_spacing: "0.0",
+  default_swap_roles: false,
   default_speed: "1.0",
   default_root_motion: "in_place",
   blend_ms: "250",
@@ -243,7 +285,11 @@ let lastParsed = { keys: {}, mod: {} };
 
 function applyForm(mod) {
   const m = mod || {};
+  document.getElementById("default_paired_mode").value = m.default_paired_mode || DEFAULTS.default_paired_mode;
   document.getElementById("default_target").value = m.default_target || DEFAULTS.default_target;
+  document.getElementById("default_partner_mode").value = m.default_partner_mode || DEFAULTS.default_partner_mode;
+  document.getElementById("default_partner_spacing").value = String(m.default_partner_spacing ?? DEFAULTS.default_partner_spacing);
+  document.getElementById("default_swap_roles").checked = m.default_swap_roles !== undefined ? Boolean(m.default_swap_roles) : DEFAULTS.default_swap_roles;
   document.getElementById("default_speed").value = String(m.default_speed ?? DEFAULTS.default_speed);
   document.getElementById("default_root_motion").value = m.default_root_motion || DEFAULTS.default_root_motion;
   document.getElementById("blend_ms").value = String(m.blend_ms ?? DEFAULTS.blend_ms);
@@ -256,7 +302,11 @@ function collectMod() {
   const blend = Math.max(50, Math.min(1500, parseInt(document.getElementById("blend_ms").value, 10) || 250));
   return {
     ...(lastParsed.mod || {}),
+    default_paired_mode: document.getElementById("default_paired_mode").value,
     default_target: document.getElementById("default_target").value,
+    default_partner_mode: document.getElementById("default_partner_mode").value,
+    default_partner_spacing: parseFloat(document.getElementById("default_partner_spacing").value) || 0.0,
+    default_swap_roles: document.getElementById("default_swap_roles").checked,
     default_speed: parseFloat(document.getElementById("default_speed").value) || 1.0,
     default_root_motion: document.getElementById("default_root_motion").value,
     blend_ms: blend,

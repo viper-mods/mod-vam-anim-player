@@ -443,6 +443,19 @@ impl Quat {
     }
 }
 
+/// Converts Unity left-handed Euler degrees `(rx, ry, rz)` (`Quaternion.Euler(x, y, z)`,
+/// intrinsic `Z-X-Y` -> `Q_y * Q_x * Q_z`) into a Unity unit quaternion `[x, y, z, w]`.
+pub fn unity_euler_deg_to_quat(rx_deg: f32, ry_deg: f32, rz_deg: f32) -> Quat {
+    const HALF_DEG2RAD: f32 = PI / 360.0;
+    let (sx, cx) = sin_cos_f32(rx_deg * HALF_DEG2RAD);
+    let (sy, cy) = sin_cos_f32(ry_deg * HALF_DEG2RAD);
+    let (sz, cz) = sin_cos_f32(rz_deg * HALF_DEG2RAD);
+    let qy = Quat::new(0.0, sy, 0.0, cy);
+    let qx = Quat::new(sx, 0.0, 0.0, cx);
+    let qz = Quat::new(0.0, 0.0, sz, cz);
+    qy.mul(qx).mul(qz).normalized()
+}
+
 /// Converts a position from Unity left-handed Y-up (`+X` Right, `+Y` Up, `+Z` Forward)
 /// into RAGE 9 right-handed Z-up (`+X` Right, `+Y` Forward, `+Z` Up).
 #[inline]
@@ -509,6 +522,16 @@ mod tests {
         let dst = [q_ref.rotate(src[0]), q_ref.rotate(src[1]), q_ref.rotate(src[2])];
         let q_got = Quat::from_basis_to_basis(src, dst);
         assert!(q_got.angle_between(q_ref) < 1e-4, "basis rotation mismatch");
+    }
+
+    #[test]
+    fn unity_euler_deg_to_quat_matches_unity_zxy() {
+        let q180 = unity_euler_deg_to_quat(0.0, 180.0, 0.0);
+        assert!(abs_f32(abs_f32(q180.y) - 1.0) < 1e-4);
+        assert!(abs_f32(q180.w) < 1e-4);
+        let q90r = unity_quat_to_rage(unity_euler_deg_to_quat(0.0, 90.0, 0.0).to_array());
+        let fwd = q90r.rotate([0.0, 1.0, 0.0]);
+        assert!(abs_f32(fwd[0] - 1.0) < 1e-4 && abs_f32(fwd[1]) < 1e-4);
     }
 
     #[test]

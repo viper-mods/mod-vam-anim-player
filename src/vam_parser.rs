@@ -6,16 +6,20 @@
 //! compact hex keyframes (`A`/`B`/`C`/`D`) and `SerializeMode=0/1` dictionary keyframes directly
 //! into compact 30 Hz `.vama` clips (~2 MB per 4-minute dance, `< 5 ms` reload).
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::math3d::{abs_f32, atan2_f32, unity_pos_to_rage, unity_quat_to_rage, Quat};
+use crate::math3d::{
+    abs_f32, atan2_f32, unity_euler_deg_to_quat, unity_pos_to_rage, unity_quat_to_rage, v_add,
+    Quat,
+};
 
 /// Binary `.vama` magic and format version.
 pub const VAMA_MAGIC: [u8; 4] = *b"VAMA";
-pub const VAMA_VERSION: u32 = 2;
+pub const VAMA_VERSION: u32 = 3;
 
 /// Default uniform bake sample rate (Hz) for `.vama` clips.
 pub const BAKE_FPS: f32 = 30.0;
@@ -144,11 +148,27 @@ pub struct SampledVamFrame {
     pub has_face: bool,
 }
 
+/// Synchronized secondary `Person` actor data attached to a [`VamaClip`] for paired 2-person playback.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VamaPartnerClip {
+    pub actor_name: String,
+    /// Partner B's frame-0 horizontal offset relative to Actor A's frame-0 hip in Actor A's
+    /// un-yawed RAGE 9 Z-up frame (`+X` Right, `+Y` Forward, `Z = 0` ground plane).
+    pub rel_pos_r: [f32; 3],
+    /// Partner B's frame-0 yaw relative to Actor A's frame-0 heading (radians, CCW around `+Z`).
+    pub rel_yaw_rad: f32,
+    /// Ready-to-solve clip for Partner B (animated 30 Hz frames if driven by own Timeline or
+    /// cross-atom tracks, or compact 1-frame static pose if seated/watching).
+    pub clip: Box<VamaClip>,
+}
+
 /// One ready-to-play VaM animation clip (either freshly parsed or loaded from `.vama`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct VamaClip {
     pub name: String,
     pub segment: String,
+    /// Owning VaM `Person` atom name (e.g. `"Girl"`, `"Person"`).
+    pub actor_name: String,
     pub duration_sec: f32,
     pub fps: f32,
     pub looped: bool,
@@ -163,6 +183,8 @@ pub struct VamaClip {
     /// Minimum foot height in RAGE 9 Z-up meters across the clip (used for floor grounding).
     pub min_foot_z: f32,
     pub frames: Vec<VamaFrame>,
+    /// Optional synchronized second `Person` actor detected in the same VaM scene.
+    pub partner: Option<VamaPartnerClip>,
 }
 
 impl VamaClip {
@@ -334,6 +356,148 @@ impl<'a> Reader<'a> {
     }
 }
 
+fn write_clip_v3(buf: &mut Vec<u8>, c: &VamaClip, allow_partner: bool) {
+    push_str(buf, &c.name);
+    push_str(buf, &c.segment);
+    push_str(buf, &c.actor_name);
+    buf.extend_from_slice(&c.duration_sec.to_le_bytes());
+    buf.extend_from_slice(&c.fps.to_le_bytes());
+    buf.push(if c.looped { 1 } else { 0 });
+    buf.push(if c.has_fingers { 1 } else { 0 });
+    buf.push(if c.has_face { 1 } else { 0 });
+    let has_partner = allow_partner && c.partner.is_some();
+    buf.push(if has_partner { 1 } else { 0 });
+    buf.extend_from_slice(&c.ctrl_mask.to_le_bytes());
+    for v in c.anchor_hip_r {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    buf.extend_from_slice(&c.anchor_yaw_rad.to_le_bytes());
+    buf.extend_from_slice(&c.min_foot_z.to_le_bytes());
+    buf.extend_from_slice(&(c.frames.len() as u32).to_le_bytes());
+
+    let n_ctrls = c.controller_count() as usize;
+    for f in &c.frames {
+        for ci in 0..n_ctrls {
+            let cp = f.ctrls.get(ci).copied().unwrap_or_default();
+            for v in cp.pos {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for q in cp.rot_q16 {
+                buf.extend_from_slice(&q.to_le_bytes());
+            }
+        }
+        if c.has_fingers {
+            for &fg in &f.fingers {
+                buf.push(fg as u8);
+            }
+        }
+        if c.has_face {
+            for &fc in &f.face {
+                buf.extend_from_slice(&fc.to_le_bytes());
+            }
+        }
+    }
+
+    if let (true, Some(p)) = (allow_partner, c.partner.as_ref()) {
+        push_str(buf, &p.actor_name);
+        for v in p.rel_pos_r {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf.extend_from_slice(&p.rel_yaw_rad.to_le_bytes());
+        write_clip_v3(buf, &p.clip, false);
+    }
+}
+
+fn read_clip_v3(r: &mut Reader<'_>, allow_partner: bool) -> Result<VamaClip, String> {
+    let name = r.string().ok_or_else(|| String::from("truncated clip name"))?;
+    let segment = r.string().ok_or_else(|| String::from("truncated segment"))?;
+    let actor_name = r.string().ok_or_else(|| String::from("truncated actor_name"))?;
+    let duration_sec = r.f32().ok_or_else(|| String::from("truncated duration"))?;
+    let fps = r.f32().ok_or_else(|| String::from("truncated fps"))?;
+    let looped = r.u8().ok_or_else(|| String::from("truncated looped"))? != 0;
+    let has_fingers = r.u8().ok_or_else(|| String::from("truncated has_fingers"))? != 0;
+    let has_face = r.u8().ok_or_else(|| String::from("truncated has_face"))? != 0;
+    let has_partner = r.u8().ok_or_else(|| String::from("truncated has_partner"))? != 0;
+    let ctrl_mask = r.u32().ok_or_else(|| String::from("truncated ctrl_mask"))?;
+    let ahx = r.f32().ok_or_else(|| String::from("truncated anchor"))?;
+    let ahy = r.f32().ok_or_else(|| String::from("truncated anchor"))?;
+    let ahz = r.f32().ok_or_else(|| String::from("truncated anchor"))?;
+    let anchor_yaw_rad = r.f32().ok_or_else(|| String::from("truncated anchor_yaw"))?;
+    let min_foot_z = r.f32().ok_or_else(|| String::from("truncated min_foot_z"))?;
+    let frame_count = r.u32().ok_or_else(|| String::from("truncated frame_count"))? as usize;
+    if frame_count > MAX_CLIP_FRAMES {
+        return Err(format!("frame_count {frame_count} exceeds limit"));
+    }
+    let n_ctrls = (ctrl_mask & ((1u32 << NUM_VAM_CTRLS) - 1)).count_ones() as usize;
+    let mut frames = Vec::with_capacity(frame_count);
+    for _ in 0..frame_count {
+        let mut ctrls = Vec::with_capacity(n_ctrls);
+        for _ in 0..n_ctrls {
+            let px = r.f32().ok_or_else(|| String::from("truncated pos"))?;
+            let py = r.f32().ok_or_else(|| String::from("truncated pos"))?;
+            let pz = r.f32().ok_or_else(|| String::from("truncated pos"))?;
+            let qx = r.i16().ok_or_else(|| String::from("truncated rot"))?;
+            let qy = r.i16().ok_or_else(|| String::from("truncated rot"))?;
+            let qz = r.i16().ok_or_else(|| String::from("truncated rot"))?;
+            let qw = r.i16().ok_or_else(|| String::from("truncated rot"))?;
+            ctrls.push(PackedCtrlPose {
+                pos: [px, py, pz],
+                rot_q16: [qx, qy, qz, qw],
+            });
+        }
+        let mut fingers = [0i8; NUM_FINGER_PARAMS];
+        if has_fingers {
+            for fg in &mut fingers {
+                *fg = r.i8().ok_or_else(|| String::from("truncated fingers"))?;
+            }
+        }
+        let mut face = [0i16; NUM_FACE_CHANNELS];
+        if has_face {
+            for fc in &mut face {
+                *fc = r.i16().ok_or_else(|| String::from("truncated face"))?;
+            }
+        }
+        frames.push(VamaFrame { ctrls, fingers, face });
+    }
+
+    let partner = if has_partner {
+        if !allow_partner {
+            return Err(String::from("nested partner clip unsupported"));
+        }
+        let p_actor = r.string().ok_or_else(|| String::from("truncated partner actor"))?;
+        let rx = r.f32().ok_or_else(|| String::from("truncated partner rel_pos"))?;
+        let ry = r.f32().ok_or_else(|| String::from("truncated partner rel_pos"))?;
+        let rz = r.f32().ok_or_else(|| String::from("truncated partner rel_pos"))?;
+        let ryaw = r.f32().ok_or_else(|| String::from("truncated partner rel_yaw"))?;
+        let p_clip = read_clip_v3(r, false)?;
+        Some(VamaPartnerClip {
+            actor_name: p_actor,
+            rel_pos_r: [rx, ry, rz],
+            rel_yaw_rad: ryaw,
+            clip: Box::new(p_clip),
+        })
+    } else {
+        None
+    };
+
+    Ok(VamaClip {
+        name,
+        segment,
+        actor_name,
+        duration_sec,
+        fps: if fps.is_finite() && fps > 0.1 { fps } else { BAKE_FPS },
+        looped,
+        ctrl_mask: ctrl_mask & ((1u32 << NUM_VAM_CTRLS) - 1),
+        has_fingers,
+        has_face,
+        anchor_hip_r: [ahx, ahy, ahz],
+        anchor_yaw_rad,
+        min_foot_z,
+        frames,
+        partner,
+    })
+}
+
 impl VamaArchive {
     /// Serializes this archive into a compact binary `.vama` payload.
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -346,44 +510,7 @@ impl VamaArchive {
         buf.extend_from_slice(&(self.clips.len() as u32).to_le_bytes());
 
         for c in &self.clips {
-            push_str(&mut buf, &c.name);
-            push_str(&mut buf, &c.segment);
-            buf.extend_from_slice(&c.duration_sec.to_le_bytes());
-            buf.extend_from_slice(&c.fps.to_le_bytes());
-            buf.push(if c.looped { 1 } else { 0 });
-            buf.push(if c.has_fingers { 1 } else { 0 });
-            buf.push(if c.has_face { 1 } else { 0 });
-            buf.push(0); // reserved
-            buf.extend_from_slice(&c.ctrl_mask.to_le_bytes());
-            for v in c.anchor_hip_r {
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-            buf.extend_from_slice(&c.anchor_yaw_rad.to_le_bytes());
-            buf.extend_from_slice(&c.min_foot_z.to_le_bytes());
-            buf.extend_from_slice(&(c.frames.len() as u32).to_le_bytes());
-
-            let n_ctrls = c.controller_count() as usize;
-            for f in &c.frames {
-                for ci in 0..n_ctrls {
-                    let cp = f.ctrls.get(ci).copied().unwrap_or_default();
-                    for v in cp.pos {
-                        buf.extend_from_slice(&v.to_le_bytes());
-                    }
-                    for q in cp.rot_q16 {
-                        buf.extend_from_slice(&q.to_le_bytes());
-                    }
-                }
-                if c.has_fingers {
-                    for &fg in &f.fingers {
-                        buf.push(fg as u8);
-                    }
-                }
-                if c.has_face {
-                    for &fc in &f.face {
-                        buf.extend_from_slice(&fc.to_le_bytes());
-                    }
-                }
-            }
+            write_clip_v3(&mut buf, c, true);
         }
         buf
     }
@@ -408,69 +535,7 @@ impl VamaArchive {
         }
         let mut clips = Vec::with_capacity(clip_count);
         for _ in 0..clip_count {
-            let name = r.string().ok_or_else(|| String::from("truncated clip name"))?;
-            let segment = r.string().ok_or_else(|| String::from("truncated segment"))?;
-            let duration_sec = r.f32().ok_or_else(|| String::from("truncated duration"))?;
-            let fps = r.f32().ok_or_else(|| String::from("truncated fps"))?;
-            let looped = r.u8().ok_or_else(|| String::from("truncated looped"))? != 0;
-            let has_fingers = r.u8().ok_or_else(|| String::from("truncated has_fingers"))? != 0;
-            let has_face = r.u8().ok_or_else(|| String::from("truncated has_face"))? != 0;
-            let _res = r.u8().ok_or_else(|| String::from("truncated reserved"))?;
-            let ctrl_mask = r.u32().ok_or_else(|| String::from("truncated ctrl_mask"))?;
-            let ahx = r.f32().ok_or_else(|| String::from("truncated anchor"))?;
-            let ahy = r.f32().ok_or_else(|| String::from("truncated anchor"))?;
-            let ahz = r.f32().ok_or_else(|| String::from("truncated anchor"))?;
-            let anchor_yaw_rad = r.f32().ok_or_else(|| String::from("truncated anchor_yaw"))?;
-            let min_foot_z = r.f32().ok_or_else(|| String::from("truncated min_foot_z"))?;
-            let frame_count = r.u32().ok_or_else(|| String::from("truncated frame_count"))? as usize;
-            if frame_count > MAX_CLIP_FRAMES {
-                return Err(format!("frame_count {frame_count} exceeds limit"));
-            }
-            let n_ctrls = (ctrl_mask & ((1u32 << NUM_VAM_CTRLS) - 1)).count_ones() as usize;
-            let mut frames = Vec::with_capacity(frame_count);
-            for _ in 0..frame_count {
-                let mut ctrls = Vec::with_capacity(n_ctrls);
-                for _ in 0..n_ctrls {
-                    let px = r.f32().ok_or_else(|| String::from("truncated pos"))?;
-                    let py = r.f32().ok_or_else(|| String::from("truncated pos"))?;
-                    let pz = r.f32().ok_or_else(|| String::from("truncated pos"))?;
-                    let qx = r.i16().ok_or_else(|| String::from("truncated rot"))?;
-                    let qy = r.i16().ok_or_else(|| String::from("truncated rot"))?;
-                    let qz = r.i16().ok_or_else(|| String::from("truncated rot"))?;
-                    let qw = r.i16().ok_or_else(|| String::from("truncated rot"))?;
-                    ctrls.push(PackedCtrlPose {
-                        pos: [px, py, pz],
-                        rot_q16: [qx, qy, qz, qw],
-                    });
-                }
-                let mut fingers = [0i8; NUM_FINGER_PARAMS];
-                if has_fingers {
-                    for fg in &mut fingers {
-                        *fg = r.i8().ok_or_else(|| String::from("truncated fingers"))?;
-                    }
-                }
-                let mut face = [0i16; NUM_FACE_CHANNELS];
-                if has_face {
-                    for fc in &mut face {
-                        *fc = r.i16().ok_or_else(|| String::from("truncated face"))?;
-                    }
-                }
-                frames.push(VamaFrame { ctrls, fingers, face });
-            }
-            clips.push(VamaClip {
-                name,
-                segment,
-                duration_sec,
-                fps: if fps.is_finite() && fps > 0.1 { fps } else { BAKE_FPS },
-                looped,
-                ctrl_mask: ctrl_mask & ((1u32 << NUM_VAM_CTRLS) - 1),
-                has_fingers,
-                has_face,
-                anchor_hip_r: [ahx, ahy, ahz],
-                anchor_yaw_rad,
-                min_foot_z,
-                frames,
-            });
+            clips.push(read_clip_v3(&mut r, true)?);
         }
         Ok(Self {
             scene_title,
@@ -773,6 +838,7 @@ pub fn map_face_morph(name: &str) -> Option<(usize, f32)> {
 // 4. Zero-DOM Single-Pass Streaming JSON Scanner for VaM Scenes & Timeline Clips
 // =================================================================================================
 
+#[derive(Clone)]
 struct RawCtrlCurves {
     ctrl: VamCtrl,
     x: Curve,
@@ -784,6 +850,23 @@ struct RawCtrlCurves {
     rw: Curve,
 }
 
+impl RawCtrlCurves {
+    fn from_static(ctrl: VamCtrl, pos_u: [f32; 3], rot_u: Quat) -> Self {
+        let one = |v: f32| Curve { keys: vec![CurveKey { t: 0.0, v, c: 2 }] };
+        let q = rot_u.normalized();
+        Self {
+            ctrl,
+            x: one(pos_u[0]),
+            y: one(pos_u[1]),
+            z: one(pos_u[2]),
+            rx: one(q.x),
+            ry: one(q.y),
+            rz: one(q.z),
+            rw: one(q.w),
+        }
+    }
+}
+
 struct RawFaceCurve {
     channel: usize,
     scale: f32,
@@ -792,14 +875,42 @@ struct RawFaceCurve {
 }
 
 struct RawClip {
+    owner_atom: String,
     name: String,
     segment: String,
     layer: String,
     duration_sec: f32,
     looped: bool,
     ctrls: Vec<RawCtrlCurves>,
+    /// Cross-atom controller tracks inside this Timeline targeting ANOTHER `Person` atom
+    /// (e.g. `Girl`'s Timeline driving `TheDUDE`'s `lKneeControl` / `rKneeControl`!).
+    cross_ctrls: Vec<(String, RawCtrlCurves)>,
     fingers: Vec<(usize, Curve)>,
     faces: Vec<RawFaceCurve>,
+}
+
+/// Extracted `Person` atom metadata & static initial pose from a VaM scene JSON.
+#[derive(Clone)]
+struct RawPersonAtom {
+    atom_id: String,
+    control_pos_u: [f32; 3],
+    control_rot_u: Quat,
+    has_control: bool,
+    static_ctrls: [Option<([f32; 3], Quat)>; NUM_VAM_CTRLS],
+    static_ctrl_count: usize,
+}
+
+impl RawPersonAtom {
+    fn new(atom_id: String) -> Self {
+        Self {
+            atom_id,
+            control_pos_u: [0.0; 3],
+            control_rot_u: Quat::IDENTITY,
+            has_control: false,
+            static_ctrls: [None; NUM_VAM_CTRLS],
+            static_ctrl_count: 0,
+        }
+    }
 }
 
 struct JsonScanner<'a> {
@@ -1051,7 +1162,37 @@ impl<'a> JsonScanner<'a> {
         curve
     }
 
-    fn parse_controller_obj(&mut self, person_id: &str) -> Option<RawCtrlCurves> {
+    /// Parses a VaM `{"x": "...", "y": "...", "z": "..."}` 3-vector object.
+    fn read_vec3_obj(&mut self) -> Option<[f32; 3]> {
+        if !self.eat(b'{') {
+            let _ = self.skip_value();
+            return None;
+        }
+        let mut x = 0.0f32;
+        let mut y = 0.0f32;
+        let mut z = 0.0f32;
+        let mut any = false;
+        loop {
+            match self.peek() {
+                Some(b'}') => { self.i += 1; break; }
+                Some(b'"') => {
+                    let key = self.read_str_raw().unwrap_or(&[]);
+                    if !self.eat(b':') { break; }
+                    match key {
+                        b"x" | b"X" => if let Some(v) = self.read_scalar_f32() { x = v; any = true; },
+                        b"y" | b"Y" => if let Some(v) = self.read_scalar_f32() { y = v; any = true; },
+                        b"z" | b"Z" => if let Some(v) = self.read_scalar_f32() { z = v; any = true; },
+                        _ => { let _ = self.skip_value(); }
+                    }
+                    let _ = self.eat(b',');
+                }
+                _ => break,
+            }
+        }
+        (any && x.is_finite() && y.is_finite() && z.is_finite()).then_some([x, y, z])
+    }
+
+    fn parse_controller_obj(&mut self, person_id: &str) -> Option<(Option<String>, RawCtrlCurves)> {
         if !self.eat(b'{') {
             let _ = self.skip_value();
             return None;
@@ -1089,16 +1230,18 @@ impl<'a> JsonScanner<'a> {
                 _ => break,
             }
         }
-        if let Some(atom) = target_atom.as_deref() {
-            if !atom.is_empty() && !atom.eq_ignore_ascii_case(person_id) {
-                return None;
-            }
-        }
         let ctrl = VamCtrl::from_name(ctrl_name.as_deref()?)?;
         if x.keys.is_empty() && rx.keys.is_empty() {
             return None;
         }
-        Some(RawCtrlCurves { ctrl, x, y, z, rx, ry, rz, rw })
+        let foreign = target_atom.and_then(|a| {
+            if a.is_empty() || a.eq_ignore_ascii_case(person_id) {
+                None
+            } else {
+                Some(a)
+            }
+        });
+        Some((foreign, RawCtrlCurves { ctrl, x, y, z, rx, ry, rz, rw }))
     }
 
     fn parse_float_param_obj(
@@ -1178,12 +1321,14 @@ impl<'a> JsonScanner<'a> {
             return None;
         }
         let mut clip = RawClip {
+            owner_atom: person_id.to_string(),
             name: String::new(),
             segment: String::new(),
             layer: String::from("Main"),
             duration_sec: 0.0,
             looped: false,
             ctrls: Vec::new(),
+            cross_ctrls: Vec::new(),
             fingers: Vec::new(),
             faces: Vec::new(),
         };
@@ -1206,9 +1351,12 @@ impl<'a> JsonScanner<'a> {
                                     match self.peek() {
                                         Some(b']') => { self.i += 1; break; }
                                         Some(b'{') => {
-                                            if let Some(c) = self.parse_controller_obj(person_id) {
-                                                // Avoid duplicate controllers if an entry repeats.
-                                                if !clip.ctrls.iter().any(|x| x.ctrl == c.ctrl) {
+                                            if let Some((foreign, c)) = self.parse_controller_obj(person_id) {
+                                                if let Some(target_atom) = foreign {
+                                                    if !clip.cross_ctrls.iter().any(|(a, x)| a.eq_ignore_ascii_case(&target_atom) && x.ctrl == c.ctrl) {
+                                                        clip.cross_ctrls.push((target_atom, c));
+                                                    }
+                                                } else if !clip.ctrls.iter().any(|x| x.ctrl == c.ctrl) {
                                                     clip.ctrls.push(c);
                                                 }
                                             }
@@ -1291,12 +1439,23 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
-    fn parse_storable_obj(&mut self, person_id: &str, out: &mut Vec<RawClip>) {
+    fn parse_storable_obj(
+        &mut self,
+        person_id: &str,
+        person: &mut RawPersonAtom,
+        out: &mut Vec<RawClip>,
+    ) {
         if !self.eat(b'{') {
             let _ = self.skip_value();
             return;
         }
         let mut is_timeline = false;
+        let mut static_ctrl: Option<VamCtrl> = None;
+        let mut pos_world: Option<[f32; 3]> = None;
+        let mut rot_world: Option<[f32; 3]> = None;
+        let mut pos_local: Option<[f32; 3]> = None;
+        let mut rot_local: Option<[f32; 3]> = None;
+
         loop {
             match self.peek() {
                 Some(b'}') => { self.i += 1; break; }
@@ -1307,10 +1466,15 @@ impl<'a> JsonScanner<'a> {
                         b"id" => {
                             if let Some(id) = self.read_string() {
                                 is_timeline = id.contains("VamTimeline");
+                                static_ctrl = VamCtrl::from_name(&id);
                             }
                         }
                         b"Animation" if is_timeline => self.parse_animation_obj(person_id, out),
                         b"Clips" if is_timeline => self.parse_clips_array(person_id, out),
+                        b"position" if static_ctrl.is_some() => pos_world = self.read_vec3_obj(),
+                        b"rotation" if static_ctrl.is_some() => rot_world = self.read_vec3_obj(),
+                        b"localPosition" if static_ctrl.is_some() => pos_local = self.read_vec3_obj(),
+                        b"localRotation" if static_ctrl.is_some() => rot_local = self.read_vec3_obj(),
                         _ => { let _ = self.skip_value(); }
                     }
                     let _ = self.eat(b',');
@@ -1318,9 +1482,32 @@ impl<'a> JsonScanner<'a> {
                 _ => break,
             }
         }
+
+        if let Some(ctrl) = static_ctrl {
+            if ctrl == VamCtrl::Control {
+                if let Some(p) = pos_world.or(pos_local) {
+                    person.control_pos_u = p;
+                    person.has_control = true;
+                }
+                if let Some(r) = rot_world.or(rot_local) {
+                    person.control_rot_u = unity_euler_deg_to_quat(r[0], r[1], r[2]);
+                    person.has_control = true;
+                }
+            } else if let Some(p) = pos_local.or(pos_world) {
+                let q = rot_local
+                    .or(rot_world)
+                    .map(|r| unity_euler_deg_to_quat(r[0], r[1], r[2]))
+                    .unwrap_or(Quat::IDENTITY);
+                let slot = ctrl as usize;
+                if person.static_ctrls[slot].is_none() {
+                    person.static_ctrl_count += 1;
+                }
+                person.static_ctrls[slot] = Some((p, q));
+            }
+        }
     }
 
-    fn parse_atom_obj(&mut self, out: &mut Vec<RawClip>) {
+    fn parse_atom_obj(&mut self, persons: &mut Vec<RawPersonAtom>, out: &mut Vec<RawClip>) {
         if !self.eat(b'{') {
             let _ = self.skip_value();
             return;
@@ -1328,6 +1515,7 @@ impl<'a> JsonScanner<'a> {
         let mut atom_id = String::new();
         let mut is_person = false;
         let mut saw_type = false;
+        let mut person_acc = RawPersonAtom::new(String::new());
 
         loop {
             match self.peek() {
@@ -1336,7 +1524,10 @@ impl<'a> JsonScanner<'a> {
                     let key = self.read_str_raw().unwrap_or(&[]);
                     if !self.eat(b':') { break; }
                     match key {
-                        b"id" => atom_id = self.read_string().unwrap_or_default(),
+                        b"id" => {
+                            atom_id = self.read_string().unwrap_or_default();
+                            person_acc.atom_id = atom_id.clone();
+                        }
                         b"type" => {
                             saw_type = true;
                             if let Some(t) = self.read_string() {
@@ -1348,7 +1539,7 @@ impl<'a> JsonScanner<'a> {
                                 loop {
                                     match self.peek() {
                                         Some(b']') => { self.i += 1; break; }
-                                        Some(b'{') => self.parse_storable_obj(&atom_id, out),
+                                        Some(b'{') => self.parse_storable_obj(&atom_id, &mut person_acc, out),
                                         None => break,
                                         _ => { if !self.skip_value() { break; } }
                                     }
@@ -1365,12 +1556,17 @@ impl<'a> JsonScanner<'a> {
                 _ => break,
             }
         }
+        if is_person && !atom_id.is_empty() && persons.len() < 8 {
+            person_acc.atom_id = atom_id;
+            persons.push(person_acc);
+        }
     }
 
-    fn scan_root(&mut self) -> Vec<RawClip> {
+    fn scan_root(&mut self) -> (Vec<RawPersonAtom>, Vec<RawClip>) {
+        let mut persons = Vec::new();
         let mut raw_clips = Vec::new();
         if !self.eat(b'{') {
-            return raw_clips;
+            return (persons, raw_clips);
         }
         loop {
             match self.peek() {
@@ -1384,7 +1580,7 @@ impl<'a> JsonScanner<'a> {
                                 loop {
                                     match self.peek() {
                                         Some(b']') => { self.i += 1; break; }
-                                        Some(b'{') => self.parse_atom_obj(&mut raw_clips),
+                                        Some(b'{') => self.parse_atom_obj(&mut persons, &mut raw_clips),
                                         None => break,
                                         _ => { if !self.skip_value() { break; } }
                                     }
@@ -1404,7 +1600,7 @@ impl<'a> JsonScanner<'a> {
                 _ => break,
             }
         }
-        raw_clips
+        (persons, raw_clips)
     }
 }
 
@@ -1428,24 +1624,204 @@ fn compute_anchor_yaw(hip_r: Quat, lfoot_r: Option<[f32; 3]>, rfoot_r: Option<[f
     0.0
 }
 
-fn bake_raw_clips(mut raw_clips: Vec<RawClip>, bake_fps: f32) -> Vec<VamaClip> {
-    // Separate face-only layers so we can merge them into their matching Main clips.
-    let mut face_layers: Vec<(String, String, Vec<RawFaceCurve>)> = Vec::new();
-    let mut main_clips: Vec<RawClip> = Vec::new();
+fn wrap_rad(mut a: f32) -> f32 {
+    const PI: f32 = core::f32::consts::PI;
+    const TAU: f32 = core::f32::consts::TAU;
+    while a > PI { a -= TAU; }
+    while a < -PI { a += TAU; }
+    a
+}
+
+fn bake_single_actor_clip(
+    actor_name: String,
+    name: String,
+    segment: String,
+    dur: f32,
+    fps: f32,
+    looped: bool,
+    mut ctrls: Vec<RawCtrlCurves>,
+    fingers_in: &[(usize, Curve)],
+    faces_in: &[RawFaceCurve],
+    single_static_frame: bool,
+) -> Option<(VamaClip, [f32; 3], Quat)> {
+    ctrls.sort_by_key(|c| c.ctrl as usize);
+    let mut ctrl_mask = 0u32;
+    for c in &ctrls {
+        ctrl_mask |= c.ctrl.bit();
+    }
+    if (ctrl_mask & (VamCtrl::Hip.bit() | VamCtrl::Pelvis.bit())) == 0 {
+        return None;
+    }
+
+    let fps = fps.clamp(10.0, 60.0);
+    let frame_count = if single_static_frame {
+        1usize
+    } else {
+        (((dur * fps) + 0.5) as usize + 1).clamp(2, MAX_CLIP_FRAMES)
+    };
+    let has_fingers = !fingers_in.is_empty();
+    let has_face = !faces_in.is_empty();
+
+    let mut c_hints = vec![[0usize; 7]; ctrls.len()];
+    let mut fg_hints = vec![0usize; fingers_in.len()];
+    let mut fc_hints = vec![0usize; faces_in.len()];
+
+    let mut frames = Vec::with_capacity(frame_count);
+    let mut anchor_hip_r = [0.0f32, 0.0, 1.0];
+    let mut anchor_yaw_rad = 0.0f32;
+    let mut min_foot_z = f32::MAX;
+    let mut f0_hip_pos_u = [0.0f32, 1.0, 0.0];
+    let mut f0_hip_rot_u = Quat::IDENTITY;
+
+    for fi in 0..frame_count {
+        let t = ((fi as f32) / fps).min(dur);
+        let mut packed_ctrls = Vec::with_capacity(ctrls.len());
+        let mut f0_hip_q = None;
+        let mut f0_lfoot_r = None;
+        let mut f0_rfoot_r = None;
+
+        for (ci, c) in ctrls.iter().enumerate() {
+            let h = &mut c_hints[ci];
+            let px = c.x.eval_cursor(t, &mut h[0]);
+            let py = c.y.eval_cursor(t, &mut h[1]);
+            let pz = c.z.eval_cursor(t, &mut h[2]);
+            let qx = c.rx.eval_cursor(t, &mut h[3]);
+            let qy = c.ry.eval_cursor(t, &mut h[4]);
+            let qz = c.rz.eval_cursor(t, &mut h[5]);
+            let qw = c.rw.eval_cursor(t, &mut h[6]);
+            let q = Quat::new(qx, qy, qz, qw).normalized();
+            packed_ctrls.push(PackedCtrlPose {
+                pos: [px, py, pz],
+                rot_q16: q.pack_i16(),
+            });
+
+            let pos_r = unity_pos_to_rage([px, py, pz]);
+            if matches!(c.ctrl, VamCtrl::LFoot | VamCtrl::RFoot) && pos_r[2] < min_foot_z {
+                min_foot_z = pos_r[2];
+            }
+            if fi == 0 {
+                if c.ctrl == VamCtrl::Hip || (c.ctrl == VamCtrl::Pelvis && f0_hip_q.is_none()) {
+                    anchor_hip_r = pos_r;
+                    f0_hip_pos_u = [px, py, pz];
+                    f0_hip_rot_u = q;
+                    f0_hip_q = Some(unity_quat_to_rage(q.to_array()));
+                } else if c.ctrl == VamCtrl::LFoot {
+                    f0_lfoot_r = Some(pos_r);
+                } else if c.ctrl == VamCtrl::RFoot {
+                    f0_rfoot_r = Some(pos_r);
+                }
+            }
+        }
+
+        if fi == 0 {
+            if let Some(hq) = f0_hip_q {
+                anchor_yaw_rad = compute_anchor_yaw(hq, f0_lfoot_r, f0_rfoot_r);
+            }
+        }
+
+        let mut fingers = [0i8; NUM_FINGER_PARAMS];
+        if has_fingers {
+            for (k, (slot, curve)) in fingers_in.iter().enumerate() {
+                let v = curve.eval_cursor(t, &mut fg_hints[k]).clamp(-127.0, 127.0);
+                fingers[*slot] = if v >= 0.0 { (v + 0.5) as i8 } else { (v - 0.5) as i8 };
+            }
+        }
+
+        let mut face_accum = [0.0f32; NUM_FACE_CHANNELS];
+        if has_face {
+            for (k, fc) in faces_in.iter().enumerate() {
+                let v = fc.curve.eval_cursor(t, &mut fc_hints[k]) * fc.scale;
+                face_accum[fc.channel] += v;
+                if let Some(mch) = fc.mirror_pair {
+                    face_accum[mch] += v;
+                }
+            }
+        }
+        let mut face = [0i16; NUM_FACE_CHANNELS];
+        for ch in 0..NUM_FACE_CHANNELS {
+            let clamped = face_accum[ch].clamp(-1.0, 1.0) * 10_000.0;
+            face[ch] = if clamped >= 0.0 { (clamped + 0.5) as i16 } else { (clamped - 0.5) as i16 };
+        }
+
+        frames.push(VamaFrame { ctrls: packed_ctrls, fingers, face });
+    }
+
+    if !min_foot_z.is_finite() || min_foot_z > 10.0 {
+        min_foot_z = 0.04;
+    }
+
+    Some((
+        VamaClip {
+            name,
+            segment,
+            actor_name,
+            duration_sec: dur,
+            fps,
+            looped,
+            ctrl_mask,
+            has_fingers,
+            has_face,
+            anchor_hip_r,
+            anchor_yaw_rad,
+            min_foot_z,
+            frames,
+            partner: None,
+        },
+        f0_hip_pos_u,
+        f0_hip_rot_u,
+    ))
+}
+
+fn bake_raw_clips(
+    persons: &[RawPersonAtom],
+    mut raw_clips: Vec<RawClip>,
+    bake_fps: f32,
+) -> Vec<VamaClip> {
+    // Separate face-only layers (tagged by owner_atom) and body clips.
+    let mut face_layers: Vec<(String, String, String, Vec<RawFaceCurve>)> = Vec::new();
+    let mut body_clips: Vec<RawClip> = Vec::new();
 
     for cl in raw_clips.drain(..) {
         if cl.ctrls.is_empty() && !cl.faces.is_empty() {
-            face_layers.push((cl.segment, cl.name, cl.faces));
+            face_layers.push((cl.owner_atom, cl.segment, cl.name, cl.faces));
         } else if cl.ctrls.len() >= 3 {
-            main_clips.push(cl);
+            body_clips.push(cl);
+        }
+    }
+    if body_clips.is_empty() {
+        return Vec::new();
+    }
+
+    // Choose primary actor (`Actor A`): the atom with the most controllers / clips.
+    let primary_atom_id = body_clips
+        .iter()
+        .max_by_key(|c| c.ctrls.len())
+        .map(|c| c.owner_atom.clone())
+        .unwrap_or_else(|| String::from("Person"));
+
+    let mut primary_clips: Vec<RawClip> = Vec::new();
+    let mut partner_raw_clips: Vec<RawClip> = Vec::new();
+    for cl in body_clips {
+        if cl.owner_atom.eq_ignore_ascii_case(&primary_atom_id) {
+            primary_clips.push(cl);
+        } else {
+            partner_raw_clips.push(cl);
         }
     }
 
-    let mut out = Vec::with_capacity(main_clips.len());
-    for mut cl in main_clips {
-        // Attach matching Face layer curves by (segment, name) or name.
-        for (fseg, fname, fcurves) in &face_layers {
-            if fname.eq_ignore_ascii_case(&cl.name)
+    let atom_a = persons
+        .iter()
+        .find(|p| p.atom_id.eq_ignore_ascii_case(&primary_atom_id));
+    let atom_b = persons
+        .iter()
+        .find(|p| !p.atom_id.eq_ignore_ascii_case(&primary_atom_id) && (p.has_control || p.static_ctrl_count >= 3));
+
+    let mut out = Vec::with_capacity(primary_clips.len());
+    for mut cl in primary_clips {
+        // Attach matching Face layer curves for Actor A.
+        for (fatom, fseg, fname, fcurves) in &face_layers {
+            if fatom.eq_ignore_ascii_case(&cl.owner_atom)
+                && fname.eq_ignore_ascii_case(&cl.name)
                 && (fseg.is_empty() || cl.segment.is_empty() || fseg.eq_ignore_ascii_case(&cl.segment))
             {
                 for fc in fcurves {
@@ -1459,7 +1835,6 @@ fn bake_raw_clips(mut raw_clips: Vec<RawClip>, bake_fps: f32) -> Vec<VamaClip> {
             }
         }
 
-        // Determine duration if omitted.
         let mut dur = cl.duration_sec;
         if !(dur > 0.01) {
             for c in &cl.ctrls {
@@ -1472,125 +1847,163 @@ fn bake_raw_clips(mut raw_clips: Vec<RawClip>, bake_fps: f32) -> Vec<VamaClip> {
             continue;
         }
 
-        // Sort controllers by VamCtrl enum index so frame layout matches bit order of ctrl_mask.
-        cl.ctrls.sort_by_key(|c| c.ctrl as usize);
-        let mut ctrl_mask = 0u32;
-        for c in &cl.ctrls {
-            ctrl_mask |= c.ctrl.bit();
-        }
-        // Require at least Hip or Pelvis to drive a humanoid skeleton.
-        if (ctrl_mask & (VamCtrl::Hip.bit() | VamCtrl::Pelvis.bit())) == 0 {
-            continue;
-        }
-
-        let fps = bake_fps.clamp(10.0, 60.0);
-        let frame_count = (((dur * fps) + 0.5) as usize + 1).clamp(2, MAX_CLIP_FRAMES);
-        let has_fingers = !cl.fingers.is_empty();
-        let has_face = !cl.faces.is_empty();
-
-        let mut c_hints = vec![[0usize; 7]; cl.ctrls.len()];
-        let mut fg_hints = vec![0usize; cl.fingers.len()];
-        let mut fc_hints = vec![0usize; cl.faces.len()];
-
-        let mut frames = Vec::with_capacity(frame_count);
-        let mut anchor_hip_r = [0.0f32, 0.0, 1.0];
-        let mut anchor_yaw_rad = 0.0f32;
-        let mut min_foot_z = f32::MAX;
-
-        for fi in 0..frame_count {
-            let t = ((fi as f32) / fps).min(dur);
-            let mut packed_ctrls = Vec::with_capacity(cl.ctrls.len());
-            let mut f0_hip_q = None;
-            let mut f0_lfoot_r = None;
-            let mut f0_rfoot_r = None;
-
-            for (ci, c) in cl.ctrls.iter().enumerate() {
-                let h = &mut c_hints[ci];
-                let px = c.x.eval_cursor(t, &mut h[0]);
-                let py = c.y.eval_cursor(t, &mut h[1]);
-                let pz = c.z.eval_cursor(t, &mut h[2]);
-                let qx = c.rx.eval_cursor(t, &mut h[3]);
-                let qy = c.ry.eval_cursor(t, &mut h[4]);
-                let qz = c.rz.eval_cursor(t, &mut h[5]);
-                let qw = c.rw.eval_cursor(t, &mut h[6]);
-                let q = Quat::new(qx, qy, qz, qw).normalized();
-                packed_ctrls.push(PackedCtrlPose {
-                    pos: [px, py, pz],
-                    rot_q16: q.pack_i16(),
-                });
-
-                let pos_r = unity_pos_to_rage([px, py, pz]);
-                if matches!(c.ctrl, VamCtrl::LFoot | VamCtrl::RFoot) && pos_r[2] < min_foot_z {
-                    min_foot_z = pos_r[2];
-                }
-                if fi == 0 {
-                    if c.ctrl == VamCtrl::Hip || (c.ctrl == VamCtrl::Pelvis && f0_hip_q.is_none()) {
-                        anchor_hip_r = pos_r;
-                        f0_hip_q = Some(unity_quat_to_rage(q.to_array()));
-                    } else if c.ctrl == VamCtrl::LFoot {
-                        f0_lfoot_r = Some(pos_r);
-                    } else if c.ctrl == VamCtrl::RFoot {
-                        f0_rfoot_r = Some(pos_r);
-                    }
-                }
-            }
-
-            if fi == 0 {
-                if let Some(hq) = f0_hip_q {
-                    anchor_yaw_rad = compute_anchor_yaw(hq, f0_lfoot_r, f0_rfoot_r);
-                }
-            }
-
-            let mut fingers = [0i8; NUM_FINGER_PARAMS];
-            if has_fingers {
-                for (k, (slot, curve)) in cl.fingers.iter().enumerate() {
-                    let v = curve.eval_cursor(t, &mut fg_hints[k]).clamp(-127.0, 127.0);
-                    fingers[*slot] = if v >= 0.0 { (v + 0.5) as i8 } else { (v - 0.5) as i8 };
-                }
-            }
-
-            let mut face_accum = [0.0f32; NUM_FACE_CHANNELS];
-            if has_face {
-                for (k, fc) in cl.faces.iter().enumerate() {
-                    let v = fc.curve.eval_cursor(t, &mut fc_hints[k]) * fc.scale;
-                    face_accum[fc.channel] += v;
-                    if let Some(mch) = fc.mirror_pair {
-                        face_accum[mch] += v;
-                    }
-                }
-            }
-            let mut face = [0i16; NUM_FACE_CHANNELS];
-            for ch in 0..NUM_FACE_CHANNELS {
-                let clamped = face_accum[ch].clamp(-1.0, 1.0) * 10_000.0;
-                face[ch] = if clamped >= 0.0 { (clamped + 0.5) as i16 } else { (clamped - 0.5) as i16 };
-            }
-
-            frames.push(VamaFrame { ctrls: packed_ctrls, fingers, face });
-        }
-
-        if !min_foot_z.is_finite() || min_foot_z > 10.0 {
-            min_foot_z = 0.04;
-        }
-        let name = if cl.name.trim().is_empty() {
+        let clip_name = if cl.name.trim().is_empty() {
             format!("Clip {}", out.len() + 1)
         } else {
-            cl.name
+            cl.name.clone()
         };
 
-        out.push(VamaClip {
-            name,
-            segment: cl.segment,
-            duration_sec: dur,
-            fps,
-            looped: cl.looped,
-            ctrl_mask,
-            has_fingers,
-            has_face,
-            anchor_hip_r,
-            anchor_yaw_rad,
-            min_foot_z,
-            frames,
-        });
+        let Some((mut clip_a, a_hip_loc_u, a_hip_q_loc_u)) = bake_single_actor_clip(
+            cl.owner_atom.clone(),
+            clip_name.clone(),
+            cl.segment.clone(),
+            dur,
+            bake_fps,
+            cl.looped,
+            cl.ctrls,
+            &cl.fingers,
+            &cl.faces,
+            false,
+        ) else {
+            continue;
+        };
+
+        // Build synchronized Partner B clip if a second Person atom exists in the scene!
+        if let Some(pb) = atom_b {
+            // 1. Check for Partner B's own matching VamTimeline clip (same name/segment, or single clip)
+            let own_b = partner_raw_clips
+                .iter()
+                .find(|pc| {
+                    pc.owner_atom.eq_ignore_ascii_case(&pb.atom_id)
+                        && pc.name.eq_ignore_ascii_case(&cl.name)
+                        && (pc.segment.is_empty() || cl.segment.is_empty() || pc.segment.eq_ignore_ascii_case(&cl.segment))
+                })
+                .or_else(|| {
+                    partner_raw_clips
+                        .iter()
+                        .find(|pc| pc.owner_atom.eq_ignore_ascii_case(&pb.atom_id))
+                });
+
+            let mut b_ctrls: Vec<RawCtrlCurves> = Vec::new();
+            let mut b_has_anim = false;
+            let mut b_fingers: Vec<(usize, Curve)> = Vec::new();
+            let mut b_faces: Vec<RawFaceCurve> = Vec::new();
+
+            if let Some(ob) = own_b {
+                for c in &ob.ctrls {
+                    b_ctrls.push(c.clone());
+                }
+                b_has_anim = true;
+                for (slot, cv) in &ob.fingers {
+                    b_fingers.push((*slot, cv.clone()));
+                }
+                for fc in &ob.faces {
+                    b_faces.push(RawFaceCurve {
+                        channel: fc.channel,
+                        scale: fc.scale,
+                        mirror_pair: fc.mirror_pair,
+                        curve: fc.curve.clone(),
+                    });
+                }
+                // Merge matching face layers belonging to Partner B
+                for (fatom, fseg, fname, fcurves) in &face_layers {
+                    if fatom.eq_ignore_ascii_case(&pb.atom_id)
+                        && fname.eq_ignore_ascii_case(&ob.name)
+                        && (fseg.is_empty() || ob.segment.is_empty() || fseg.eq_ignore_ascii_case(&ob.segment))
+                    {
+                        for fc in fcurves {
+                            b_faces.push(RawFaceCurve {
+                                channel: fc.channel,
+                                scale: fc.scale,
+                                mirror_pair: fc.mirror_pair,
+                                curve: fc.curve.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 2. Overlay any cross-atom Timeline controllers from Actor A targeting Partner B!
+            for (target_atom, cc) in &cl.cross_ctrls {
+                if target_atom.eq_ignore_ascii_case(&pb.atom_id)
+                    && !b_ctrls.iter().any(|x| x.ctrl == cc.ctrl)
+                {
+                    b_ctrls.push(cc.clone());
+                    b_has_anim = true;
+                }
+            }
+
+            // 3. Fill remaining body controllers from Partner B's static initial scene pose!
+            for ci in 1..NUM_VAM_CTRLS {
+                if let Some((pos_u, rot_u)) = pb.static_ctrls[ci] {
+                    let ctrl_enum = match ci {
+                        1 => VamCtrl::Hip,
+                        2 => VamCtrl::Pelvis,
+                        3 => VamCtrl::Chest,
+                        4 => VamCtrl::Head,
+                        5 => VamCtrl::LHand,
+                        6 => VamCtrl::RHand,
+                        7 => VamCtrl::LFoot,
+                        8 => VamCtrl::RFoot,
+                        9 => VamCtrl::LKnee,
+                        10 => VamCtrl::RKnee,
+                        11 => VamCtrl::LElbow,
+                        12 => VamCtrl::RElbow,
+                        13 => VamCtrl::LArm,
+                        14 => VamCtrl::RArm,
+                        15 => VamCtrl::LThigh,
+                        16 => VamCtrl::RThigh,
+                        _ => continue,
+                    };
+                    if !b_ctrls.iter().any(|x| x.ctrl == ctrl_enum) {
+                        b_ctrls.push(RawCtrlCurves::from_static(ctrl_enum, pos_u, rot_u));
+                    }
+                }
+            }
+
+            if let Some((clip_b, b_hip_loc_u, b_hip_q_loc_u)) = bake_single_actor_clip(
+                pb.atom_id.clone(),
+                clip_name,
+                cl.segment.clone(),
+                dur,
+                bake_fps,
+                cl.looped,
+                b_ctrls,
+                &b_fingers,
+                &b_faces,
+                !b_has_anim,
+            ) {
+                // Compute exact shared scene-world relative placement of Partner B vs Actor A
+                // in Actor A's un-yawed RAGE 9 Z-up character frame (`+X` Right, `+Y` Forward)!
+                let (ap_u, aq_u) = atom_a
+                    .map(|pa| (pa.control_pos_u, pa.control_rot_u))
+                    .unwrap_or(([0.0; 3], Quat::IDENTITY));
+                let (bp_u, bq_u) = (pb.control_pos_u, pb.control_rot_u);
+
+                let a_hip_scene_u = v_add(ap_u, aq_u.rotate(a_hip_loc_u));
+                let a_hip_q_scene_u = aq_u.mul(a_hip_q_loc_u);
+                let b_hip_scene_u = v_add(bp_u, bq_u.rotate(b_hip_loc_u));
+                let b_hip_q_scene_u = bq_u.mul(b_hip_q_loc_u);
+
+                let a_p_r = unity_pos_to_rage(a_hip_scene_u);
+                let b_p_r = unity_pos_to_rage(b_hip_scene_u);
+                let a_yaw = compute_anchor_yaw(unity_quat_to_rage(a_hip_q_scene_u.to_array()), None, None);
+                let b_yaw = compute_anchor_yaw(unity_quat_to_rage(b_hip_q_scene_u.to_array()), None, None);
+
+                let delta_xy = [b_p_r[0] - a_p_r[0], b_p_r[1] - a_p_r[1], 0.0];
+                let rel_pos_r = Quat::from_rot_z(-a_yaw).rotate(delta_xy);
+                let rel_yaw_rad = wrap_rad(b_yaw - a_yaw);
+
+                clip_a.partner = Some(VamaPartnerClip {
+                    actor_name: pb.atom_id.clone(),
+                    rel_pos_r: [rel_pos_r[0], rel_pos_r[1], 0.0],
+                    rel_yaw_rad,
+                    clip: Box::new(clip_b),
+                });
+            }
+        }
+
+        out.push(clip_a);
     }
     out
 }
@@ -1603,8 +2016,8 @@ pub fn parse_vam_scene_json(
     source_mtime: u64,
 ) -> Result<VamaArchive, String> {
     let mut scanner = JsonScanner::new(json_bytes);
-    let raw = scanner.scan_root();
-    let clips = bake_raw_clips(raw, BAKE_FPS);
+    let (persons, raw) = scanner.scan_root();
+    let clips = bake_raw_clips(&persons, raw, BAKE_FPS);
     if clips.is_empty() {
         return Err(String::from("no AcidBubbles.Timeline body clips found in JSON"));
     }
@@ -2175,5 +2588,169 @@ mod tests {
         bad_ver.extend_from_slice(&99u32.to_le_bytes());
         assert!(VamaArchive::from_bytes(&bad_ver).is_err());
         assert!(!VamaArchive::matches_source_stamp(&bad_ver, 0, 0));
+    }
+
+    fn gunzip_fixture(rel: &str) -> Option<Vec<u8>> {
+        let path = if let Ok(dir) = std::env::var("VAM_FIXTURE_DIR") {
+            alloc::format!("{dir}/{rel}")
+        } else {
+            alloc::format!("../inbox/bobinson-vam-anims/{rel}")
+        };
+        let gz = std::fs::read(&path).ok()?;
+        if gz.len() < 18 || gz[0] != 0x1F || gz[1] != 0x8B || gz[2] != 8 {
+            return None;
+        }
+        let flg = gz[3];
+        let mut p = 10usize;
+        if (flg & 0x04) != 0 {
+            let xlen = u16::from_le_bytes([gz[p], gz[p + 1]]) as usize;
+            p += 2 + xlen;
+        }
+        if (flg & 0x08) != 0 {
+            while p < gz.len() && gz[p] != 0 { p += 1; }
+            p += 1;
+        }
+        if (flg & 0x10) != 0 {
+            while p < gz.len() && gz[p] != 0 { p += 1; }
+            p += 1;
+        }
+        if (flg & 0x02) != 0 {
+            p += 2;
+        }
+        let deflate_end = gz.len().saturating_sub(8);
+        miniz_oxide::inflate::decompress_to_vec_with_limit(&gz[p..deflate_end], 256 * 1024 * 1024).ok()
+    }
+
+    #[test]
+    fn real_scenes_extract_paired_actors_and_vama_v3_roundtrip() {
+        if let Some(bytes) = gunzip_fixture("cyber-striptease/Saves/scene/CuddleMocap/012 Cyber Striptease.json.gz") {
+            let arch = parse_vam_scene_json(&bytes, "012 Cyber Striptease", bytes.len() as u64, 123)
+                .expect("parse 012 Cyber Striptease");
+            assert_eq!(arch.clips.len(), 3);
+            let c0 = &arch.clips[0];
+            assert_eq!(c0.actor_name, "Girl");
+            let partner = c0.partner.as_ref().expect("012 must extract Partner B (TheDUDE)");
+            assert_eq!(partner.actor_name, "TheDUDE");
+            let dist = crate::math3d::sqrt_f32(
+                partner.rel_pos_r[0] * partner.rel_pos_r[0]
+                    + partner.rel_pos_r[1] * partner.rel_pos_r[1],
+            );
+            assert!(
+                dist > 1.2 && dist < 2.3,
+                "expected ~1.74m separation between Girl and TheDUDE at t=0, got {dist:.3}m (rel={:?}, yaw={:.1}deg)",
+                partner.rel_pos_r,
+                partner.rel_yaw_rad.to_degrees()
+            );
+            // Cross-atom animated lKneeControl/rKneeControl merged onto TheDUDE's static seated pose!
+            assert!(
+                partner.clip.frames.len() > 1,
+                "expected animated partner frames from cross-atom knee tracks, got {}",
+                partner.clip.frames.len()
+            );
+            assert!(
+                (partner.clip.ctrl_mask & VamCtrl::Hip.bit()) != 0
+                    && (partner.clip.ctrl_mask & VamCtrl::LKnee.bit()) != 0
+                    && (partner.clip.ctrl_mask & VamCtrl::RKnee.bit()) != 0,
+                "partner ctrl_mask missing hip/knees: {:#x}",
+                partner.clip.ctrl_mask
+            );
+
+            // Verify Partner B solves cleanly through full IK with zero NaNs & unit quaternions!
+            let rig_b = crate::ik_solver::PedBindRig::default_humanoid();
+            let sample_b = partner.clip.sample(10.0, Some(true));
+            let solved_b = crate::ik_solver::solve_vam_frame(
+                &partner.clip,
+                &sample_b,
+                &rig_b,
+                crate::ik_solver::RootMotionMode::Full,
+                false,
+            );
+            assert!(solved_b.root_delta.iter().all(|v| v.is_finite()));
+            for b in 0..crate::ik_solver::NUM_CANON_BONES {
+                if (solved_b.bone_mask & (1u64 << b)) != 0 {
+                    let q = solved_b.local_rot[b];
+                    let n = crate::math3d::sqrt_f32(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+                    assert!((n - 1.0).abs() < 1e-4, "012 partner bone {b} non-unit quat: {n}");
+                }
+            }
+            println!(
+                "[PAIRED PASS] 012-Cyber: {} + {} | rel=({:+.3},{:+.3})m dist={dist:.3}m yaw={:+.1}deg | B_ctrls={} B_frames={} | B_root_dz={:+.3}m",
+                c0.actor_name,
+                partner.actor_name,
+                partner.rel_pos_r[0],
+                partner.rel_pos_r[1],
+                partner.rel_yaw_rad.to_degrees(),
+                partner.clip.controller_count(),
+                partner.clip.frames.len(),
+                solved_b.root_delta[2],
+            );
+
+            // Bit-exact VAMA v3 round-trip!
+            let bin = arch.to_bytes();
+            assert!(VamaArchive::matches_source_stamp(&bin, bytes.len() as u64, 123));
+            let decoded = VamaArchive::from_bytes(&bin).expect("decode VAMA v3");
+            assert_eq!(decoded.clips.len(), 3);
+            let d_partner = decoded.clips[0].partner.as_ref().expect("decoded partner");
+            assert_eq!(d_partner.actor_name, "TheDUDE");
+            assert!((d_partner.rel_pos_r[0] - partner.rel_pos_r[0]).abs() < 1e-6);
+            assert!((d_partner.rel_pos_r[1] - partner.rel_pos_r[1]).abs() < 1e-6);
+            assert!((d_partner.rel_yaw_rad - partner.rel_yaw_rad).abs() < 1e-6);
+            assert_eq!(d_partner.clip.frames.len(), partner.clip.frames.len());
+        }
+
+        if let Some(bytes) = gunzip_fixture("confident-part3/Saves/scene/CuddleMocap/049 Confident - Part 3.json.gz") {
+            let arch = parse_vam_scene_json(&bytes, "049 Confident - Part 3", bytes.len() as u64, 456)
+                .expect("parse 049 Confident - Part 3");
+            assert_eq!(arch.clips.len(), 3);
+            let c0 = &arch.clips[0];
+            assert_eq!(c0.actor_name, "Girl");
+            let partner = c0.partner.as_ref().expect("049 must extract Partner B (TheDUDE)");
+            assert_eq!(partner.actor_name, "TheDUDE");
+            // Pure static partner pose bakes to a compact 1-frame clip!
+            assert_eq!(
+                partner.clip.frames.len(),
+                1,
+                "static partner in 049 should bake to 1 compact frame"
+            );
+            let dist = crate::math3d::sqrt_f32(
+                partner.rel_pos_r[0] * partner.rel_pos_r[0]
+                    + partner.rel_pos_r[1] * partner.rel_pos_r[1],
+            );
+            assert!(
+                dist > 0.8 && dist < 3.0,
+                "expected seated watching distance in 049, got {dist:.3}m (rel={:?}, yaw={:.1}deg)",
+                partner.rel_pos_r,
+                partner.rel_yaw_rad.to_degrees()
+            );
+
+            let rig_b = crate::ik_solver::PedBindRig::default_humanoid();
+            let sample_b = partner.clip.sample(0.0, Some(true));
+            let solved_b = crate::ik_solver::solve_vam_frame(
+                &partner.clip,
+                &sample_b,
+                &rig_b,
+                crate::ik_solver::RootMotionMode::Full,
+                false,
+            );
+            assert!(solved_b.root_delta.iter().all(|v| v.is_finite()));
+            println!(
+                "[PAIRED PASS] 049-Confident: {} + {} | rel=({:+.3},{:+.3})m dist={dist:.3}m yaw={:+.1}deg | B_ctrls={} B_frames={} | B_root_dz={:+.3}m",
+                c0.actor_name,
+                partner.actor_name,
+                partner.rel_pos_r[0],
+                partner.rel_pos_r[1],
+                partner.rel_yaw_rad.to_degrees(),
+                partner.clip.controller_count(),
+                partner.clip.frames.len(),
+                solved_b.root_delta[2],
+            );
+
+            let bin = arch.to_bytes();
+            let decoded = VamaArchive::from_bytes(&bin).expect("decode 049 VAMA v3");
+            assert_eq!(
+                decoded.clips[0].partner.as_ref().unwrap().clip.frames.len(),
+                1
+            );
+        }
     }
 }

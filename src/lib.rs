@@ -1,8 +1,9 @@
 //! VaM Animation Player (`viper_vam_anim_player`): plays Virt-A-Mate (VaM)
 //! `AcidBubbles.Timeline` animations (`.var` / `.json`) directly on GTA VI peds
-//! (both vanilla peds and VaM body packs) via pre-expression RAGE 9 `crFrame` injection
-//! (`crExpressions::ProcessAll` @ `0x0011_B580`), live ped-adaptive analytical 2-bone limb IK,
-//! 30-bone finger retargeting, native FaceEngine expressions, and `.vama` binary caching.
+//! (both vanilla peds and VaM body packs, solo or 2-person paired scenes) via pre-expression
+//! RAGE 9 `crFrame` injection (`crExpressions::ProcessAll` @ `0x0011_B580`), pre-FK `frame_data`
+//! injection (`0x04DA_5740`), live ped-adaptive zero-snap orthonormal 2-bone limb IK, 30-bone
+//! finger retargeting, native FaceEngine expressions, strand-hair sync, and `.vama` binary caching.
 
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(test, allow(dead_code))]
@@ -30,15 +31,23 @@ use viper::controls;
 #[cfg(not(test))]
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 #[cfg(not(test))]
-use viper::{Flow, Game, Key, Mod, Ped, Result, TaskId};
+use viper::{Flow, Game, Key, Mod, Ped, Result, ScriptHandle, TaskId, Vec3};
 #[cfg(test)]
 use viper::TaskId;
+#[cfg(not(test))]
+use viper_rt::command::{self, Args, Handle};
+#[cfg(not(test))]
+use viper_rt::engine::rd;
+#[cfg(not(test))]
+use viper_rt::link::game_addr;
+#[cfg(not(test))]
+use viper_rt::sys;
 
 use crate::fs_scan::{cache_path_for, ScannedFile};
 use crate::ik_solver::{PedBindRig, RootMotionMode};
 #[cfg(not(test))]
 use crate::math3d::abs_f32;
-use crate::math3d::smoothstep01;
+use crate::math3d::{smoothstep01, sqrt_f32, Quat};
 #[cfg(not(test))]
 use crate::rage_anim::HookState;
 use crate::rage_anim::AnimHookDiagnostics;
@@ -59,9 +68,15 @@ const MAX_SOURCE_READ_BYTES: usize = 320 * 1024 * 1024;
 const DEFAULT_BLEND_MS: u32 = 250;
 
 const SPEED_PRESETS: &[f32] = &[0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00];
+const SPACING_PRESETS: &[f32] = &[-0.20, -0.15, -0.10, -0.05, 0.00, 0.05, 0.10, 0.15, 0.20];
+const DEFAULT_SPACING_IDX: usize = 4; // 0.00 m
 
 // Persistent store keys
+const K_PLAYBACK_MODE: &str = "vam_anim.playback_mode";
 const K_TARGET: &str = "vam_anim.target";
+const K_PARTNER_MODE: &str = "vam_anim.partner_mode";
+const K_SWAP_ROLES: &str = "vam_anim.swap_roles";
+const K_SPACING_IDX: &str = "vam_anim.spacing_idx";
 const K_LOOP: &str = "vam_anim.loop";
 const K_SPEED_IDX: &str = "vam_anim.speed_idx";
 const K_ROOT_MOTION: &str = "vam_anim.root_motion";
@@ -76,14 +91,54 @@ const PAGE_CLIPS: u32 = 2;
 // Main page row indices
 const ROW_BROWSE: usize = 0;
 const ROW_PLAY_STOP: usize = 1;
-const ROW_TARGET: usize = 2;
-const ROW_LOOP: usize = 3;
-const ROW_SPEED: usize = 4;
-const ROW_ROOT_MOTION: usize = 5;
-const ROW_FACIAL: usize = 6;
-const ROW_CANCEL_MOVE: usize = 7;
-const ROW_RESCAN: usize = 8;
-const ROW_DIAGNOSTICS: usize = 9;
+const ROW_PLAYBACK_MODE: usize = 2;
+const ROW_TARGET: usize = 3;
+const ROW_SWAP_ROLES: usize = 4;
+const ROW_SPACING: usize = 5;
+const ROW_LOOP: usize = 6;
+const ROW_SPEED: usize = 7;
+const ROW_ROOT_MOTION: usize = 8;
+const ROW_FACIAL: usize = 9;
+const ROW_CANCEL_MOVE: usize = 10;
+const ROW_RESCAN: usize = 11;
+const ROW_DIAGNOSTICS: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaybackMode {
+    Solo,
+    Paired,
+}
+
+impl PlaybackMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Solo => "Solo",
+            Self::Paired => "Paired (2-Person)",
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Solo => "solo",
+            Self::Paired => "paired",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("paired") || s.eq_ignore_ascii_case("2p") || s.eq_ignore_ascii_case("true") {
+            Self::Paired
+        } else {
+            Self::Solo
+        }
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Solo => Self::Paired,
+            Self::Paired => Self::Solo,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetMode {
@@ -119,6 +174,233 @@ impl TargetMode {
             Self::Player => Self::NearestNpc,
             Self::NearestNpc => Self::Player,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartnerMode {
+    Auto,
+    NearestNpc,
+}
+
+impl PartnerMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Companion/Nearest)",
+            Self::NearestNpc => "Nearest NPC",
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::NearestNpc => "nearest_npc",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("nearest_npc") || s.eq_ignore_ascii_case("npc") {
+            Self::NearestNpc
+        } else {
+            Self::Auto
+        }
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Auto => Self::NearestNpc,
+            Self::NearestNpc => Self::Auto,
+        }
+    }
+}
+
+/// Wraps an angle in radians into `(-PI, PI]`.
+#[inline]
+pub fn wrap_angle_rad(mut a: f32) -> f32 {
+    const PI: f32 = core::f32::consts::PI;
+    const TAU: f32 = core::f32::consts::TAU;
+    if !a.is_finite() {
+        return 0.0;
+    }
+    while a > PI {
+        a -= TAU;
+    }
+    while a <= -PI {
+        a += TAU;
+    }
+    a
+}
+
+/// Computes synchronized world-space placement `(actor0_pos, actor0_hdg_rad, actor1_pos, actor1_hdg_rad)`
+/// for a 2-person VaM scene anchored at the player's `(anchor_pos, anchor_heading_rad)`.
+///
+/// - GTA VI heading convention: `0 = +Y` (North), `+PI/2 = -X` (West), matching RAGE 9 Z-up
+///   `Quat::from_rot_z(heading_rad)` (`+X` Right, `+Y` Forward).
+/// - When `!swap_roles`: Player is Actor 0 (stays anchored at `anchor_pos`, `anchor_heading_rad`),
+///   Partner is Actor 1 positioned at `anchor_pos + rot_z(hdg0) * eff_rel`.
+/// - When `swap_roles`: Player stays anchored as Actor 1 (`anchor_pos`, `anchor_heading_rad`),
+///   Partner is positioned as Actor 0 at the exact inverse transform so `(Actor 0 -> Actor 1)` in
+///   Actor 0's local frame is **bit-exact invariant** under role swaps!
+/// - `spacing_nudge_m` nudges separation along the horizontal unit vector from Actor 0 to Actor 1
+///   (default `+Y` if coincident).
+pub fn compute_paired_world_placement(
+    anchor_pos: [f32; 3],
+    anchor_heading_rad: f32,
+    rel_pos_r: [f32; 3],
+    rel_yaw_rad: f32,
+    swap_roles: bool,
+    spacing_nudge_m: f32,
+) -> ([f32; 3], f32, [f32; 3], f32) {
+    let rx = if rel_pos_r[0].is_finite() { rel_pos_r[0] } else { 0.0 };
+    let ry = if rel_pos_r[1].is_finite() { rel_pos_r[1] } else { 0.0 };
+    let dist = sqrt_f32(rx * rx + ry * ry);
+    let nudge = if spacing_nudge_m.is_finite() {
+        spacing_nudge_m.clamp(-0.50, 0.50)
+    } else {
+        0.0
+    };
+    let (eff_rx, eff_ry) = if dist > 1e-3 {
+        let new_dist = (dist + nudge).max(0.05_f32.min(dist));
+        let s = new_dist / dist;
+        (rx * s, ry * s)
+    } else {
+        (0.0, nudge)
+    };
+
+    let h_anchor = wrap_angle_rad(anchor_heading_rad);
+    if !swap_roles {
+        let h0 = h_anchor;
+        let h1 = wrap_angle_rad(h0 + rel_yaw_rad);
+        let d_world = Quat::from_rot_z(h0).rotate([eff_rx, eff_ry, 0.0]);
+        let p0 = anchor_pos;
+        let p1 = [
+            anchor_pos[0] + d_world[0],
+            anchor_pos[1] + d_world[1],
+            anchor_pos[2],
+        ];
+        (p0, h0, p1, h1)
+    } else {
+        let h1 = h_anchor;
+        let h0 = wrap_angle_rad(h1 - rel_yaw_rad);
+        let d_world = Quat::from_rot_z(h0).rotate([eff_rx, eff_ry, 0.0]);
+        let p1 = anchor_pos;
+        let p0 = [
+            anchor_pos[0] - d_world[0],
+            anchor_pos[1] - d_world[1],
+            anchor_pos[2],
+        ];
+        (p0, h0, p1, h1)
+    }
+}
+
+/// Returns `true` for GTA VI Story Companion ped model hashes (Jason / Lucia variants).
+pub const fn is_companion_model_hash(hash: u64) -> bool {
+    matches!(
+        hash,
+        0x072B_3FF4 // player_jason
+            | 0x257E_5BAC // jason
+            | 0xD058_819F // player_lucia
+            | 0x2FE5_AF54 // lucia
+            | 0x4E87_39CA // cs_jason
+            | 0x6280_1F3A // ig_jason
+            | 0x23C7_4B3D // cs_lucia
+            | 0xC61D_E9D2 // ig_lucia
+    )
+}
+
+/// Verified RAGE 9 (`1.0.2.1`) entity freeze & collision natives (reused from `paired-anim-player`).
+#[cfg(not(test))]
+struct NativeSpec {
+    hash: u64,
+    fn_rva: u32,
+    id_rva: u32,
+}
+
+#[cfg(not(test))]
+impl NativeSpec {
+    fn verify(&self) -> Option<usize> {
+        let addr = game_addr(self.id_rva);
+        let r = sys::query(addr)?;
+        if !r.readable() || addr + 10 > r.base + r.size {
+            return None;
+        }
+        let bytes: [u8; 10] = unsafe { rd(addr) };
+        let mut expected = [0u8; 10];
+        expected[0] = 0x48;
+        expected[1] = 0xB9;
+        expected[2..10].copy_from_slice(&self.hash.to_le_bytes());
+        if bytes == expected {
+            Some(game_addr(self.fn_rva))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(test))]
+const N_FREEZE_ENTITY_POSITION: NativeSpec = NativeSpec {
+    hash: 0x294E_68AB_8261_0485,
+    fn_rva: 0x03C0_8A00,
+    id_rva: 0x03C0_8A4B,
+};
+#[cfg(not(test))]
+const N_SET_ENTITY_COLLISION: NativeSpec = NativeSpec {
+    hash: 0xF6BA_C473_0990_7DF6,
+    fn_rva: 0x03C1_34D0,
+    id_rva: 0x03C1_352B,
+};
+
+#[cfg(not(test))]
+#[derive(Clone, Copy, Default)]
+struct PairNatives {
+    resolved: bool,
+    freeze_pos: usize,
+    set_collision: usize,
+}
+
+#[cfg(not(test))]
+impl PairNatives {
+    fn ensure_resolved(&mut self) {
+        if self.resolved {
+            return;
+        }
+        self.freeze_pos = N_FREEZE_ENTITY_POSITION.verify().unwrap_or(0);
+        self.set_collision = N_SET_ENTITY_COLLISION.verify().unwrap_or(0);
+        self.resolved = true;
+        let ok = usize::from(self.freeze_pos != 0) + usize::from(self.set_collision != 0);
+        viper::log!("vam-anim: resolved {ok}/2 paired entity natives (freeze/collision)");
+    }
+
+    fn freeze(&self, ent: Handle, on: bool) {
+        if self.freeze_pos == 0 || ent.0[0] == 0 {
+            return;
+        }
+        let mut a = Args::new();
+        a.handle(ent);
+        a.bool(on);
+        unsafe { command::invoke(self.freeze_pos, &a, 0) };
+    }
+
+    fn set_collision(&self, ent: Handle, on: bool) {
+        if self.set_collision == 0 || ent.0[0] == 0 {
+            return;
+        }
+        let mut a = Args::new();
+        a.handle(ent);
+        a.bool(on);
+        a.bool(true);
+        a.bool(false);
+        unsafe { command::invoke(self.set_collision, &a, 0) };
+    }
+
+    fn lock_ped(&self, ent: Handle) {
+        self.set_collision(ent, false);
+        self.freeze(ent, true);
+    }
+
+    fn unlock_ped(&self, ent: Handle) {
+        self.freeze(ent, false);
+        self.set_collision(ent, true);
     }
 }
 
@@ -201,6 +483,9 @@ struct ActivePlayback {
     source_idx: usize,
     clip_idx: usize,
     clip_label: String,
+    actors_label: String,
+    paired_active: bool,
+    swap_roles: bool,
     phase: PlayPhase,
     clip_time_sec: f32,
     elapsed_in_ms: u64,
@@ -208,10 +493,25 @@ struct ActivePlayback {
     blend_out_from_w: f32,
     last_tick_us: u64,
     target_mode: TargetMode,
-    /// Locked ped pointer for `NearestNpc` so the dancing NPC stays locked throughout the clip.
-    locked_ped_addr: usize,
-    last_skel_ptr: usize,
-    bind_rig: PedBindRig,
+    /// Slot 0 (Actor A) ped address & skeleton pointer.
+    slot0_ped_addr: usize,
+    slot0_skel_ptr: usize,
+    slot0_rig: PedBindRig,
+    /// Slot 1 (Partner B) ped address & skeleton pointer (`0` in Solo mode).
+    slot1_ped_addr: usize,
+    slot1_skel_ptr: usize,
+    slot1_rig: PedBindRig,
+    /// Anchor position & heading at playback start (used for live Partner Spacing nudge!).
+    anchor_pos: [f32; 3],
+    anchor_heading_rad: f32,
+    partner_rel_pos_r: [f32; 3],
+    partner_rel_yaw_rad: f32,
+    /// Script handles locked (frozen + collision disabled) during Paired playback;
+    /// unconditionally restored on stop/cancel/death/vehicle/unload!
+    #[cfg(not(test))]
+    locked_handles: [Option<ScriptHandle>; 2],
+    #[cfg(not(test))]
+    peds_unlocked: bool,
 }
 
 struct ModState {
@@ -220,7 +520,11 @@ struct ModState {
     browsing_source_idx: usize,
     last_selected_clip: Option<(usize, usize)>,
     playback: Option<ActivePlayback>,
+    playback_mode: PlaybackMode,
     target_mode: TargetMode,
+    partner_mode: PartnerMode,
+    swap_roles: bool,
+    spacing_idx: usize,
     loop_anim: bool,
     speed_idx: usize,
     root_motion: RootMotionMode,
@@ -231,6 +535,8 @@ struct ModState {
     last_menu_refresh_ms: u64,
     menu_open: bool,
     scanned_once: bool,
+    #[cfg(not(test))]
+    pair_natives: PairNatives,
 }
 
 impl Default for ModState {
@@ -241,7 +547,11 @@ impl Default for ModState {
             browsing_source_idx: 0,
             last_selected_clip: None,
             playback: None,
+            playback_mode: PlaybackMode::Solo,
             target_mode: TargetMode::Player,
+            partner_mode: PartnerMode::Auto,
+            swap_roles: false,
+            spacing_idx: DEFAULT_SPACING_IDX,
             loop_anim: true,
             speed_idx: 3, // 1.00x
             root_motion: RootMotionMode::InPlace,
@@ -252,6 +562,8 @@ impl Default for ModState {
             last_menu_refresh_ms: 0,
             menu_open: false,
             scanned_once: false,
+            #[cfg(not(test))]
+            pair_natives: PairNatives::default(),
         }
     }
 }
@@ -260,6 +572,11 @@ impl ModState {
     #[inline]
     fn speed(&self) -> f32 {
         SPEED_PRESETS[self.speed_idx.min(SPEED_PRESETS.len() - 1)]
+    }
+
+    #[inline]
+    fn spacing_m(&self) -> f32 {
+        SPACING_PRESETS[self.spacing_idx.min(SPACING_PRESETS.len() - 1)]
     }
 
     fn total_loaded_clips(&self) -> usize {
@@ -389,7 +706,8 @@ fn format_diag_detail(d: &AnimHookDiagnostics, pb: Option<&ActivePlayback>) -> S
     let hs = rage_anim::hook_state().label();
     let hits = d.pose_hits + d.upd_hits;
     if let Some(p) = pb {
-        format!("{hs} | {} | {hits} hits", format_mmss(p.clip_time_sec))
+        let mode = if p.paired_active { "2P" } else { "1P" };
+        format!("{hs} | {mode} {} | {hits} hits", format_mmss(p.clip_time_sec))
     } else {
         format!("{hs} | {hits} hits")
     }
@@ -402,17 +720,18 @@ fn format_diag_description(
 ) -> String {
     let clip_info = match (pb, dur_sec) {
         (Some(p), Some(dur)) => format!(
-            "{} ({}/{}) Target={}",
+            "{} ({}/{}) Actors=[{}]",
             p.clip_label,
             format_mmss(p.clip_time_sec),
             format_mmss(dur),
-            p.target_mode.label()
+            p.actors_label
         ),
         _ => String::from("None"),
     };
     format!(
-        "Hook={} (pose={}/{} upd={} hair={}/{} face={}/{} descs={}) | Clip={} | FaceDOFs={}/21 written={}",
+        "Hook={} Slots={}/2 (pose={}/{} upd={} hair={}/{} face={}/{} descs={}) | Clip={} | FaceDOFs={}/21 written={}",
         rage_anim::hook_state().label(),
+        d.active_slots,
         if d.pose_hooked { "ON" } else { "OFF" },
         d.pose_hits,
         d.upd_hits,
@@ -432,12 +751,34 @@ fn format_diag_description(
 // =================================================================================================
 
 #[cfg(not(test))]
-fn load_persisted_settings(g: &Game<'_>, m_settings: &ModState, st: &mut ModState) {
-    let _ = m_settings;
+fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
     // 1. Read launcher TOML `[mod]` defaults first.
     let cfg = g.settings();
+    if let Some(pm) = cfg.get("default_paired_mode") {
+        st.playback_mode = PlaybackMode::parse(&pm);
+    } else if let Some(b) = cfg.get_bool("default_paired_mode") {
+        st.playback_mode = if b { PlaybackMode::Paired } else { PlaybackMode::Solo };
+    }
     if let Some(t) = cfg.get("default_target") {
         st.target_mode = TargetMode::parse(&t);
+    }
+    if let Some(p) = cfg.get("default_partner_mode") {
+        st.partner_mode = PartnerMode::parse(&p);
+    }
+    if let Some(b) = cfg.get_bool("default_swap_roles") {
+        st.swap_roles = b;
+    }
+    if let Some(sp_m) = cfg.get_f32("default_partner_spacing") {
+        let mut best_i = DEFAULT_SPACING_IDX;
+        let mut best_d = f32::MAX;
+        for (i, &v) in SPACING_PRESETS.iter().enumerate() {
+            let d = abs_f32(v - sp_m);
+            if d < best_d {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        st.spacing_idx = best_i;
     }
     if let Some(sp) = cfg.get_f32("default_speed") {
         let mut best_i = 3usize;
@@ -473,8 +814,22 @@ fn load_persisted_settings(g: &Game<'_>, m_settings: &ModState, st: &mut ModStat
 
     // 2. Overlay in-game store overrides (so in-game menu toggles survive restarts).
     let store = g.store();
+    if let Some(pm) = store.get(K_PLAYBACK_MODE) {
+        st.playback_mode = PlaybackMode::parse(&pm);
+    }
     if let Some(t) = store.get(K_TARGET) {
         st.target_mode = TargetMode::parse(&t);
+    }
+    if let Some(p) = store.get(K_PARTNER_MODE) {
+        st.partner_mode = PartnerMode::parse(&p);
+    }
+    if let Some(b) = store.get_bool(K_SWAP_ROLES) {
+        st.swap_roles = b;
+    }
+    if let Some(idx) = store.get_i64(K_SPACING_IDX) {
+        if idx >= 0 && (idx as usize) < SPACING_PRESETS.len() {
+            st.spacing_idx = idx as usize;
+        }
     }
     if let Some(b) = store.get_bool(K_LOOP) {
         st.loop_anim = b;
@@ -500,6 +855,14 @@ fn load_persisted_settings(g: &Game<'_>, m_settings: &ModState, st: &mut ModStat
 }
 
 #[cfg(not(test))]
+fn find_ped_by_addr<'g>(g: &'g Game<'g>, addr: usize) -> Option<Ped<'g>> {
+    if addr == 0 {
+        return None;
+    }
+    g.peds().into_iter().find(|p| p.address() == addr && p.is_alive())
+}
+
+#[cfg(not(test))]
 fn find_target_ped<'g>(g: &'g Game<'g>, mode: TargetMode, locked_addr: usize) -> Option<Ped<'g>> {
     match mode {
         TargetMode::Player => {
@@ -507,51 +870,100 @@ fn find_target_ped<'g>(g: &'g Game<'g>, mode: TargetMode, locked_addr: usize) ->
             if !p.is_alive() {
                 return None;
             }
-            // Player derefs to Ped; fetch matching Ped handle by address from pool or via nearby.
             let addr = p.address();
             g.peds().into_iter().find(|ped| ped.address() == addr)
         }
         TargetMode::NearestNpc => {
             let player_addr = g.player().ok().map(|p| p.address()).unwrap_or(0);
-            let peds = g.nearby_peds(20.0).ok()?;
-            if locked_addr != 0 {
-                if let Some(found) = peds.iter().find(|p| p.address() == locked_addr && p.is_alive()) {
-                    // Return owned matching ped.
-                    let target_a = found.address();
-                    return peds.into_iter().find(|p| p.address() == target_a);
-                }
-                return None;
-            }
-            let me_pos = g.player().ok()?.position().ok()?;
-            let mut best_addr = 0usize;
-            let mut best_d2 = f32::MAX;
-            for ped in &peds {
-                if ped.address() == player_addr || !ped.is_alive() {
-                    continue;
-                }
-                if ped.death_state().map(|d| d.is_dead()).unwrap_or(true) {
-                    continue;
-                }
-                if ped.vehicle().ok().flatten().is_some() {
-                    continue;
-                }
-                if let Ok(pos) = ped.position() {
-                    let dx = pos.x - me_pos.x;
-                    let dy = pos.y - me_pos.y;
-                    let dz = pos.z - me_pos.z;
-                    let d2 = dx * dx + dy * dy + dz * dz;
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        best_addr = ped.address();
-                    }
-                }
-            }
-            if best_addr == 0 {
-                return None;
-            }
-            peds.into_iter().find(|p| p.address() == best_addr)
+            find_partner_ped(g, PartnerMode::NearestNpc, player_addr, locked_addr)
         }
     }
+}
+
+/// Locates a living on-foot partner ped within 20m (excluding `exclude_addr`).
+/// In `PartnerMode::Auto`, prioritizes active Story Companions (Jason/Lucia) first, then falls
+/// back to the closest alive on-foot NPC (naturally catching followers standing right beside you).
+#[cfg(not(test))]
+fn find_partner_ped<'g>(
+    g: &'g Game<'g>,
+    mode: PartnerMode,
+    exclude_addr: usize,
+    locked_addr: usize,
+) -> Option<Ped<'g>> {
+    let peds = g.nearby_peds(20.0).ok()?;
+    if locked_addr != 0 {
+        return peds
+            .into_iter()
+            .find(|p| p.address() == locked_addr && p.is_alive());
+    }
+    let me_pos = g.player().ok()?.position().ok()?;
+    let mut best_comp_addr = 0usize;
+    let mut best_comp_d2 = f32::MAX;
+    let mut best_any_addr = 0usize;
+    let mut best_any_d2 = f32::MAX;
+
+    for ped in &peds {
+        let addr = ped.address();
+        if addr == exclude_addr || !ped.is_alive() {
+            continue;
+        }
+        if ped.death_state().map(|d| d.is_dead()).unwrap_or(true) {
+            continue;
+        }
+        if ped.vehicle().ok().flatten().is_some() {
+            continue;
+        }
+        let Ok(pos) = ped.position() else { continue };
+        let dx = pos.x - me_pos.x;
+        let dy = pos.y - me_pos.y;
+        let dz = pos.z - me_pos.z;
+        let d2 = dx * dx + dy * dy + dz * dz;
+
+        if mode == PartnerMode::Auto {
+            let is_comp = ped
+                .model()
+                .map(|m| is_companion_model_hash(m.hash()))
+                .unwrap_or(false);
+            if is_comp && d2 < best_comp_d2 {
+                best_comp_d2 = d2;
+                best_comp_addr = addr;
+            }
+        }
+        if d2 < best_any_d2 {
+            best_any_d2 = d2;
+            best_any_addr = addr;
+        }
+    }
+
+    let chosen = if best_comp_addr != 0 {
+        best_comp_addr
+    } else {
+        best_any_addr
+    };
+    if chosen == 0 {
+        return None;
+    }
+    peds.into_iter().find(|p| p.address() == chosen)
+}
+
+#[cfg(not(test))]
+fn unlock_playback_peds(st: &mut ModState) {
+    let natives = st.pair_natives;
+    if let Some(pb) = st.playback.as_mut() {
+        if !pb.peds_unlocked {
+            for h in pb.locked_handles.iter().flatten() {
+                natives.unlock_ped(*h);
+            }
+            pb.peds_unlocked = true;
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn stop_playback_now(st: &mut ModState) {
+    unlock_playback_peds(st);
+    rage_anim::clear_pose();
+    st.playback = None;
 }
 
 #[cfg(not(test))]
@@ -569,6 +981,7 @@ fn player_wants_cancel(g: &Game<'_>) -> bool {
 #[cfg(not(test))]
 fn begin_blend_out(g: &Game<'_>, st: &mut ModState, now_ms: u64) {
     let bms = st.blend_ms;
+    unlock_playback_peds(st);
     if let Some(pb) = st.playback.as_mut() {
         if pb.phase == PlayPhase::Active {
             let cur_w = compute_blend_weight(PlayPhase::Active, pb.elapsed_in_ms, 0, 1.0, bms);
@@ -582,14 +995,46 @@ fn begin_blend_out(g: &Game<'_>, st: &mut ModState, now_ms: u64) {
 
 #[cfg(not(test))]
 fn sync_live_render_options(g: &Game<'_>, st: &ModState) {
-    if st.playback.is_some() {
+    if let Some(pb) = st.playback.as_ref() {
+        // Paired 2-person scenes always keep Full root motion so Actor A reaches Partner B!
+        let eff_rm = if pb.paired_active {
+            RootMotionMode::Full
+        } else {
+            st.root_motion
+        };
         rage_anim::update_render_options(
             monotonic_now_us(g),
             st.loop_anim,
             st.speed(),
-            st.root_motion,
+            eff_rm,
             st.facial_enabled,
         );
+    }
+}
+
+/// Applies live Partner Spacing nudge directly to the non-player partner ped during Paired playback!
+#[cfg(not(test))]
+fn apply_live_partner_spacing(g: &Game<'_>, st: &ModState) {
+    let Some(pb) = st.playback.as_ref() else { return };
+    if !pb.paired_active {
+        return;
+    }
+    let (p0, h0, p1, h1) = compute_paired_world_placement(
+        pb.anchor_pos,
+        pb.anchor_heading_rad,
+        pb.partner_rel_pos_r,
+        pb.partner_rel_yaw_rad,
+        pb.swap_roles,
+        st.spacing_m(),
+    );
+    let (npc_addr, target_p, target_h) = if pb.swap_roles {
+        (pb.slot0_ped_addr, p0, h0)
+    } else {
+        (pb.slot1_ped_addr, p1, h1)
+    };
+    if let Some(npc) = find_ped_by_addr(g, npc_addr) {
+        let _ = npc.teleport(Vec3::new(target_p[0], target_p[1], target_p[2]));
+        let _ = npc.set_heading(target_h);
     }
 }
 
@@ -612,7 +1057,26 @@ fn start_clip_playback(
         return Ok(());
     }
 
-    let (target_mode, clip_label, clip_clone, loop_anim, speed, root_motion, facial, blend_ms) = {
+    // Unlock any previous paired peds cleanly before starting a new clip.
+    {
+        let mut st = state.borrow_mut();
+        unlock_playback_peds(&mut st);
+    }
+
+    let (
+        playback_mode,
+        target_mode,
+        partner_mode,
+        swap_roles,
+        spacing_m,
+        clip_label,
+        clip_clone,
+        loop_anim,
+        speed,
+        root_motion,
+        facial,
+        blend_ms,
+    ) = {
         let mut st = state.borrow_mut();
         let arch = match st.ensure_source_loaded(source_idx) {
             Ok(a) => a,
@@ -632,7 +1096,11 @@ fn start_clip_playback(
         };
         let clip_clone = cl.clone();
         (
+            st.playback_mode,
             st.target_mode,
+            st.partner_mode,
+            st.swap_roles,
+            st.spacing_m(),
             lbl,
             clip_clone,
             st.loop_anim,
@@ -643,6 +1111,151 @@ fn start_clip_playback(
         )
     };
 
+    // Branch 1: Paired (2-Person) playback when Paired mode is enabled AND clip has Partner B!
+    if playback_mode == PlaybackMode::Paired && clip_clone.partner.is_some() {
+        let Some(player_ped) = find_target_ped(g, TargetMode::Player, 0) else {
+            let _ = g.notify("Player ped unavailable.");
+            return Ok(());
+        };
+        if player_ped.vehicle().ok().flatten().is_some() {
+            let _ = g.notify("Exit the vehicle before playing a paired VaM animation.");
+            return Ok(());
+        }
+        let player_addr = player_ped.address();
+        let Some(partner_ped) = find_partner_ped(g, partner_mode, player_addr, 0) else {
+            let _ = g.notify("No living on-foot partner NPC within 20m (switch to Solo or move closer).");
+            return Ok(());
+        };
+        let Ok(anchor_v) = player_ped.position() else {
+            let _ = g.notify("Cannot read player position.");
+            return Ok(());
+        };
+        let anchor_pos = [anchor_v.x, anchor_v.y, anchor_v.z];
+        let anchor_hdg = player_ped.heading().unwrap_or(0.0);
+
+        let partner_data = clip_clone.partner.as_ref().unwrap();
+        let rel_pos_r = partner_data.rel_pos_r;
+        let rel_yaw_rad = partner_data.rel_yaw_rad;
+        let partner_actor_name = partner_data.actor_name.clone();
+        let clip_b = (*partner_data.clip).clone();
+        let actors_label = if swap_roles {
+            format!("{} (NPC) + {} (You)", clip_clone.actor_name, partner_actor_name)
+        } else {
+            format!("{} (You) + {} (NPC)", clip_clone.actor_name, partner_actor_name)
+        };
+
+        let (p0, h0, p1, h1) = compute_paired_world_placement(
+            anchor_pos,
+            anchor_hdg,
+            rel_pos_r,
+            rel_yaw_rad,
+            swap_roles,
+            spacing_m,
+        );
+
+        // Move & orient only the partner NPC (player stays cleanly anchored in place).
+        let (npc_pos, npc_hdg) = if swap_roles { (p0, h0) } else { (p1, h1) };
+        let _ = partner_ped.teleport(Vec3::new(npc_pos[0], npc_pos[1], npc_pos[2]));
+        let _ = partner_ped.set_heading(npc_hdg);
+
+        let (ped_a, ped_b) = if swap_roles {
+            (partner_ped, player_ped)
+        } else {
+            (player_ped, partner_ped)
+        };
+
+        let Some(skel_a) = rage_anim::ped_skel_ptr(&ped_a) else {
+            let _ = g.notify("Actor A skeleton not ready yet.");
+            return Ok(());
+        };
+        let Some(skel_b) = rage_anim::ped_skel_ptr(&ped_b) else {
+            let _ = g.notify("Partner B skeleton not ready yet.");
+            return Ok(());
+        };
+
+        let h_a = ped_a.handle().ok();
+        let h_b = ped_b.handle().ok();
+        {
+            let mut st = state.borrow_mut();
+            st.pair_natives.ensure_resolved();
+            if let Some(h) = h_a {
+                st.pair_natives.lock_ped(h);
+            }
+            if let Some(h) = h_b {
+                st.pair_natives.lock_ped(h);
+            }
+        }
+
+        let rig_a = rage_anim::read_ped_bind_rig_for_slot(0, skel_a);
+        let rig_b = rage_anim::read_ped_bind_rig_for_slot(1, skel_b);
+        let now_us = monotonic_now_us(g);
+        let addr_a = ped_a.address();
+        let addr_b = ped_b.address();
+
+        // Paired scenes always use Full root motion so Actor A travels into Partner B cleanly!
+        rage_anim::start_paired_render_playback(
+            addr_a,
+            skel_a,
+            clip_clone,
+            rig_a,
+            addr_b,
+            skel_b,
+            clip_b,
+            rig_b,
+            now_us,
+            loop_anim,
+            speed,
+            RootMotionMode::Full,
+            facial,
+            blend_ms,
+        );
+
+        {
+            let mut st = state.borrow_mut();
+            st.last_selected_clip = Some((source_idx, clip_idx));
+            st.playback = Some(ActivePlayback {
+                source_idx,
+                clip_idx,
+                clip_label: clip_label.clone(),
+                actors_label: actors_label.clone(),
+                paired_active: true,
+                swap_roles,
+                phase: PlayPhase::Active,
+                clip_time_sec: 0.0,
+                elapsed_in_ms: 0,
+                blend_out_start_ms: 0,
+                blend_out_from_w: 1.0,
+                last_tick_us: now_us,
+                target_mode: TargetMode::Player,
+                slot0_ped_addr: addr_a,
+                slot0_skel_ptr: skel_a,
+                slot0_rig: rig_a,
+                slot1_ped_addr: addr_b,
+                slot1_skel_ptr: skel_b,
+                slot1_rig: rig_b,
+                anchor_pos,
+                anchor_heading_rad: anchor_hdg,
+                partner_rel_pos_r: rel_pos_r,
+                partner_rel_yaw_rad: rel_yaw_rad,
+                locked_handles: [h_a, h_b],
+                peds_unlocked: false,
+            });
+        }
+
+        ensure_tick_running(g, state);
+        viper::log!(
+            "vam-anim: playing PAIRED '{clip_label}' [{actors_label}] (A={addr_a:#x}/{skel_a:#x} B={addr_b:#x}/{skel_b:#x} rel=({:.2},{:.2}) yaw={:.1}deg spacing={:+.2}m hook={})",
+            rel_pos_r[0],
+            rel_pos_r[1],
+            rel_yaw_rad.to_degrees(),
+            spacing_m,
+            hook_st.label()
+        );
+        let _ = g.notify(&format!("Paired: {clip_label} ({actors_label})"));
+        return Ok(());
+    }
+
+    // Branch 2: Solo playback (100% identical to v0.1.0!)
     let Some(ped) = find_target_ped(g, target_mode, 0) else {
         let _ = g.notify(if target_mode == TargetMode::NearestNpc {
             "No living on-foot NPC within 20m."
@@ -659,11 +1272,11 @@ fn start_clip_playback(
         let _ = g.notify("Target ped skeleton not ready yet.");
         return Ok(());
     };
-    let rig = rage_anim::read_ped_bind_rig(skel);
+    let rig = rage_anim::read_ped_bind_rig_for_slot(0, skel);
     let now_us = monotonic_now_us(g);
     let ped_addr = ped.address();
+    let actors_label = format!("{} ({})", clip_clone.actor_name, target_mode.label());
 
-    // Hand clip + live rig directly to the render-FPS solver (60–120 FPS inside PoseAndUpdateFused!).
     rage_anim::start_render_playback(
         ped_addr,
         skel,
@@ -684,6 +1297,9 @@ fn start_clip_playback(
             source_idx,
             clip_idx,
             clip_label: clip_label.clone(),
+            actors_label: actors_label.clone(),
+            paired_active: false,
+            swap_roles: false,
             phase: PlayPhase::Active,
             clip_time_sec: 0.0,
             elapsed_in_ms: 0,
@@ -691,9 +1307,18 @@ fn start_clip_playback(
             blend_out_from_w: 1.0,
             last_tick_us: now_us,
             target_mode,
-            locked_ped_addr: ped_addr,
-            last_skel_ptr: skel,
-            bind_rig: rig,
+            slot0_ped_addr: ped_addr,
+            slot0_skel_ptr: skel,
+            slot0_rig: rig,
+            slot1_ped_addr: 0,
+            slot1_skel_ptr: 0,
+            slot1_rig: PedBindRig::default_humanoid(),
+            anchor_pos: [0.0; 3],
+            anchor_heading_rad: 0.0,
+            partner_rel_pos_r: [0.0; 3],
+            partner_rel_yaw_rad: 0.0,
+            locked_handles: [None, None],
+            peds_unlocked: true,
         });
     }
 
@@ -725,8 +1350,10 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         }
 
         let (
+            paired_active,
             target_mode,
-            locked_addr,
+            slot0_addr,
+            slot1_addr,
             cancel_on_move,
             menu_open,
             speed,
@@ -736,8 +1363,10 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         ) = {
             let pb = st.playback.as_ref().unwrap();
             (
+                pb.paired_active,
                 pb.target_mode,
-                pb.locked_ped_addr,
+                pb.slot0_ped_addr,
+                pb.slot1_ped_addr,
                 st.cancel_on_move,
                 st.menu_open,
                 st.speed(),
@@ -747,29 +1376,51 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             )
         };
 
-        let Some(ped) = find_target_ped(g, target_mode, locked_addr) else {
-            viper::log!("vam-anim: stopped (target ped lost)");
-            rage_anim::clear_pose();
-            st.playback = None;
+        let ped0 = if paired_active {
+            find_ped_by_addr(g, slot0_addr)
+        } else {
+            find_target_ped(g, target_mode, slot0_addr)
+        };
+        let Some(ped0) = ped0 else {
+            viper::log!("vam-anim: stopped (slot 0 ped lost)");
+            stop_playback_now(&mut st);
             st.tick_task = None;
             return Ok(Flow::Stop);
         };
 
-        // Immediately abort if dead or entered a vehicle.
-        let dead = ped.death_state().map(|d| d.is_dead()).unwrap_or(false);
-        let in_veh = ped.vehicle().ok().flatten().is_some();
-        if dead || in_veh {
-            viper::log!("vam-anim: stopped (dead={dead} in_veh={in_veh})");
-            rage_anim::clear_pose();
-            st.playback = None;
+        let dead0 = ped0.death_state().map(|d| d.is_dead()).unwrap_or(false);
+        let in_veh0 = ped0.vehicle().ok().flatten().is_some();
+        if dead0 || in_veh0 {
+            viper::log!("vam-anim: stopped (slot0 dead={dead0} in_veh={in_veh0})");
+            stop_playback_now(&mut st);
             st.tick_task = None;
             return Ok(Flow::Stop);
         }
 
+        let ped1 = if paired_active {
+            let Some(p1) = find_ped_by_addr(g, slot1_addr) else {
+                viper::log!("vam-anim: stopped (partner ped lost)");
+                stop_playback_now(&mut st);
+                st.tick_task = None;
+                return Ok(Flow::Stop);
+            };
+            let dead1 = p1.death_state().map(|d| d.is_dead()).unwrap_or(false);
+            let in_veh1 = p1.vehicle().ok().flatten().is_some();
+            if dead1 || in_veh1 {
+                viper::log!("vam-anim: stopped (partner dead={dead1} in_veh={in_veh1})");
+                stop_playback_now(&mut st);
+                st.tick_task = None;
+                return Ok(Flow::Stop);
+            }
+            Some(p1)
+        } else {
+            None
+        };
+
         // Smooth cancel on player movement / combat input ONLY after startup grace period and
         // while the VIper menu is closed (prevents Xbox controller `A`/stick menu navigation from
         // immediately self-cancelling Play on tick 1!).
-        if target_mode == TargetMode::Player
+        if (paired_active || target_mode == TargetMode::Player)
             && cancel_on_move
             && !menu_open
             && elapsed_in_ms >= CANCEL_GRACE_MS
@@ -781,17 +1432,28 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             begin_blend_out(g, &mut st, now_ms);
         }
 
-        // Refresh bind rig if ped skeleton rebuilt (e.g., outfit change or body pack swap).
-        let Some(skel) = rage_anim::ped_skel_ptr(&ped) else {
-            rage_anim::clear_pose();
+        // Refresh bind rig(s) if GTA VI rebuilt either ped's skeleton mid-dance.
+        let Some(skel0) = rage_anim::ped_skel_ptr(&ped0) else {
             return Ok(Flow::Continue);
         };
         if let Some(pb) = st.playback.as_mut() {
-            if pb.last_skel_ptr != skel {
-                pb.last_skel_ptr = skel;
-                let new_rig = rage_anim::read_ped_bind_rig(skel);
-                pb.bind_rig = new_rig;
-                rage_anim::update_render_rig(ped.address(), skel, new_rig);
+            if pb.slot0_skel_ptr != skel0 {
+                pb.slot0_skel_ptr = skel0;
+                let new_rig = rage_anim::read_ped_bind_rig_for_slot(0, skel0);
+                pb.slot0_rig = new_rig;
+                rage_anim::update_slot_rig(0, ped0.address(), skel0, new_rig);
+            }
+        }
+        if let Some(ref p1) = ped1 {
+            if let Some(skel1) = rage_anim::ped_skel_ptr(p1) {
+                if let Some(pb) = st.playback.as_mut() {
+                    if pb.slot1_skel_ptr != skel1 {
+                        pb.slot1_skel_ptr = skel1;
+                        let new_rig = rage_anim::read_ped_bind_rig_for_slot(1, skel1);
+                        pb.slot1_rig = new_rig;
+                        rage_anim::update_slot_rig(1, p1.address(), skel1, new_rig);
+                    }
+                }
             }
         }
 
@@ -818,8 +1480,7 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         };
 
         if phase == PlayPhase::BlendingOut && (weight <= 1e-3 || rage_anim::is_blend_out_finished()) {
-            rage_anim::clear_pose();
-            st.playback = None;
+            stop_playback_now(&mut st);
             st.tick_task = None;
             return Ok(Flow::Stop);
         }
@@ -831,8 +1492,7 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             .and_then(|a| a.clips.get(clip_idx))
             .map(|clip| clip.duration_sec)
         else {
-            rage_anim::clear_pose();
-            st.playback = None;
+            stop_playback_now(&mut st);
             st.tick_task = None;
             return Ok(Flow::Stop);
         };
@@ -891,10 +1551,25 @@ impl VamAnimMenu {
             ("Play / Stop", String::from("Pick clip first"))
         };
 
+        let (target_label, target_detail, target_desc) = match st.playback_mode {
+            PlaybackMode::Solo => (
+                "Target Ped",
+                st.target_mode.label(),
+                "Solo target: play VaM animations on the Player ped or the nearest living on-foot NPC (within 20m).",
+            ),
+            PlaybackMode::Paired => (
+                "Partner Finder",
+                st.partner_mode.label(),
+                "Paired partner: Auto prioritizes Story Companions (Jason/Lucia) then nearest follower/NPC within 20m.",
+            ),
+        };
+
         let root_str = match st.root_motion {
             RootMotionMode::InPlace => "In-Place",
             RootMotionMode::Full => "Full",
         };
+
+        let spacing_str = format!("{:+.2} m", st.spacing_m());
 
         vec![
             Row::submenu("Browse Animations")
@@ -905,9 +1580,17 @@ impl VamAnimMenu {
             Row::action(play_label)
                 .detail(play_detail)
                 .description("Plays the last chosen VaM clip or smoothly blends out the currently active animation."),
-            Row::action("Target Ped")
-                .detail(st.target_mode.label())
-                .description("Switch between playing VaM animations on the Player ped or the nearest living on-foot NPC (within 20m)."),
+            Row::action("Playback Mode")
+                .detail(st.playback_mode.label())
+                .description("Solo plays Actor A on one ped. Paired (2-Person) synchronizes BOTH VaM Person atoms on You + a nearby Partner NPC!"),
+            Row::action(target_label)
+                .detail(target_detail)
+                .description(target_desc),
+            Row::toggle("Swap Roles (A <-> B)", st.swap_roles)
+                .description("Paired mode: OFF = You play Actor A (dancer) & Partner plays Actor B. ON = You play Actor B & Partner plays Actor A."),
+            Row::action("Partner Spacing")
+                .detail(spacing_str)
+                .description("Fine-tune Paired partner distance (-0.20 m to +0.20 m) for height/body-pack differences. Updates live during playback!"),
             Row::toggle("Loop Animation", st.loop_anim)
                 .description("Repeat the active clip seamlessly when it reaches the end."),
             Row::action("Playback Speed")
@@ -915,11 +1598,11 @@ impl VamAnimMenu {
                 .description("Cycle playback speed (0.25x to 2.00x)."),
             Row::action("Root Motion")
                 .detail(root_str)
-                .description("In-Place keeps the ped anchored on the spot (preserving crouch/jump height). Full applies VaM stage travel."),
+                .description("Solo: In-Place keeps the ped anchored; Full applies VaM stage travel. (Paired mode always uses Full relative alignment.)"),
             Row::toggle("Facial Expressions", st.facial_enabled)
                 .description("Drive GTA VI native FaceEngine channels (eyelids, jaw, brows, lips) from VaM Face layers."),
             Row::toggle("Cancel on Move", st.cancel_on_move)
-                .description("Automatically blend out when pressing WASD, moving the stick, jumping, aiming, or entering a vehicle (paused while menu is open)."),
+                .description("Automatically blend out and unlock peds when pressing WASD, moving the stick, jumping, aiming, or entering a vehicle."),
             Row::action("Rescan mods\\vam_anims\\")
                 .detail("SCAN")
                 .description(
@@ -943,7 +1626,12 @@ impl VamAnimMenu {
                 .map(|src| {
                     let mb = (src.file.size as f32) / (1024.0 * 1024.0);
                     let badge = if let Some(arch) = &src.loaded {
-                        format!("{} clips", arch.clips.len())
+                        let any_2p = arch.clips.iter().any(|c| c.partner.is_some());
+                        if any_2p {
+                            format!("{} clips [2P]", arch.clips.len())
+                        } else {
+                            format!("{} clips", arch.clips.len())
+                        }
                     } else if src.has_vama_cache {
                         format!("[VAMA] {mb:.1} MB")
                     } else {
@@ -983,9 +1671,28 @@ impl VamAnimMenu {
                 } else {
                     format!("{} - {}", cl.segment, cl.name)
                 };
-                let detail = format!("{} | {}c", format_mmss(cl.duration_sec), cl.controller_count());
+                let (detail, actors_desc) = if let Some(ref partner) = cl.partner {
+                    let dist = sqrt_f32(
+                        partner.rel_pos_r[0] * partner.rel_pos_r[0]
+                            + partner.rel_pos_r[1] * partner.rel_pos_r[1],
+                    );
+                    let b_frames = partner.clip.frames.len();
+                    let b_kind = if b_frames > 1 { "anim" } else { "pose" };
+                    (
+                        format!("{} | 2P", format_mmss(cl.duration_sec)),
+                        format!(
+                            "2 Actors: {} + {} ({b_kind}, {dist:.2}m)",
+                            cl.actor_name, partner.actor_name
+                        ),
+                    )
+                } else {
+                    (
+                        format!("{} | {}c", format_mmss(cl.duration_sec), cl.controller_count()),
+                        format!("1 Actor: {}", cl.actor_name),
+                    )
+                };
                 let desc = format!(
-                    "Duration {} ({} frames @ {:.0} Hz) | {} IK controllers | Fingers={} | Face={} | Loop={}",
+                    "{actors_desc} | Duration {} ({} frames @ {:.0} Hz) | {} IK ctrls | Fingers={} | Face={} | Loop={}",
                     format_mmss(cl.duration_sec),
                     cl.frames.len(),
                     cl.fps,
@@ -1036,9 +1743,17 @@ impl MenuHandler for VamAnimMenu {
                 }
             }
             Event::Toggled { page: PAGE_MAIN, row, on } => {
+                let mut swapped_while_playing = false;
                 {
                     let mut st = self.state.borrow_mut();
                     match row {
+                        ROW_SWAP_ROLES => {
+                            st.swap_roles = on;
+                            let _ = g.store().set(K_SWAP_ROLES, if on { "true" } else { "false" });
+                            if st.playback.as_ref().is_some_and(|p| p.paired_active) {
+                                swapped_while_playing = true;
+                            }
+                        }
                         ROW_LOOP => {
                             st.loop_anim = on;
                             let _ = g.store().set(K_LOOP, if on { "true" } else { "false" });
@@ -1054,6 +1769,12 @@ impl MenuHandler for VamAnimMenu {
                             let _ = g.store().set(K_CANCEL_MOVE, if on { "true" } else { "false" });
                         }
                         _ => {}
+                    }
+                }
+                if swapped_while_playing {
+                    let active = self.state.borrow().playback.as_ref().map(|p| (p.source_idx, p.clip_idx));
+                    if let Some((si, ci)) = active {
+                        start_clip_playback(g, &self.state, si, ci)?;
                     }
                 }
                 if let Some(p) = menu.page_mut() {
@@ -1090,13 +1811,51 @@ impl MenuHandler for VamAnimMenu {
                         }
                     }
                 }
-                ROW_TARGET => {
+                ROW_PLAYBACK_MODE => {
                     let next = {
                         let mut st = self.state.borrow_mut();
-                        st.target_mode = st.target_mode.toggled();
-                        st.target_mode
+                        st.playback_mode = st.playback_mode.toggled();
+                        st.playback_mode
                     };
-                    let _ = g.store().set(K_TARGET, next.as_str());
+                    let _ = g.store().set(K_PLAYBACK_MODE, next.as_str());
+                    let _ = g.notify(&format!("Playback Mode: {}", next.label()));
+                    if let Some(p) = menu.page_mut() {
+                        p.set_rows(self.build_main_rows());
+                    }
+                }
+                ROW_TARGET => {
+                    let mode = self.state.borrow().playback_mode;
+                    match mode {
+                        PlaybackMode::Solo => {
+                            let next = {
+                                let mut st = self.state.borrow_mut();
+                                st.target_mode = st.target_mode.toggled();
+                                st.target_mode
+                            };
+                            let _ = g.store().set(K_TARGET, next.as_str());
+                        }
+                        PlaybackMode::Paired => {
+                            let next = {
+                                let mut st = self.state.borrow_mut();
+                                st.partner_mode = st.partner_mode.toggled();
+                                st.partner_mode
+                            };
+                            let _ = g.store().set(K_PARTNER_MODE, next.as_str());
+                        }
+                    }
+                    if let Some(p) = menu.page_mut() {
+                        p.set_rows(self.build_main_rows());
+                    }
+                }
+                ROW_SPACING => {
+                    let (idx, sp) = {
+                        let mut st = self.state.borrow_mut();
+                        st.spacing_idx = (st.spacing_idx + 1) % SPACING_PRESETS.len();
+                        apply_live_partner_spacing(g, &st);
+                        (st.spacing_idx, st.spacing_m())
+                    };
+                    let _ = g.store().set(K_SPACING_IDX, idx);
+                    let _ = g.notify(&format!("Partner Spacing: {sp:+.2} m"));
                     if let Some(p) = menu.page_mut() {
                         p.set_rows(self.build_main_rows());
                     }
@@ -1260,8 +2019,7 @@ fn register(m: &mut Mod) {
         m.on_start(move |g| {
             {
                 let mut s = st.borrow_mut();
-                let dummy = ModState::default();
-                load_persisted_settings(g, &dummy, &mut s);
+                load_persisted_settings(g, &mut s);
                 s.rescan();
                 let redacted: Vec<String> = s.roots.iter().map(|r| fs_scan::redact_user_path(r)).collect();
                 viper::log!(
@@ -1274,7 +2032,7 @@ fn register(m: &mut Mod) {
         });
     }
 
-    // Clean teardown for hot reload & exit.
+    // Clean teardown for hot reload & exit (always unfreeze & restore collision on paired peds!).
     {
         let st = Rc::clone(&state);
         m.on_unload(move |g| {
@@ -1282,7 +2040,7 @@ fn register(m: &mut Mod) {
             if let Some(id) = s.tick_task.take() {
                 let _ = g.cancel(id);
             }
-            s.playback = None;
+            stop_playback_now(&mut s);
             rage_anim::uninstall_hooks();
             viper::log!("vam-anim: unloaded cleanly");
             Ok(())
@@ -1346,5 +2104,48 @@ mod tests {
         assert_eq!(format_mmss(247.0), "04:07");
         assert_eq!(format_mmss(-5.0), "00:00");
         assert_eq!(format_mmss(f32::NAN), "00:00");
+    }
+
+    #[test]
+    fn paired_world_placement_preserves_relative_geometry_across_swap_roles_and_spacing() {
+        let anchor = [120.5, -44.2, 12.0];
+        let hdg = 1.15f32; // arbitrary heading in radians
+        let rel = [0.25, -1.70, 0.0]; // e.g. Partner B sitting 1.70m behind Actor A
+        let rel_yaw = core::f32::consts::PI; // facing opposite
+
+        // 1. Normal mode: Player = Actor 0 at anchor, Partner = Actor 1
+        let (p0_a, h0_a, p1_a, h1_a) =
+            compute_paired_world_placement(anchor, hdg, rel, rel_yaw, false, 0.0);
+        assert_eq!(p0_a, anchor);
+        assert!((h0_a - wrap_angle_rad(hdg)).abs() < 1e-5);
+        assert_eq!(p1_a[2], anchor[2]);
+
+        // Transform (p1 - p0) back into Actor 0's local frame: must equal `rel`!
+        let local_a = Quat::from_rot_z(-h0_a).rotate([p1_a[0] - p0_a[0], p1_a[1] - p0_a[1], 0.0]);
+        assert!((local_a[0] - rel[0]).abs() < 1e-4, "local_a={local_a:?}");
+        assert!((local_a[1] - rel[1]).abs() < 1e-4, "local_a={local_a:?}");
+        assert!((wrap_angle_rad(h1_a - h0_a) - wrap_angle_rad(rel_yaw)).abs() < 1e-4);
+
+        // 2. Swapped roles: Player stays at anchor as Actor 1, Partner placed as Actor 0!
+        let (p0_b, h0_b, p1_b, h1_b) =
+            compute_paired_world_placement(anchor, hdg, rel, rel_yaw, true, 0.0);
+        assert_eq!(p1_b, anchor);
+        assert!((h1_b - wrap_angle_rad(hdg)).abs() < 1e-5);
+
+        // Relative vector (Actor 0 -> Actor 1) in Actor 0's local frame must be IDENTICAL!
+        let local_b = Quat::from_rot_z(-h0_b).rotate([p1_b[0] - p0_b[0], p1_b[1] - p0_b[1], 0.0]);
+        assert!((local_b[0] - rel[0]).abs() < 1e-4, "local_b={local_b:?}");
+        assert!((local_b[1] - rel[1]).abs() < 1e-4, "local_b={local_b:?}");
+        assert!((wrap_angle_rad(h1_b - h0_b) - wrap_angle_rad(rel_yaw)).abs() < 1e-4);
+
+        // 3. Spacing nudge (+0.15 m increases separation by exactly 0.15 m along separation axis).
+        let base_dist = sqrt_f32(rel[0] * rel[0] + rel[1] * rel[1]);
+        let (p0_n, _, p1_n, _) =
+            compute_paired_world_placement(anchor, hdg, rel, rel_yaw, false, 0.15);
+        let nudged_dist = sqrt_f32(
+            (p1_n[0] - p0_n[0]) * (p1_n[0] - p0_n[0])
+                + (p1_n[1] - p0_n[1]) * (p1_n[1] - p0_n[1]),
+        );
+        assert!((nudged_dist - (base_dist + 0.15)).abs() < 1e-4);
     }
 }
