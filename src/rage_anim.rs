@@ -32,7 +32,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::ik_solver::{
-    joaat_lower, solve_vam_frame_full, LimbIkTemporalState, PedBindRig, RootMotionMode, SolvedPose,
+    joaat_lower, solve_vam_frame_opts, LimbIkTemporalState, PedBindRig, RootMotionMode, SolvedPose,
     B_HEAD, B_PELVIS, B_ROOT, CANON_BONE_HASHES, NUM_CANON_BONES, NUM_RAGE_FACE_OUTPUTS,
 };
 use crate::math3d::{smoothstep01, Quat};
@@ -147,7 +147,6 @@ pub(crate) const MAX_PROP_NODES: usize = 2048;
 /// entries so active descriptors are NEVER dropped!).
 pub const DESC_CACHE_CAP: usize = 128;
 const PENDING_DESC_CAP: usize = 16;
-const BAD_DESC_CAP: usize = 32;
 const MAX_GROOMS: usize = 32;
 pub(crate) const MAX_INTER_BONES: usize = 16;
 /// Minimum body `BoneRotation` DOFs required to treat a `crFrameData` as a full-body frame
@@ -915,6 +914,15 @@ static PLAY_SPEED_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
 static PLAY_LOOP: AtomicBool = AtomicBool::new(true);
 static PLAY_ROOT_FULL: AtomicBool = AtomicBool::new(false);
 static PLAY_FACIAL: AtomicBool = AtomicBool::new(true);
+/// Body-proportion-aware self-collision capsule push-out for hands & forearms (`default = true`).
+static PLAY_HAND_CLEARANCE: AtomicBool = AtomicBool::new(true);
+/// Suppresses VaM jaw/lip FaceEngine writes while live Paired Oral contact is active so VaM's
+/// closed striptease face track never fights Spicy Manager's wide-open oral wraparound!
+static PLAY_SUPPRESS_ORAL_FACE: AtomicBool = AtomicBool::new(false);
+/// Caps `cached crFrameData` log lines to 8 per session so transient RAGE 9 arena buffers never
+/// bloat `viper.log`.
+#[cfg(all(target_os = "windows", target_arch = "x86_64", not(test)))]
+static CACHED_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Shared vertical scale factor for Paired 2-Person playback (`0` = Solo mode, non-zero = `f32::to_bits`).
 static PLAY_PAIRED_SCALE_Z_BITS: AtomicU32 = AtomicU32::new(0);
 /// Per-slot smooth fade-in duration after a live mid-animation wardrobe rebind (`150 ms`).
@@ -927,8 +935,6 @@ static LIVE_CLIP_TIME_BITS: AtomicU32 = AtomicU32::new(0);
 static LIVE_BLEND_DONE: AtomicBool = AtomicBool::new(false);
 
 static DESC_CACHE: MultiDescCache = MultiDescCache::new();
-static BAD_DESCS: [AtomicUsize; BAD_DESC_CAP] = [const { AtomicUsize::new(0) }; BAD_DESC_CAP];
-static BAD_DESC_NEXT: AtomicUsize = AtomicUsize::new(0);
 static PENDING_ENTRIES: [AtomicUsize; PENDING_DESC_CAP] =
     [const { AtomicUsize::new(0) }; PENDING_DESC_CAP];
 static PENDING_COUNTS: [AtomicU32; PENDING_DESC_CAP] =
@@ -1222,6 +1228,8 @@ pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(Sol
         let bits = PLAY_PAIRED_SCALE_Z_BITS.load(Ordering::Acquire);
         if bits == 0 { None } else { Some(f32::from_bits(bits)) }
     };
+    let hand_clearance = PLAY_HAND_CLEARANCE.load(Ordering::Relaxed);
+    let suppress_oral_face = PLAY_SUPPRESS_ORAL_FACE.load(Ordering::Relaxed);
 
     let sampled = slot.clip.sample(clip_time, Some(loop_anim));
     let solved = if st
@@ -1230,7 +1238,7 @@ pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(Sol
         .is_ok()
     {
         let tst = unsafe { &mut *slot.temporal.get() };
-        let res = solve_vam_frame_full(
+        let res = solve_vam_frame_opts(
             &slot.clip,
             &sampled,
             &slot.rig,
@@ -1239,11 +1247,13 @@ pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(Sol
             Some(tst),
             clip_time,
             paired_scale_z,
+            hand_clearance,
+            suppress_oral_face,
         );
         st.temporal_busy.store(false, Ordering::Release);
         res
     } else {
-        solve_vam_frame_full(
+        solve_vam_frame_opts(
             &slot.clip,
             &sampled,
             &slot.rig,
@@ -1252,6 +1262,8 @@ pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(Sol
             None,
             clip_time,
             paired_scale_z,
+            hand_clearance,
+            suppress_oral_face,
         )
     };
 
@@ -1295,9 +1307,10 @@ fn arm_slot_clip(
     let Some(st) = SLOTS.get(slot_idx) else {
         return false;
     };
+    let hand_clearance = PLAY_HAND_CLEARANCE.load(Ordering::Relaxed);
     let mut initial_temporal = LimbIkTemporalState::EMPTY;
     let initial_sample = clip.sample(0.0, Some(loop_anim));
-    let initial_pose = solve_vam_frame_full(
+    let initial_pose = solve_vam_frame_opts(
         &clip,
         &initial_sample,
         &rig,
@@ -1306,6 +1319,8 @@ fn arm_slot_clip(
         Some(&mut initial_temporal),
         0.0,
         paired_scale_z,
+        hand_clearance,
+        false,
     );
 
     let prev = st.clip_idx.load(Ordering::Acquire) & 1;
@@ -1351,6 +1366,7 @@ fn arm_master_clock(
     PLAY_LOOP.store(loop_anim, Ordering::Release);
     PLAY_ROOT_FULL.store(root_motion == RootMotionMode::Full, Ordering::Release);
     PLAY_FACIAL.store(facial, Ordering::Release);
+    PLAY_SUPPRESS_ORAL_FACE.store(false, Ordering::Release);
     BLEND_IN_START_US.store(now_us, Ordering::Release);
     BLEND_OUT_START_US.store(0, Ordering::Release);
     BLEND_OUT_FROM_W_BITS.store(1.0f32.to_bits(), Ordering::Release);
@@ -1467,6 +1483,27 @@ pub fn start_paired_render_playback(
     PLAYING_ACTIVE.store(skel_a != 0 || skel_b != 0, Ordering::Release);
 }
 
+/// Toggles body-proportion-aware hand & forearm surface clearance live mid-playback.
+#[allow(dead_code)]
+pub fn set_hand_clearance(enabled: bool) {
+    PLAY_HAND_CLEARANCE.store(enabled, Ordering::Release);
+    for st in &SLOTS {
+        st.last_eval_us.store(0, Ordering::Release);
+    }
+}
+
+/// Yields VaM jaw & lip FaceEngine DOFs to Spicy Manager's wide-open oral wraparound while
+/// live Paired Oral contact is active (`mode == 2`), keeping VaM eyelids/brows/cheeks active.
+#[allow(dead_code)]
+pub fn set_oral_face_suppression(suppress: bool) {
+    let prev = PLAY_SUPPRESS_ORAL_FACE.swap(suppress, Ordering::AcqRel);
+    if prev != suppress {
+        for st in &SLOTS {
+            st.last_eval_us.store(0, Ordering::Release);
+        }
+    }
+}
+
 /// Updates live playback options (Loop / Speed / Root Motion / Facial) mid-clip without any
 /// time jump or stutter across all active slots!
 #[allow(dead_code)]
@@ -1488,6 +1525,7 @@ pub fn update_render_options(
     PLAY_LOOP.store(loop_anim, Ordering::Release);
     PLAY_ROOT_FULL.store(root_motion == RootMotionMode::Full, Ordering::Release);
     PLAY_FACIAL.store(facial, Ordering::Release);
+    PLAY_SUPPRESS_ORAL_FACE.store(false, Ordering::Release);
     for st in &SLOTS {
         st.last_eval_us.store(0, Ordering::Release);
     }
@@ -2220,6 +2258,9 @@ pub(crate) unsafe fn apply_body_and_facial_to_crframe(
                 continue;
             }
             let fw = pose.face_writes[fi];
+            if fw.id == 0 {
+                continue;
+            }
             if vd.face_is_pair[fi] && fw.is_pair {
                 if (off as usize) + 2 <= vd.max_float_idx {
                     let p = values.add(off as usize);
@@ -3248,18 +3289,6 @@ mod runtime {
         read_ped_bind_rig_for_slot(0, skel)
     }
 
-    fn is_bad_desc(desc: usize) -> bool {
-        BAD_DESCS.iter().any(|b| b.load(Ordering::Relaxed) == desc)
-    }
-
-    fn record_bad_desc(desc: usize) {
-        if is_bad_desc(desc) {
-            return;
-        }
-        let idx = BAD_DESC_NEXT.fetch_add(1, Ordering::Relaxed) % BAD_DESC_CAP;
-        BAD_DESCS[idx].store(desc, Ordering::Release);
-    }
-
     #[inline]
     fn queue_pending_entries(entries_ptr: usize, dof_count: u32) {
         if entries_ptr <= 1 || dof_count == 0 {
@@ -3309,7 +3338,7 @@ mod runtime {
             PENDING_COUNTS[i].store(0, Ordering::Release);
             PENDING_ENTRIES[i].store(0, Ordering::Release);
             let count = count_u32 as usize;
-            if !valid_ptr(entries_ptr) || count == 0 || count > MAX_DOF_ENTRIES || is_bad_desc(entries_ptr) {
+            if !valid_ptr(entries_ptr) || count == 0 || count > MAX_DOF_ENTRIES {
                 continue;
             }
             if DESC_CACHE.lookup_entries(entries_ptr, count_u32).is_some() {
@@ -3320,10 +3349,9 @@ mod runtime {
                 continue;
             }
             let Some(mut validated) = parse_frame_dof_entries_with_inter(entries_ptr, &raw, &inter_hashes[..inter_n]) else {
-                record_bad_desc(entries_ptr);
-                viper::log!(
-                    "vam-anim: crFrameData entries {entries_ptr:#x} ({count} DOFs) skipped (unsorted or no body/facial DOFs)"
-                );
+                // Transient RAGE 9 frame-arena buffers can be recycled within the 16 ms script
+                // tick window; our inline `O(log N)` worker fallback already handled them cleanly
+                // with zero spasms, so silently skip without polluting `BAD_DESCS` or `viper.log`!
                 continue;
             };
             validated.entries_ptr = entries_ptr;
@@ -3335,11 +3363,13 @@ mod runtime {
                 if face_n > 0 {
                     FACE_DOFS_FOUND.store(face_n, Ordering::Relaxed);
                 }
-                viper::log!(
-                    "vam-anim: cached crFrameData #{}/{} entries={entries_ptr:#x} ({count} DOFs, {body_n}/58 body rots, {inter_found} inter, {face_n}/21 facial)",
-                    DESC_CACHE.len(),
-                    DESC_CACHE_CAP,
-                );
+                if CACHED_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 8 {
+                    viper::log!(
+                        "vam-anim: cached crFrameData #{}/{} entries={entries_ptr:#x} ({count} DOFs, {body_n}/58 body rots, {inter_found} inter, {face_n}/21 facial)",
+                        DESC_CACHE.len(),
+                        DESC_CACHE_CAP,
+                    );
+                }
             }
         }
     }

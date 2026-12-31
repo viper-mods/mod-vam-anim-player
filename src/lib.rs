@@ -92,6 +92,7 @@ const K_LOOP: &str = "vam_anim.loop";
 const K_SPEED_IDX: &str = "vam_anim.speed_idx";
 const K_ROOT_MOTION: &str = "vam_anim.root_motion";
 const K_FACIAL: &str = "vam_anim.facial";
+const K_HAND_CLEARANCE: &str = "vam_anim.hand_clearance";
 const K_CANCEL_MOVE: &str = "vam_anim.cancel_move";
 
 // Menu page IDs
@@ -112,9 +113,10 @@ const ROW_LOOP: usize = 8;
 const ROW_SPEED: usize = 9;
 const ROW_ROOT_MOTION: usize = 10;
 const ROW_FACIAL: usize = 11;
-const ROW_CANCEL_MOVE: usize = 12;
-const ROW_RESCAN: usize = 13;
-const ROW_DIAGNOSTICS: usize = 14;
+const ROW_HAND_CLEARANCE: usize = 12;
+const ROW_CANCEL_MOVE: usize = 13;
+const ROW_RESCAN: usize = 14;
+const ROW_DIAGNOSTICS: usize = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackMode {
@@ -536,6 +538,54 @@ pub fn classify_vam_scene_contact(scene_title: &str, clip_label: &str) -> (i64, 
     (0, 0)
 }
 
+/// Dynamically classifies live `(contact_mode, oral_role)` for a Paired 2-Person VaM scene from
+/// both actors' shared scene-world `hipControl` and `headControl` coordinates (RAGE 9 Z-up), with
+/// hysteresis so multi-phase scenes like `012 Cyber Striptease` seamlessly transition:
+/// - Foreplay (`mode=1`) while dancing at distance,
+/// - **Vaginal (`mode=3, oral=0`)** during lap-dance / cowgirl contact (`d_hip < 0.38 m`),
+/// - **Oral (`mode=2, oral=1 [FemaleToMale]`)** when the female's head moves right onto the
+///   male's groin (`d_head < 0.42 m` and closer than hips by `> 0.05 m`), unlocking Spicy
+///   Manager's `30 cm` wide-open `FaceEngine` oral wraparound + `35°` Penis Magnet!
+pub fn classify_live_paired_contact(
+    prev_mode: i64,
+    static_mode: i64,
+    static_oral: i64,
+    female_hip_r: [f32; 3],
+    female_head_r: Option<[f32; 3]>,
+    male_hip_r: [f32; 3],
+    male_fwd_r: [f32; 3],
+) -> (i64, i64) {
+    let dist3 = |a: [f32; 3], b: [f32; 3]| -> f32 {
+        let dx = a[0] - b[0];
+        let dy = a[1] - b[1];
+        let dz = a[2] - b[2];
+        sqrt_f32(dx * dx + dy * dy + dz * dz)
+    };
+    let male_groin = [
+        male_hip_r[0] + male_fwd_r[0] * 0.18,
+        male_hip_r[1] + male_fwd_r[1] * 0.18,
+        male_hip_r[2] + male_fwd_r[2] * 0.18 + 0.04,
+    ];
+    let male_pel = [
+        male_hip_r[0] + male_fwd_r[0] * 0.08,
+        male_hip_r[1] + male_fwd_r[1] * 0.08,
+        male_hip_r[2] + male_fwd_r[2] * 0.08,
+    ];
+    let d_head = female_head_r.map(|h| dist3(h, male_groin)).unwrap_or(f32::MAX);
+    let d_hip = dist3(female_hip_r, male_pel);
+
+    let oral_thresh = if prev_mode == 2 { 0.52 } else { 0.42 };
+    let vag_thresh = if prev_mode == 3 { 0.48 } else { 0.38 };
+
+    if d_head < oral_thresh && d_head + 0.05 < d_hip {
+        return (2, 1);
+    }
+    if d_hip < vag_thresh {
+        return (3, 0);
+    }
+    (static_mode, static_oral)
+}
+
 /// Verified RAGE 9 (`1.0.2.1`) entity freeze & collision natives (reused from `paired-anim-player`).
 #[cfg(not(test))]
 struct NativeSpec {
@@ -717,8 +767,14 @@ struct ActivePlayback {
     swap_roles: bool,
     bus_actor0_ped: usize,
     bus_actor1_ped: usize,
+    bus_static_contact_mode: i64,
+    bus_static_oral_role: i64,
     bus_contact_mode: i64,
     bus_oral_role: i64,
+    #[cfg(not(test))]
+    actor_a_is_male: bool,
+    #[cfg(not(test))]
+    last_contact_eval_ms: u64,
     phase: PlayPhase,
     clip_time_sec: f32,
     elapsed_in_ms: u64,
@@ -772,6 +828,7 @@ struct ModState {
     speed_idx: usize,
     root_motion: RootMotionMode,
     facial_enabled: bool,
+    hand_clearance: bool,
     cancel_on_move: bool,
     blend_ms: u32,
     tick_task: Option<TaskId>,
@@ -803,6 +860,7 @@ impl Default for ModState {
             speed_idx: 3, // 1.00x
             root_motion: RootMotionMode::InPlace,
             facial_enabled: true,
+            hand_clearance: true,
             cancel_on_move: true,
             blend_ms: DEFAULT_BLEND_MS,
             tick_task: None,
@@ -1077,6 +1135,9 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
     if let Some(b) = cfg.get_bool("default_facial") {
         st.facial_enabled = b;
     }
+    if let Some(b) = cfg.get_bool("default_hand_clearance") {
+        st.hand_clearance = b;
+    }
     if let Some(b) = cfg.get_bool("default_cancel_on_move") {
         st.cancel_on_move = b;
     }
@@ -1126,9 +1187,13 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
     if let Some(b) = store.get_bool(K_FACIAL) {
         st.facial_enabled = b;
     }
+    if let Some(b) = store.get_bool(K_HAND_CLEARANCE) {
+        st.hand_clearance = b;
+    }
     if let Some(b) = store.get_bool(K_CANCEL_MOVE) {
         st.cancel_on_move = b;
     }
+    rage_anim::set_hand_clearance(st.hand_clearance);
 }
 
 #[cfg(not(test))]
@@ -1298,6 +1363,7 @@ fn emit_vam_scene_inactive(g: &Game<'_>, st: &mut ModState, force: bool) {
 #[cfg(not(test))]
 fn stop_playback_now(g: &Game<'_>, st: &mut ModState) {
     unlock_playback_peds(st);
+    rage_anim::set_oral_face_suppression(false);
     rage_anim::clear_pose();
     st.playback = None;
     emit_vam_scene_inactive(g, st, false);
@@ -1319,6 +1385,7 @@ fn player_wants_cancel(g: &Game<'_>) -> bool {
 fn begin_blend_out(g: &Game<'_>, st: &mut ModState, now_ms: u64) {
     let bms = st.blend_ms;
     unlock_playback_peds(st);
+    rage_anim::set_oral_face_suppression(false);
     emit_vam_scene_inactive(g, st, false);
     if let Some(pb) = st.playback.as_mut() {
         if pb.phase == PlayPhase::Active {
@@ -1596,8 +1663,12 @@ fn start_clip_playback(
                 swap_roles,
                 bus_actor0_ped: bus_a0,
                 bus_actor1_ped: bus_a1,
+                bus_static_contact_mode: contact_mode,
+                bus_static_oral_role: oral_role,
                 bus_contact_mode: contact_mode,
                 bus_oral_role: oral_role,
+                actor_a_is_male: male_a && !male_b,
+                last_contact_eval_ms: 0,
                 phase: PlayPhase::Active,
                 clip_time_sec: 0.0,
                 elapsed_in_ms: 0,
@@ -1700,8 +1771,12 @@ fn start_clip_playback(
             swap_roles: false,
             bus_actor0_ped: ped_addr,
             bus_actor1_ped: 0,
+            bus_static_contact_mode: contact_mode,
+            bus_static_oral_role: oral_role,
             bus_contact_mode: contact_mode,
             bus_oral_role: oral_role,
+            actor_a_is_male: false,
+            last_contact_eval_ms: 0,
             phase: PlayPhase::Active,
             clip_time_sec: 0.0,
             elapsed_in_ms: 0,
@@ -2035,6 +2110,82 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             return Ok(Flow::Stop);
         };
 
+        // Dynamic Live Paired Contact-Mode Detection (~4 Hz): inspects both actors' shared VaM
+        // scene-world `hipControl` and `headControl` positions so multi-phase scenes (like
+        // `012 Cyber Striptease`) dynamically switch `vam:scene_state` between Foreplay (`mode=1`),
+        // Vaginal (`mode=3`), and Oral (`mode=2, oral=1`) — unlocking Spicy Manager's `30 cm`
+        // wide-open FaceEngine oral wraparound + `35°` Penis Magnet automatically mid-clip!
+        if paired_active && phase == PlayPhase::Active {
+            let should_eval = st
+                .playback
+                .as_ref()
+                .is_some_and(|pb| now_ms.saturating_sub(pb.last_contact_eval_ms) >= 250);
+            if should_eval {
+                let eval_out = {
+                    let pb = st.playback.as_ref().unwrap();
+                    st.sources
+                        .get(src_idx)
+                        .and_then(|s| s.loaded.as_ref())
+                        .and_then(|a| a.clips.get(clip_idx))
+                        .and_then(|cl_a| {
+                            let cl_b = &cl_a.partner.as_ref()?.clip;
+                            let sa = cl_a.sample(clip_time, Some(loop_anim));
+                            let sb = cl_b.sample(clip_time, Some(loop_anim));
+                            let (f_sample, m_sample) = if pb.actor_a_is_male {
+                                (&sb, &sa)
+                            } else {
+                                (&sa, &sb)
+                            };
+                            let f_hip_s = f_sample.ctrls[vam_parser::VamCtrl::Hip as usize];
+                            let m_hip_s = m_sample.ctrls[vam_parser::VamCtrl::Hip as usize];
+                            if !f_hip_s.present || !m_hip_s.present {
+                                return None;
+                            }
+                            let f_hip_r = math3d::unity_pos_to_rage(f_hip_s.pos_u);
+                            let f_head_s = f_sample.ctrls[vam_parser::VamCtrl::Head as usize];
+                            let f_head_r = f_head_s
+                                .present
+                                .then(|| math3d::unity_pos_to_rage(f_head_s.pos_u));
+                            let m_hip_r = math3d::unity_pos_to_rage(m_hip_s.pos_u);
+                            let m_hip_q = math3d::unity_quat_to_rage(m_hip_s.rot_u.to_array());
+                            let m_fwd_r = m_hip_q.rotate([0.0, 1.0, 0.0]);
+                            let (nm, no) = classify_live_paired_contact(
+                                pb.bus_contact_mode,
+                                pb.bus_static_contact_mode,
+                                pb.bus_static_oral_role,
+                                f_hip_r,
+                                f_head_r,
+                                m_hip_r,
+                                m_fwd_r,
+                            );
+                            Some((
+                                nm,
+                                no,
+                                pb.bus_contact_mode,
+                                pb.bus_oral_role,
+                                pb.bus_actor0_ped,
+                                pb.bus_actor1_ped,
+                                pb.stage_name.clone(),
+                            ))
+                        })
+                };
+                if let Some(pb) = st.playback.as_mut() {
+                    pb.last_contact_eval_ms = now_ms;
+                }
+                if let Some((nm, no, old_m, old_o, a0, a1, sname)) = eval_out {
+                    if nm != old_m || no != old_o {
+                        if let Some(pb) = st.playback.as_mut() {
+                            pb.bus_contact_mode = nm;
+                            pb.bus_oral_role = no;
+                        }
+                        rage_anim::set_oral_face_suppression(nm == 2);
+                        let erect = st.partner_erection;
+                        emit_vam_scene_state(g, &mut st, true, a0, a1, nm, no, erect, &sname);
+                    }
+                }
+            }
+        }
+
         // End-of-clip smooth blend-out when non-looping.
         if !loop_anim && phase == PlayPhase::Active && clip_time >= clip_dur {
             viper::log!("vam-anim: blending out (clip finished)");
@@ -2145,6 +2296,8 @@ impl VamAnimMenu {
                 .description("Solo: In-Place keeps the ped anchored; Full applies VaM stage travel. (Paired mode always uses Full relative alignment.)"),
             Row::toggle("Facial Expressions", st.facial_enabled)
                 .description("Drive GTA VI native FaceEngine channels (eyelids, jaw, brows, lips) from VaM Face layers."),
+            Row::toggle("Body Hand Clearance", st.hand_clearance)
+                .description("Automatically keeps wrists & forearms clear of the ped's chest/breasts, hips, thighs, and head for curvier VaM/CBBE body packs."),
             Row::toggle("Cancel on Move", st.cancel_on_move)
                 .description("Automatically blend out and unlock peds when pressing WASD, moving the stick, jumping, aiming, or entering a vehicle."),
             Row::action("Rescan mods\\vam_anims\\")
@@ -2323,6 +2476,13 @@ impl MenuHandler for VamAnimMenu {
                             st.facial_enabled = on;
                             let _ = g.store().set(K_FACIAL, if on { "true" } else { "false" });
                             sync_live_render_options(g, &st);
+                        }
+                        ROW_HAND_CLEARANCE => {
+                            st.hand_clearance = on;
+                            let _ = g
+                                .store()
+                                .set(K_HAND_CLEARANCE, if on { "true" } else { "false" });
+                            rage_anim::set_hand_clearance(on);
                         }
                         ROW_CANCEL_MOVE => {
                             st.cancel_on_move = on;
@@ -2845,5 +3005,40 @@ mod tests {
         assert!(paired_anchor_drift_exceeds([100.0, -250.0, 24.58], exp, PAIRED_MAX_DRIFT_M));
         // Non-finite coords fail safely without teleporting to NaN.
         assert!(!paired_anchor_drift_exceeds([f32::NAN, -250.0, 24.5], exp, PAIRED_MAX_DRIFT_M));
+    }
+
+    #[test]
+    fn live_paired_contact_detects_oral_vaginal_and_foreplay_with_hysteresis() {
+        let male_hip = [0.0, 0.0, 0.50];
+        let male_fwd = [0.0, -1.0, 0.0]; // facing -Y toward standing/kneeling female
+
+        // 1. Standing 1.5 m away -> falls back to static Foreplay (1, 0)
+        assert_eq!(
+            classify_live_paired_contact(1, 1, 0, [0.0, -1.5, 1.05], Some([0.0, -1.4, 1.55]), male_hip, male_fwd),
+            (1, 0)
+        );
+
+        // 2. Lap dance / cowgirl (hip within 0.25 m of male pelvis, head high above) -> Vaginal (3, 0)!
+        assert_eq!(
+            classify_live_paired_contact(1, 1, 0, [0.0, -0.15, 0.70], Some([0.0, -0.12, 1.25]), male_hip, male_fwd),
+            (3, 0)
+        );
+
+        // 3. Segment 3 kneeling oral (head within 0.26 m of male groin, hips 0.65 m back) -> Oral FemaleToMale (2, 1)!
+        assert_eq!(
+            classify_live_paired_contact(1, 1, 0, [0.0, -0.65, 0.30], Some([0.0, -0.26, 0.64]), male_hip, male_fwd),
+            (2, 1)
+        );
+
+        // 4. Hysteresis: once in Oral (2), head pulling back briefly to 0.48 m stays locked in Oral (2, 1)!
+        assert_eq!(
+            classify_live_paired_contact(2, 1, 0, [0.0, -0.80, 0.30], Some([0.0, -0.58, 0.75]), male_hip, male_fwd),
+            (2, 1)
+        );
+        // Pulling back past 0.52 m exits cleanly back to Foreplay (1, 0)
+        assert_eq!(
+            classify_live_paired_contact(2, 1, 0, [0.0, -1.10, 0.50], Some([0.0, -0.95, 0.95]), male_hip, male_fwd),
+            (1, 0)
+        );
     }
 }

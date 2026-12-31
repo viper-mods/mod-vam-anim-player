@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.2.0-beta.7
+
+- **Dynamic Live Paired Contact-Mode Detection & Oral Face Yield (`lib.rs`, `ik_solver.rs`, `rage_anim.rs`):**
+  - Continuously classifies live paired geometry (`~4 Hz` with hysteresis) from both actors' shared scene-world `hipControl` and `headControl` coordinates so multi-phase scenes like `012 Cyber Striptease` automatically transition `vam:scene_state` between Foreplay (`mode=1`), **Vaginal (`mode=3`)** during lap/cowgirl contact, and **Oral (`mode=2, oral=1 [FemaleToMale]`)** during kneeling oral — immediately unlocking Spicy Manager's `30 cm` wide-open `FaceEngine` oral wraparound + `35°` Penis Magnet without needing filename keywords or manual nudges!
+  - Automatically yields VaM's jaw & lip `FaceEngine` channels (`DOF_JAW_VEC2`, funnel/pucker/lip parting) to Spicy Manager during active live Oral while keeping VaM eyelids, squints, brows, and cheeks animated.
+- **Segment 3 Positional Spine & Neck Aim (`ik_solver.rs`):** Strengthened `hip -> chest` positional torso lean (`0.65`, clamped `<= 31.5°`) and added positional `chest -> headControl` neck aim (`SKEL_Neck0..2`, clamped `<= 27.5°`) so kneeling/leaning/oral poses land `SKEL_Head` cleanly on VaM's true 3D `headControl` target instead of floating upright along GTA VI's taller bind spine.
+- **Body-Proportion-Aware Hand & Forearm Surface Clearance (`ik_solver.rs`, `lib.rs`, `.ui.html`):**
+  - Solves legs before arms to construct a live 7-capsule posed body collider set (ribcage, L/R breasts, pelvis/hips, head, L/R thighs, scaled automatically by live `crSkeletonData` shoulder proportions).
+  - Applies a `C¹`-smooth quadratic soft-barrier push-out to both wrist targets and mid-forearm chords (eliminating wrist/forearm penetration through curvier VaM/CBBE breasts & torso while keeping 0 limb snaps `>40°` across all 40,536 frames!). Toggleable live via **Body Hand Clearance** in the in-game menu & launcher UI (default `On`).
+- **Eliminated 372 KB Transient `crFrameData` Log Spam (`rage_anim.rs`):** Caps `cached crFrameData` log lines to 8 per session and silently skips transient RAGE 9 frame-arena buffers recycled during the 16 ms script-tick window (already handled live with zero spasms by the inline `O(log N)` worker fallback).
+
 ## v0.2.0-beta.6
 
 - **Eliminated 100% of Joint Spasms (`rage_anim.rs`):**

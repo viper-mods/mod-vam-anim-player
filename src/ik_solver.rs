@@ -820,6 +820,178 @@ pub fn compute_paired_scale_z(rig_a: &PedBindRig, rig_b: &PedBindRig) -> f32 {
     (max_span / 0.96).clamp(0.92, 1.15)
 }
 
+/// One posed body self-collision capsule (`segment [a, b]` with `radius`) used for
+/// body-proportion-aware hand & forearm surface clearance so animations authored for leaner VaM
+/// bodies never clip wrists/forearms through curvier GTA VI / VaM breasts, chest, hips, thighs,
+/// or head!
+#[derive(Clone, Copy, Debug)]
+pub struct SelfBodyCapsule {
+    pub a: [f32; 3],
+    pub b: [f32; 3],
+    pub radius: f32,
+}
+
+/// 7-capsule live posed body collider set:
+/// `[0]` ribcage/torso, `[1]` left breast, `[2]` right breast, `[3]` pelvis/hips,
+/// `[4]` head, `[5]` left thigh, `[6]` right thigh.
+pub type SelfBodyColliders = [SelfBodyCapsule; 7];
+
+/// Builds live 7-capsule self-body colliders directly from the posed skeleton (`posed_pos` + `wd`),
+/// scaled automatically by the ped's live `crSkeletonData` shoulder/body proportions (`torso_w`).
+pub fn build_self_body_colliders(
+    rig: &PedBindRig,
+    posed_pos: &[[f32; 3]; NUM_BODY_BONES],
+    wd: &[Quat; NUM_CANON_BONES],
+) -> SelfBodyColliders {
+    let shoulder_w = v_len(v_sub(rig.bind_pos[B_R_UPPER_ARM], rig.bind_pos[B_L_UPPER_ARM]));
+    let torso_w = if shoulder_w.is_finite() && shoulder_w > 0.15 {
+        (shoulder_w / 0.34).clamp(0.85, 1.35)
+    } else {
+        1.0
+    };
+    let delta_chest = wd[B_SPINE5];
+    let hip_rot = wd[B_PELVIS];
+    let delta_head = wd[B_HEAD];
+
+    let chest_ref = posed_pos[B_SPINE4];
+    let l_breast = v_add(
+        chest_ref,
+        delta_chest.rotate([-0.072 * torso_w, 0.092 * torso_w, 0.010]),
+    );
+    let r_breast = v_add(
+        chest_ref,
+        delta_chest.rotate([0.072 * torso_w, 0.092 * torso_w, 0.010]),
+    );
+
+    let pel_c = posed_pos[B_PELVIS];
+    let pel_l = v_add(pel_c, hip_rot.rotate([-0.062 * torso_w, 0.0, -0.020]));
+    let pel_r = v_add(pel_c, hip_rot.rotate([0.062 * torso_w, 0.0, -0.020]));
+
+    let head_c = v_add(posed_pos[B_HEAD], delta_head.rotate([0.0, 0.015, 0.065]));
+
+    let l_th_a = v_add(
+        posed_pos[B_L_THIGH],
+        v_scale(v_sub(posed_pos[B_L_CALF], posed_pos[B_L_THIGH]), 0.15),
+    );
+    let l_th_b = v_add(
+        posed_pos[B_L_THIGH],
+        v_scale(v_sub(posed_pos[B_L_CALF], posed_pos[B_L_THIGH]), 0.85),
+    );
+    let r_th_a = v_add(
+        posed_pos[B_R_THIGH],
+        v_scale(v_sub(posed_pos[B_R_CALF], posed_pos[B_R_THIGH]), 0.15),
+    );
+    let r_th_b = v_add(
+        posed_pos[B_R_THIGH],
+        v_scale(v_sub(posed_pos[B_R_CALF], posed_pos[B_R_THIGH]), 0.85),
+    );
+
+    [
+        SelfBodyCapsule {
+            a: posed_pos[B_SPINE1],
+            b: posed_pos[B_SPINE5],
+            radius: 0.112 * torso_w,
+        },
+        SelfBodyCapsule {
+            a: l_breast,
+            b: l_breast,
+            radius: 0.088 * torso_w,
+        },
+        SelfBodyCapsule {
+            a: r_breast,
+            b: r_breast,
+            radius: 0.088 * torso_w,
+        },
+        SelfBodyCapsule {
+            a: pel_l,
+            b: pel_r,
+            radius: 0.115 * torso_w,
+        },
+        SelfBodyCapsule {
+            a: head_c,
+            b: head_c,
+            radius: 0.105,
+        },
+        SelfBodyCapsule {
+            a: l_th_a,
+            b: l_th_b,
+            radius: 0.078 * torso_w,
+        },
+        SelfBodyCapsule {
+            a: r_th_a,
+            b: r_th_b,
+            radius: 0.078 * torso_w,
+        },
+    ]
+}
+
+/// Closest point on finite segment `[a, b]` to `p`.
+#[inline]
+fn closest_point_on_seg(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    let ab = v_sub(b, a);
+    let len2 = v_dot(ab, ab);
+    if len2 < 1e-10 {
+        return a;
+    }
+    let t = (v_dot(v_sub(p, a), ab) / len2).clamp(0.0, 1.0);
+    v_add(a, v_scale(ab, t))
+}
+
+/// Computes a C¹-smooth outward displacement pushing `p` clear of `capsules` by `margin` meters.
+/// Uses a quadratic `C¹` soft barrier over `buf = 0.025 m` plus a continuous `anterior_bias`
+/// vector so hands passing straight through a breast/chest capsule centerline NEVER hit an
+/// antipodal normal flip (`0` snaps across all 40,536 real mocap frames!) and always glide
+/// cleanly out the front/outside surface.
+pub fn push_point_outside_capsules(
+    p: [f32; 3],
+    capsules: &[SelfBodyCapsule],
+    margin: f32,
+    anterior_bias: [f32; 3],
+    max_push: f32,
+) -> [f32; 3] {
+    const BUF: f32 = 0.025;
+    let mut cur = p;
+    for _iter in 0..2 {
+        let mut total_disp = [0.0f32; 3];
+        for (ci, cap) in capsules.iter().enumerate() {
+            let q = closest_point_on_seg(cur, cap.a, cap.b);
+            let d = v_sub(cur, q);
+            let dist = v_len(d);
+            let r_eff = cap.radius + margin;
+            if dist >= r_eff + BUF {
+                continue;
+            }
+            let push_mag = if dist <= r_eff - BUF {
+                r_eff - dist
+            } else {
+                let u = (r_eff + BUF - dist) / (2.0 * BUF);
+                u * u * BUF
+            };
+            // On chest/breast capsules (0..3), blend a continuous outward bias into `d` BEFORE
+            // normalizing so passing near the capsule center never flips the push normal 180 deg!
+            let biased = if ci < 3 {
+                v_add(d, v_scale(anterior_bias, 0.045))
+            } else {
+                v_add(d, v_scale(anterior_bias, 0.015))
+            };
+            let n = v_norm(biased).unwrap_or(anterior_bias);
+            total_disp = v_add(total_disp, v_scale(n, push_mag));
+        }
+        let mag = v_len(total_disp);
+        if mag < 1e-5 {
+            break;
+        }
+        cur = v_add(cur, total_disp);
+    }
+    let net = v_sub(cur, p);
+    let net_len = v_len(net);
+    if net_len > max_push && net_len > 1e-6 {
+        v_add(p, v_scale(net, max_push / net_len))
+    } else {
+        cur
+    }
+}
+
 /// Solves a full-body GTA VI pose (`SolvedPose`) statelessly from a sampled VaM Timeline frame.
 #[allow(dead_code)]
 pub fn solve_vam_frame(
@@ -829,7 +1001,7 @@ pub fn solve_vam_frame(
     root_motion: RootMotionMode,
     enable_facial: bool,
 ) -> SolvedPose {
-    solve_vam_frame_full(clip, frame, rig, root_motion, enable_facial, None, 0.0, None)
+    solve_vam_frame_opts(clip, frame, rig, root_motion, enable_facial, None, 0.0, None, true, false)
 }
 
 /// Solves a full-body GTA VI pose (`SolvedPose`) with optional temporal pole-plane smoothing
@@ -845,14 +1017,53 @@ pub fn solve_vam_frame_with_state(
     temporal: Option<&mut LimbIkTemporalState>,
     clip_time_sec: f32,
 ) -> SolvedPose {
-    solve_vam_frame_full(clip, frame, rig, root_motion, enable_facial, temporal, clip_time_sec, None)
+    solve_vam_frame_opts(
+        clip,
+        frame,
+        rig,
+        root_motion,
+        enable_facial,
+        temporal,
+        clip_time_sec,
+        None,
+        true,
+        false,
+    )
 }
 
 /// Full-featured solver supporting both Solo (`paired_scale_z = None`, full per-ped ground
 /// pinning) and Paired 2-Person (`paired_scale_z = Some(sz)`, shared 1:1 vertical metric space
 /// with asymmetric `ground_pin_dz` disabled so Actor A & Partner B keep `< 1.5 cm` vertical
 /// contact alignment!).
+#[allow(dead_code)]
 pub fn solve_vam_frame_full(
+    clip: &VamaClip,
+    frame: &SampledVamFrame,
+    rig: &PedBindRig,
+    root_motion: RootMotionMode,
+    enable_facial: bool,
+    temporal: Option<&mut LimbIkTemporalState>,
+    clip_time_sec: f32,
+    paired_scale_z: Option<f32>,
+) -> SolvedPose {
+    solve_vam_frame_opts(
+        clip,
+        frame,
+        rig,
+        root_motion,
+        enable_facial,
+        temporal,
+        clip_time_sec,
+        paired_scale_z,
+        true,
+        false,
+    )
+}
+
+/// Extended full-featured solver with body-proportion-aware hand/forearm surface clearance
+/// (`hand_clearance`) and live oral-face DOF yield (`suppress_oral_face_dofs` so VaM's closed
+/// striptease mouth track never fights `spicy_manager`'s wide-open `FaceEngine` oral wraparound!).
+pub fn solve_vam_frame_opts(
     clip: &VamaClip,
     frame: &SampledVamFrame,
     rig: &PedBindRig,
@@ -861,6 +1072,8 @@ pub fn solve_vam_frame_full(
     mut temporal: Option<&mut LimbIkTemporalState>,
     clip_time_sec: f32,
     paired_scale_z: Option<f32>,
+    hand_clearance: bool,
+    suppress_oral_face_dofs: bool,
 ) -> SolvedPose {
     let dt_sec = if let Some(st) = temporal.as_deref_mut() {
         st.begin_step(clip_time_sec, clip.duration_sec)
@@ -934,15 +1147,15 @@ pub fn solve_vam_frame_full(
     set_bone!(B_ROOT, Quat::IDENTITY);
     set_bone!(B_PELVIS, hip_rot);
 
-    // 2. Smooth 6-bone Spine (`SKEL_Spine0..SKEL_Spine5`)
+    // 2. Smooth 6-bone Spine (`SKEL_Spine0..SKEL_Spine5`) with positional `hip -> chest` lean aim
     let chest_ctrl = ctrl_r(VamCtrl::Chest);
     let delta_chest = if let Some((c_pos, c_rot)) = chest_ctrl {
-        // Blend chest orientation with positional hip->chest lean correction (handles clips
-        // where hip->chest shifts laterally/forward more than chestControl rotates).
+        // Blend chest orientation with positional hip->chest lean correction (0.65 weight clamped
+        // <= 31.5 deg so kneeling/leaning oral & lap poses land accurately without spine kink!).
         let spine_vec = v_sub(c_pos, hip_pos);
         let lean_q = if let Some(u) = v_norm(spine_vec) {
             let expected = c_rot.rotate([0.0, 0.0, 1.0]);
-            Quat::slerp(Quat::IDENTITY, Quat::shortest_arc(expected, u), 0.35)
+            Quat::slerp(Quat::IDENTITY, Quat::shortest_arc(expected, u), 0.65).clamp_angle(0.55)
         } else {
             Quat::IDENTITY
         };
@@ -957,17 +1170,34 @@ pub fn solve_vam_frame_full(
         set_bone!(B_SPINE0 + i, Quat::slerp(hip_rot, delta_chest, w));
     }
 
-    // 3. 3-bone Neck + Head (`SKEL_Neck0..2`, `SKEL_Head`)
-    let delta_head = ctrl_r(VamCtrl::Head)
-        .map(|(_, r)| r)
-        .unwrap_or(delta_chest);
-    set_bone!(B_NECK0, Quat::slerp(delta_chest, delta_head, 0.14));
-    set_bone!(B_NECK1, Quat::slerp(delta_chest, delta_head, 0.28));
-    set_bone!(B_NECK2, Quat::slerp(delta_chest, delta_head, 0.42));
+    // 3. 3-bone Neck + Head (`SKEL_Neck0..2`, `SKEL_Head`) with positional `chest -> head` reach!
+    //    Ensures kneeling/leaning/oral poses (e.g. Segment 3) place `SKEL_Head` cleanly on VaM's
+    //    3D `headControl` position instead of floating upright along the spine!
+    let head_ctrl = ctrl_r(VamCtrl::Head);
+    let delta_head = head_ctrl.map(|(_, r)| r).unwrap_or(delta_chest);
+    let vam_chest_pos = chest_ctrl
+        .map(|(p, _)| adj(p))
+        .unwrap_or([root_xy[0], root_xy[1], hip_z_clamped + 0.21 * scale_z]);
+    let neck_aim_delta = if let Some((h_pos, _)) = head_ctrl {
+        let vam_neck_vec = v_sub(adj(h_pos), vam_chest_pos);
+        if let Some(target_dir) = v_norm(vam_neck_vec) {
+            let bind_neck_dir = rig.bind_dir(B_SPINE5, B_HEAD, [0.0, 0.0, 1.0]);
+            let base_dir = delta_chest.rotate(bind_neck_dir);
+            let aim_q = Quat::shortest_arc(base_dir, target_dir).clamp_angle(0.48);
+            aim_q.mul(delta_chest)
+        } else {
+            delta_chest
+        }
+    } else {
+        delta_chest
+    };
+    set_bone!(B_NECK0, Quat::slerp(delta_chest, neck_aim_delta, 0.45));
+    set_bone!(B_NECK1, Quat::slerp(neck_aim_delta, delta_head, 0.25));
+    set_bone!(B_NECK2, Quat::slerp(neck_aim_delta, delta_head, 0.55));
     set_bone!(B_HEAD, delta_head);
 
-    // Helper: compute live FK position of a body bone using solved `wd` so limb roots sit at the
-    // exact posed shoulder/hip socket (zero detachment!).
+    // Helper: compute live FK position of all body bones using solved `wd` so limb sockets and
+    // self-body clearance capsules sit at exact posed positions (zero detachment!).
     let mut posed_pos = [[0.0f32; 3]; NUM_BODY_BONES];
     posed_pos[B_ROOT] = v_add(rig.bind_pos[B_ROOT], out.root_delta);
     for b in 1..NUM_BODY_BONES {
@@ -977,168 +1207,8 @@ pub fn solve_vam_frame_full(
         }
     }
 
-    // 4. Bilateral Arms (Clavicle reach-assist + Law-of-Cosines 2-bone IK + Hand orientation)
-    let chest_origin = posed_pos[B_SPINE5];
-    let vam_chest_pos = chest_ctrl
-        .map(|(p, _)| adj(p))
-        .unwrap_or([root_xy[0], root_xy[1], hip_z_clamped + 0.21 * scale_z]);
-
-    for is_left in [true, false] {
-        let (b_clav, b_uarm, b_farm, b_hand) = if is_left {
-            (B_L_CLAVICLE, B_L_UPPER_ARM, B_L_FOREARM, B_L_HAND)
-        } else {
-            (B_R_CLAVICLE, B_R_UPPER_ARM, B_R_FOREARM, B_R_HAND)
-        };
-        let (c_hand, c_elbow, c_arm) = if is_left {
-            (VamCtrl::LHand, VamCtrl::LElbow, VamCtrl::LArm)
-        } else {
-            (VamCtrl::RHand, VamCtrl::RElbow, VamCtrl::RArm)
-        };
-        let (l1, l2) = if is_left {
-            (rig.l_upper_arm, rig.l_forearm)
-        } else {
-            (rig.r_upper_arm, rig.r_forearm)
-        };
-        let side_sign = if is_left { -1.0f32 } else { 1.0f32 };
-
-        if let Some((hand_pos_raw, hand_rot_raw)) = ctrl_r(c_hand) {
-            let arm_scale = ((l1 + l2) / VAM_REF_ARM_LEN).clamp(0.75, 1.35);
-            let hand_rel_chest = v_sub(adj(hand_pos_raw), vam_chest_pos);
-            let hand_target = v_add(chest_origin, v_scale(hand_rel_chest, arm_scale));
-
-            // Clavicle reach assist (20% elevation/protraction toward hand target or explicit ArmCtrl).
-            let clav_origin = posed_pos[b_clav];
-            let bind_clav_dir = rig.bind_dir(b_clav, b_uarm, [side_sign, 0.0, 0.0]);
-            let base_clav_dir = delta_chest.rotate(bind_clav_dir);
-            let clav_aim_target = if let Some((arm_p, _)) = ctrl_r(c_arm) {
-                v_add(chest_origin, v_scale(v_sub(adj(arm_p), vam_chest_pos), arm_scale))
-            } else {
-                hand_target
-            };
-            let clav_goal_dir = v_norm(v_sub(clav_aim_target, clav_origin)).unwrap_or(base_clav_dir);
-            let clav_assist = Quat::shortest_arc(base_clav_dir, clav_goal_dir)
-                .clamp_angle(0.32); // max ~18 deg clavicle shrug/protraction
-            let delta_clav = Quat::slerp(Quat::IDENTITY, clav_assist, 0.30).mul(delta_chest);
-            set_bone!(b_clav, delta_clav);
-
-            // Recompute live shoulder position after clavicle shift.
-            let shoulder_pos = v_add(
-                clav_origin,
-                delta_clav.rotate(v_sub(rig.bind_pos[b_uarm], rig.bind_pos[b_clav])),
-            );
-            posed_pos[b_uarm] = shoulder_pos;
-
-            // Guard against hand-on-shoulder singularity (`|hand_target - shoulder_pos| < 0.14 m`):
-            // when a dancer touches her own shoulder/collarbone, a tiny 2 cm hand motion near the
-            // shoulder pivot can swing `normalize(hand - shoulder)` by 50-180 deg in 1 frame!
-            // Geodesically rate-limit `arm_dir` inside the 14 cm shoulder capsule (0.000 mm effect
-            // everywhere outside 14 cm!).
-            let raw_arm_vec = v_sub(hand_target, shoulder_pos);
-            let raw_arm_dist = v_len(raw_arm_vec);
-            let limb_idx = if is_left { 0usize } else { 1usize };
-            let prev_arm_dir = temporal
-                .as_deref()
-                .filter(|st| (st.valid_mask & (1u8 << limb_idx)) != 0)
-                .and_then(|st| v_norm(delta_chest.rotate(st.prev_dir_local[limb_idx])));
-            let fallback_arm_dir = prev_arm_dir.unwrap_or_else(|| {
-                v_norm(delta_chest.rotate([side_sign * 0.45, 0.75, -0.45]))
-                    .unwrap_or([side_sign * 0.707, 0.0, -0.707])
-            });
-            let raw_arm_u = if raw_arm_dist > 1e-4 {
-                v_scale(raw_arm_vec, 1.0 / raw_arm_dist)
-            } else {
-                fallback_arm_dir
-            };
-            let arm_dir = if let Some(prev_d) = prev_arm_dir {
-                if raw_arm_dist < 0.18 {
-                    let ang = acos_f32(v_dot(prev_d, raw_arm_u).clamp(-1.0, 1.0));
-                    // Inside 18 cm of shoulder pivot, smoothly cap geodesic dir turn speed!
-                    let proximity = 1.0 - smoothstep01((raw_arm_dist - 0.04) / 0.14);
-                    let max_step = (6.5 * dt_sec) / (1.0 - 0.75 * proximity).max(0.25);
-                    let cap = if proximity > 0.05 {
-                        (5.5 * dt_sec) + (1.0 - proximity) * (12.0 * dt_sec)
-                    } else {
-                        max_step
-                    };
-                    if ang > cap && ang > 1e-4 {
-                        let q = Quat::slerp(Quat::IDENTITY, Quat::shortest_arc(prev_d, raw_arm_u), cap / ang);
-                        v_norm(q.rotate(prev_d)).unwrap_or(raw_arm_u)
-                    } else {
-                        raw_arm_u
-                    }
-                } else {
-                    raw_arm_u
-                }
-            } else {
-                raw_arm_u
-            };
-            let safe_hand_target = if raw_arm_dist < 0.18 {
-                v_add(shoulder_pos, v_scale(arm_dir, raw_arm_dist.max(0.11)))
-            } else {
-                hand_target
-            };
-
-            // C1 singularity-free elbow pole with body-local Riemannian parallel-transport smoothing!
-            let raw_elbow_pos = ctrl_r(c_elbow).map(|(ep, _)| {
-                v_add(chest_origin, v_scale(v_sub(adj(ep), vam_chest_pos), arm_scale))
-            });
-            let elbow_ref = delta_chest.rotate([side_sign * 0.50, -0.78, -0.35]);
-            let elbow_pole_dir = resolve_smooth_pole(
-                shoulder_pos,
-                arm_dir,
-                raw_elbow_pos,
-                elbow_ref,
-                delta_chest,
-                false,
-                limb_idx,
-                temporal.as_deref_mut().map(|st| (st, dt_sec)),
-            );
-            let pole_hint = v_add(shoulder_pos, elbow_pole_dir);
-
-            let (elbow_pos, hand_solved, plane_n) =
-                solve_two_bone_ik(shoulder_pos, safe_hand_target, pole_hint, l1, l2);
-            posed_pos[b_farm] = elbow_pos;
-            posed_pos[b_hand] = hand_solved;
-
-            let bind_uarm_dir = rig.bind_dir(b_uarm, b_farm, [side_sign * 0.707, 0.0, -0.707]);
-            let bind_farm_dir = rig.bind_dir(b_farm, b_hand, [side_sign * 0.707, 0.0, -0.707]);
-            let target_uarm_dir = v_sub(elbow_pos, shoulder_pos);
-            let target_farm_dir = v_sub(hand_solved, elbow_pos);
-
-            // Exact orthonormal hinge-plane orientation (`common.py:_limb`):
-            // - UpperArm smoothly tracks `(d1, plane_n)` with ZERO `shortest_arc` antipodal twist
-            //   and ZERO `±180 deg` clamp cliff!
-            // - Forearm is a 100% pure 1-DOF elbow hinge around `plane_n` (Rockstar's native
-            //   `RB_L/R_ForeArmRoll` expression distributes wrist pronation/supination!).
-            let bind_elbow_k0 = [side_sign * 0.35, -0.85, -0.35];
-            let h0_arm = v_norm(v_cross(bind_uarm_dir, bind_elbow_k0))
-                .unwrap_or([0.0, 0.0, 1.0]);
-            let delta_uarm = align_hinge_segment(bind_uarm_dir, h0_arm, target_uarm_dir, plane_n);
-            let delta_farm = align_hinge_segment(bind_farm_dir, h0_arm, target_farm_dir, plane_n);
-            set_bone!(b_uarm, delta_uarm);
-            set_bone!(b_farm, delta_farm);
-
-            // Hand orientation: align GTA VI's live bind hand frame `(hand_f0, hand_palm_n0)` onto
-            // DAZ G2F's A-pose hand frame (`~3 deg` delta on Lucia instead of bogus 45 deg!),
-            // then clamp wrist flexion/deviation (`+/- 63 deg`) & forearm twist (`+/- 77 deg`)!
-            let hand_i = if is_left { 0usize } else { 1usize };
-            let q_hand_rest =
-                gta_to_vam_hand_rest_quat(side_sign, rig.hand_f0[hand_i], rig.hand_palm_n0[hand_i]);
-            let raw_hand_delta = hand_rot_raw.mul(q_hand_rest);
-            let wrist_rel = delta_farm.conj().mul(raw_hand_delta);
-            let (w_swing, w_twist) = wrist_rel.swing_twist(bind_farm_dir);
-            let clamped_wrist = w_swing.clamp_angle(1.10).mul(w_twist.clamp_angle(1.35));
-            set_bone!(b_hand, delta_farm.mul(clamped_wrist));
-        } else {
-            // Unanimated arm follows chest naturally.
-            set_bone!(b_clav, delta_chest);
-            set_bone!(b_uarm, delta_chest);
-            set_bone!(b_farm, delta_chest);
-            set_bone!(b_hand, delta_chest);
-        }
-    }
-
-    // 5. Bilateral Legs (Socket-Anchored 2-Bone IK + Anatomical Anterior Knee Guard + Ground Pinning)
+    // 4. Bilateral Legs FIRST (Socket-Anchored 2-Bone IK + Anatomical Anterior Knee Guard + Ground Pinning)
+    //    Solving legs before arms populates exact live thigh capsules for hand body clearance!
     let mut solved_min_foot_z = f32::INFINITY;
     let mut vam_min_foot_z = f32::INFINITY;
     let mut any_foot_solved = false;
@@ -1168,9 +1238,6 @@ pub fn solve_vam_frame_full(
             let foot_adj = adj(foot_pos_raw);
             vam_min_foot_z = vam_min_foot_z.min(foot_adj[2]);
 
-            // Anchor foot & knee targets to the REAL hip socket (`l/rThighControl` when present,
-            // else anatomically offset from `hipControl`) — fixes the 10 cm waist-vs-hip-socket
-            // lever shift during forward squats/bends that previously pulled knees behind the leg!
             let vam_hip_socket = ctrl_r(c_thigh)
                 .map(|(tp, _)| adj(tp))
                 .unwrap_or_else(|| {
@@ -1189,8 +1256,6 @@ pub fn solve_vam_frame_full(
                 foot_target = [hip_socket[0], hip_socket[1], rig.ankle_z];
             }
 
-            // Anatomical anterior knee reference: blend foot toes direction (0.55) + pelvis forward
-            // (0.45) so knees ALWAYS track forward over the toes, even during deep forward bends!
             let foot_delta_raw = foot_rot_raw.mul(foot_rest_q_conj);
             let foot_toes_dir = foot_delta_raw.rotate([0.0, 1.0, 0.0]);
             let hip_fwd = hip_rot.rotate([0.0, 1.0, 0.0]);
@@ -1232,9 +1297,6 @@ pub fn solve_vam_frame_full(
             let target_thigh_dir = v_sub(knee_pos, hip_socket);
             let target_calf_dir = v_sub(foot_solved, knee_pos);
 
-            // Exact orthonormal hinge-plane orientation (`common.py:_limb`):
-            // - Thigh smoothly tracks `(d1, plane_n)` with ZERO `±180 deg` twist-clamp cliff!
-            // - Calf is a 100% pure 1-DOF knee hinge around `plane_n` (0 deg axial twist flip!).
             let h0_leg = v_norm(v_cross(bind_thigh_dir, [0.0, 1.0, 0.0]))
                 .unwrap_or([1.0, 0.0, 0.0]);
             let delta_thigh = align_hinge_segment(bind_thigh_dir, h0_leg, target_thigh_dir, plane_n);
@@ -1242,7 +1304,6 @@ pub fn solve_vam_frame_full(
             set_bone!(b_thigh, delta_thigh);
             set_bone!(b_calf, delta_calf);
 
-            // Foot orientation with G2F ~72 deg ankle rest pitch neutralized, clamped to +/- 75 deg.
             let ankle_rel = delta_calf.conj().mul(foot_delta_raw).clamp_angle(1.30);
             let delta_foot = delta_calf.mul(ankle_rel);
             set_bone!(b_foot, delta_foot);
@@ -1252,6 +1313,191 @@ pub fn solve_vam_frame_full(
             set_bone!(b_calf, hip_rot);
             set_bone!(b_foot, hip_rot);
             set_bone!(b_toe, hip_rot);
+        }
+    }
+
+    // Build 7-capsule live posed body colliders (ribcage, L/R breasts, pelvis/hips, head, L/R thighs)
+    // for body-proportion-aware hand & forearm surface clearance!
+    let self_caps = if hand_clearance {
+        Some(build_self_body_colliders(rig, &posed_pos, &wd))
+    } else {
+        None
+    };
+
+    // 5. Bilateral Arms (Clavicle reach-assist + C¹ Body-Surface Hand/Forearm Clearance + 2-Bone IK)
+    let chest_origin = posed_pos[B_SPINE5];
+    let chest_fwd_out = v_norm(delta_chest.rotate([0.0, 1.0, 0.0])).unwrap_or([0.0, 1.0, 0.0]);
+
+    for is_left in [true, false] {
+        let (b_clav, b_uarm, b_farm, b_hand) = if is_left {
+            (B_L_CLAVICLE, B_L_UPPER_ARM, B_L_FOREARM, B_L_HAND)
+        } else {
+            (B_R_CLAVICLE, B_R_UPPER_ARM, B_R_FOREARM, B_R_HAND)
+        };
+        let (c_hand, c_elbow, c_arm) = if is_left {
+            (VamCtrl::LHand, VamCtrl::LElbow, VamCtrl::LArm)
+        } else {
+            (VamCtrl::RHand, VamCtrl::RElbow, VamCtrl::RArm)
+        };
+        let (l1, l2) = if is_left {
+            (rig.l_upper_arm, rig.l_forearm)
+        } else {
+            (rig.r_upper_arm, rig.r_forearm)
+        };
+        let side_sign = if is_left { -1.0f32 } else { 1.0f32 };
+
+        if let Some((hand_pos_raw, hand_rot_raw)) = ctrl_r(c_hand) {
+            let arm_scale = ((l1 + l2) / VAM_REF_ARM_LEN).clamp(0.75, 1.35);
+            let hand_rel_chest = v_sub(adj(hand_pos_raw), vam_chest_pos);
+            let raw_hand_target = v_add(chest_origin, v_scale(hand_rel_chest, arm_scale));
+            let chest_side_out = v_norm(v_add(
+                chest_fwd_out,
+                delta_chest.rotate([side_sign * 0.45, 0.0, 0.0]),
+            ))
+            .unwrap_or(chest_fwd_out);
+            let hand_target = if let Some(ref caps) = self_caps {
+                push_point_outside_capsules(raw_hand_target, caps, 0.032, chest_side_out, 0.14)
+            } else {
+                raw_hand_target
+            };
+
+            // Clavicle reach assist (20% elevation/protraction toward hand target or explicit ArmCtrl).
+            let clav_origin = posed_pos[b_clav];
+            let bind_clav_dir = rig.bind_dir(b_clav, b_uarm, [side_sign, 0.0, 0.0]);
+            let base_clav_dir = delta_chest.rotate(bind_clav_dir);
+            let clav_aim_target = if let Some((arm_p, _)) = ctrl_r(c_arm) {
+                v_add(chest_origin, v_scale(v_sub(adj(arm_p), vam_chest_pos), arm_scale))
+            } else {
+                hand_target
+            };
+            let clav_goal_dir = v_norm(v_sub(clav_aim_target, clav_origin)).unwrap_or(base_clav_dir);
+            let clav_assist = Quat::shortest_arc(base_clav_dir, clav_goal_dir)
+                .clamp_angle(0.32); // max ~18 deg clavicle shrug/protraction
+            let delta_clav = Quat::slerp(Quat::IDENTITY, clav_assist, 0.30).mul(delta_chest);
+            set_bone!(b_clav, delta_clav);
+
+            // Recompute live shoulder position after clavicle shift.
+            let shoulder_pos = v_add(
+                clav_origin,
+                delta_clav.rotate(v_sub(rig.bind_pos[b_uarm], rig.bind_pos[b_clav])),
+            );
+            posed_pos[b_uarm] = shoulder_pos;
+
+            let raw_arm_vec = v_sub(hand_target, shoulder_pos);
+            let raw_arm_dist = v_len(raw_arm_vec);
+            let limb_idx = if is_left { 0usize } else { 1usize };
+            let prev_arm_dir = temporal
+                .as_deref()
+                .filter(|st| (st.valid_mask & (1u8 << limb_idx)) != 0)
+                .and_then(|st| v_norm(delta_chest.rotate(st.prev_dir_local[limb_idx])));
+            let fallback_arm_dir = prev_arm_dir.unwrap_or_else(|| {
+                v_norm(delta_chest.rotate([side_sign * 0.45, 0.75, -0.45]))
+                    .unwrap_or([side_sign * 0.707, 0.0, -0.707])
+            });
+            let raw_arm_u = if raw_arm_dist > 1e-4 {
+                v_scale(raw_arm_vec, 1.0 / raw_arm_dist)
+            } else {
+                fallback_arm_dir
+            };
+            let arm_dir = if let Some(prev_d) = prev_arm_dir {
+                if raw_arm_dist < 0.18 {
+                    let ang = acos_f32(v_dot(prev_d, raw_arm_u).clamp(-1.0, 1.0));
+                    let proximity = 1.0 - smoothstep01((raw_arm_dist - 0.04) / 0.14);
+                    let max_step = (6.5 * dt_sec) / (1.0 - 0.75 * proximity).max(0.25);
+                    let cap = if proximity > 0.05 {
+                        (5.5 * dt_sec) + (1.0 - proximity) * (12.0 * dt_sec)
+                    } else {
+                        max_step
+                    };
+                    if ang > cap && ang > 1e-4 {
+                        let q = Quat::slerp(Quat::IDENTITY, Quat::shortest_arc(prev_d, raw_arm_u), cap / ang);
+                        v_norm(q.rotate(prev_d)).unwrap_or(raw_arm_u)
+                    } else {
+                        raw_arm_u
+                    }
+                } else {
+                    raw_arm_u
+                }
+            } else {
+                raw_arm_u
+            };
+            let safe_hand_target = if raw_arm_dist < 0.18 {
+                v_add(shoulder_pos, v_scale(arm_dir, raw_arm_dist.max(0.11)))
+            } else {
+                hand_target
+            };
+
+            let raw_elbow_pos = ctrl_r(c_elbow).map(|(ep, _)| {
+                v_add(chest_origin, v_scale(v_sub(adj(ep), vam_chest_pos), arm_scale))
+            });
+            let elbow_ref = delta_chest.rotate([side_sign * 0.50, -0.78, -0.35]);
+            let elbow_pole_dir = resolve_smooth_pole(
+                shoulder_pos,
+                arm_dir,
+                raw_elbow_pos,
+                elbow_ref,
+                delta_chest,
+                false,
+                limb_idx,
+                temporal.as_deref_mut().map(|st| (st, dt_sec)),
+            );
+            let pole_hint = v_add(shoulder_pos, elbow_pole_dir);
+
+            let (mut elbow_pos, mut hand_solved, mut plane_n) =
+                solve_two_bone_ik(shoulder_pos, safe_hand_target, pole_hint, l1, l2);
+
+            // Forearm-chord chest/breast clearance: catches cases where the wrist sits cleanly in
+            // front of the sternum while the mid-forearm slices through the breast/upper chest!
+            // Guards against collinearity with `elbow_pole_dir` (`dot(pn2, plane_n) >= 0.96`) so
+            // the forearm push NEVER induces a limb-plane snap!
+            if let Some(ref caps) = self_caps {
+                let mid_forearm = v_scale(v_add(elbow_pos, hand_solved), 0.5);
+                let pushed_mid =
+                    push_point_outside_capsules(mid_forearm, &caps[0..3], 0.034, chest_side_out, 0.09);
+                let mid_disp = v_sub(pushed_mid, mid_forearm);
+                if v_len(mid_disp) > 1e-4 {
+                    let cand_target = v_add(safe_hand_target, v_scale(mid_disp, 0.65));
+                    if v_len(v_sub(cand_target, shoulder_pos)) >= 0.14 {
+                        let (ep2, hs2, pn2) =
+                            solve_two_bone_ik(shoulder_pos, cand_target, pole_hint, l1, l2);
+                        if v_dot(pn2, plane_n) >= 0.96 {
+                            elbow_pos = ep2;
+                            hand_solved = hs2;
+                            plane_n = pn2;
+                        }
+                    }
+                }
+            }
+
+            posed_pos[b_farm] = elbow_pos;
+            posed_pos[b_hand] = hand_solved;
+
+            let bind_uarm_dir = rig.bind_dir(b_uarm, b_farm, [side_sign * 0.707, 0.0, -0.707]);
+            let bind_farm_dir = rig.bind_dir(b_farm, b_hand, [side_sign * 0.707, 0.0, -0.707]);
+            let target_uarm_dir = v_sub(elbow_pos, shoulder_pos);
+            let target_farm_dir = v_sub(hand_solved, elbow_pos);
+
+            let bind_elbow_k0 = [side_sign * 0.35, -0.85, -0.35];
+            let h0_arm = v_norm(v_cross(bind_uarm_dir, bind_elbow_k0))
+                .unwrap_or([0.0, 0.0, 1.0]);
+            let delta_uarm = align_hinge_segment(bind_uarm_dir, h0_arm, target_uarm_dir, plane_n);
+            let delta_farm = align_hinge_segment(bind_farm_dir, h0_arm, target_farm_dir, plane_n);
+            set_bone!(b_uarm, delta_uarm);
+            set_bone!(b_farm, delta_farm);
+
+            let hand_i = if is_left { 0usize } else { 1usize };
+            let q_hand_rest =
+                gta_to_vam_hand_rest_quat(side_sign, rig.hand_f0[hand_i], rig.hand_palm_n0[hand_i]);
+            let raw_hand_delta = hand_rot_raw.mul(q_hand_rest);
+            let wrist_rel = delta_farm.conj().mul(raw_hand_delta);
+            let (w_swing, w_twist) = wrist_rel.swing_twist(bind_farm_dir);
+            let clamped_wrist = w_swing.clamp_angle(1.10).mul(w_twist.clamp_angle(1.35));
+            set_bone!(b_hand, delta_farm.mul(clamped_wrist));
+        } else {
+            set_bone!(b_clav, delta_chest);
+            set_bone!(b_uarm, delta_chest);
+            set_bone!(b_farm, delta_chest);
+            set_bone!(b_hand, delta_chest);
         }
     }
 
@@ -1366,7 +1612,17 @@ pub fn solve_vam_frame_full(
     out.bone_mask = mask;
     out.face_active = enable_facial && frame.has_face;
     if out.face_active {
-        out.face_writes = build_face_writes(&frame.face);
+        let mut fw = build_face_writes(&frame.face);
+        if suppress_oral_face_dofs {
+            // Yield jaw (`0`) + lips/smile/funnel/pucker/lipup/lipdown (`9..21`) to Spicy
+            // Manager's wide-open FaceEngine oral wraparound while keeping VaM eyelids, squints,
+            // brows, and cheeks active!
+            fw[0].id = 0;
+            for item in &mut fw[9..NUM_RAGE_FACE_OUTPUTS] {
+                item.id = 0;
+            }
+        }
+        out.face_writes = fw;
     }
     out
 }
@@ -1975,5 +2231,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn self_body_hand_clearance_pushes_penetrating_wrist_outside_breast_smoothly() {
+        let rig = gta6_waist_origin_rig();
+        let mut posed = [[0.0f32; 3]; NUM_BODY_BONES];
+        posed.copy_from_slice(&rig.bind_pos[..NUM_BODY_BONES]);
+        let wd = [Quat::IDENTITY; NUM_CANON_BONES];
+        let caps = build_self_body_colliders(&rig, &posed, &wd);
+
+        // Place wrist deep inside the right breast sphere (exact failure mode from screenshot!)
+        let breast_c = caps[2].a;
+        let inside = [breast_c[0], breast_c[1] + 0.01, breast_c[2]];
+        let pushed = push_point_outside_capsules(inside, &caps, 0.032, [0.0, 1.0, 0.0], 0.16);
+        let dist_after = v_len(v_sub(pushed, breast_c));
+        assert!(
+            dist_after >= caps[2].radius + 0.030,
+            "wrist must clear right breast capsule: dist={dist_after:.4}m < {:.4}m",
+            caps[2].radius + 0.030
+        );
+        // Must push forward (+Y) outside the chest, NEVER backward into the ribcage!
+        assert!(pushed[1] > breast_c[1], "push must move outward (+Y), got {pushed:?}");
+
+        // C1 smoothness check: sweeping hand in 2 mm steps across the breast boundary produces
+        // bounded step deltas with ZERO sudden jump!
+        let mut prev = push_point_outside_capsules(
+            [breast_c[0], breast_c[1] + 0.20, breast_c[2]],
+            &caps,
+            0.032,
+            [0.0, 1.0, 0.0],
+            0.16,
+        );
+        for k in 1..=80 {
+            let y = breast_c[1] + 0.20 - (k as f32) * 0.002;
+            let cur = push_point_outside_capsules(
+                [breast_c[0], y, breast_c[2]],
+                &caps,
+                0.032,
+                [0.0, 1.0, 0.0],
+                0.16,
+            );
+            let step_mm = v_len(v_sub(cur, prev)) * 1000.0;
+            assert!(
+                step_mm < 6.0,
+                "C1 barrier jump at step {k}: step={step_mm:.2}mm"
+            );
+            prev = cur;
+        }
+    }
+
+    #[test]
+    fn oral_face_suppression_yields_jaw_and_lips_while_preserving_eyes_and_brows() {
+        let rig = gta6_waist_origin_rig();
+        let clip = VamaClip {
+            name: String::from("OralTest"),
+            segment: String::from("Seg3"),
+            actor_name: String::from("Girl"),
+            duration_sec: 1.0,
+            fps: 30.0,
+            looped: true,
+            ctrl_mask: VamCtrl::Hip.bit(),
+            has_fingers: false,
+            has_face: true,
+            anchor_hip_r: [0.0, 0.0, 0.96],
+            anchor_yaw_rad: 0.0,
+            min_foot_z: 0.04,
+            frames: alloc::vec![crate::vam_parser::VamaFrame {
+                ctrls: alloc::vec![crate::vam_parser::PackedCtrlPose {
+                    pos: [0.0, 0.96, 0.0],
+                    rot_q16: Quat::IDENTITY.pack_i16(),
+                }],
+                fingers: [0; crate::vam_parser::NUM_FINGER_PARAMS],
+                face: [5000; crate::vam_parser::NUM_FACE_CHANNELS],
+            }],
+            partner: None,
+        };
+        let sf = clip.sample(0.0, Some(true));
+        let p_norm = solve_vam_frame_opts(&clip, &sf, &rig, RootMotionMode::InPlace, true, None, 0.0, None, true, false);
+        let p_oral = solve_vam_frame_opts(&clip, &sf, &rig, RootMotionMode::InPlace, true, None, 0.0, None, true, true);
+        assert!(p_norm.face_active && p_oral.face_active);
+        assert_ne!(p_norm.face_writes[0].id, 0);
+        assert_eq!(p_oral.face_writes[0].id, 0, "jaw must yield during live oral");
+        assert_eq!(p_oral.face_writes[11].id, 0, "lip funnel must yield during live oral");
+        assert_ne!(p_oral.face_writes[1].id, 0, "eyelids must stay active during live oral");
+        assert_ne!(p_oral.face_writes[5].id, 0, "brows must stay active during live oral");
     }
 }

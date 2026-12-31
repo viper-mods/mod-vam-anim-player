@@ -273,6 +273,16 @@
       </div>
       <div class="toggle-row">
         <div class="toggle-copy">
+          <strong>Body Hand Clearance</strong>
+          <span>Automatically keeps wrists &amp; forearms clear of chest/breasts, hips, thighs, and head for curvier VaM/CBBE bodies.</span>
+        </div>
+        <label class="switch">
+          <input id="default_hand_clearance" type="checkbox" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
           <strong>Cancel on Player Movement</strong>
           <span>Smoothly blend out when you press WASD, move the left stick, jump, or enter a vehicle.</span>
         </div>
@@ -307,6 +317,7 @@ const DEFAULTS = {
   blend_ms: "250",
   default_loop: true,
   default_facial: true,
+  default_hand_clearance: true,
   default_cancel_on_move: true,
 };
 
@@ -326,6 +337,7 @@ function applyForm(mod) {
   document.getElementById("blend_ms").value = String(m.blend_ms ?? DEFAULTS.blend_ms);
   document.getElementById("default_loop").checked = m.default_loop !== undefined ? Boolean(m.default_loop) : DEFAULTS.default_loop;
   document.getElementById("default_facial").checked = m.default_facial !== undefined ? Boolean(m.default_facial) : DEFAULTS.default_facial;
+  document.getElementById("default_hand_clearance").checked = m.default_hand_clearance !== undefined ? Boolean(m.default_hand_clearance) : DEFAULTS.default_hand_clearance;
   document.getElementById("default_cancel_on_move").checked = m.default_cancel_on_move !== undefined ? Boolean(m.default_cancel_on_move) : DEFAULTS.default_cancel_on_move;
 }
 
@@ -345,6 +357,7 @@ function collectMod() {
     blend_ms: blend,
     default_loop: document.getElementById("default_loop").checked,
     default_facial: document.getElementById("default_facial").checked,
+    default_hand_clearance: document.getElementById("default_hand_clearance").checked,
     default_cancel_on_move: document.getElementById("default_cancel_on_move").checked,
   };
 }
