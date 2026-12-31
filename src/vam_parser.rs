@@ -1633,6 +1633,56 @@ fn rd_u32_le(b: &[u8], off: usize) -> Option<u32> {
     ]))
 }
 
+fn rd_u64_le(b: &[u8], off: usize) -> Option<u64> {
+    Some(u64::from_le_bytes([
+        *b.get(off)?,
+        *b.get(off + 1)?,
+        *b.get(off + 2)?,
+        *b.get(off + 3)?,
+        *b.get(off + 4)?,
+        *b.get(off + 5)?,
+        *b.get(off + 6)?,
+        *b.get(off + 7)?,
+    ]))
+}
+
+/// Parses ZIP64 Extra Field (`tag == 0x0001`, PKWARE APPNOTE 4.5.3) inside a Central Directory
+/// entry's extra bytes, replacing `0xFFFF_FFFF` 32-bit sentinels in strict spec order:
+/// `(uncomp_size, comp_size, local_header_off)`.
+fn apply_zip64_extra(
+    extra: &[u8],
+    uncomp_size: &mut u64,
+    comp_size: &mut u64,
+    local_off: &mut u64,
+) {
+    let mut p = 0usize;
+    while p + 4 <= extra.len() {
+        let tag = u16::from_le_bytes([extra[p], extra[p + 1]]);
+        let sz = u16::from_le_bytes([extra[p + 2], extra[p + 3]]) as usize;
+        p += 4;
+        if p + sz > extra.len() {
+            break;
+        }
+        if tag == 0x0001 {
+            let mut ep = p;
+            let end = p + sz;
+            if *uncomp_size == 0xFFFF_FFFF && ep + 8 <= end {
+                *uncomp_size = rd_u64_le(extra, ep).unwrap_or(*uncomp_size);
+                ep += 8;
+            }
+            if *comp_size == 0xFFFF_FFFF && ep + 8 <= end {
+                *comp_size = rd_u64_le(extra, ep).unwrap_or(*comp_size);
+                ep += 8;
+            }
+            if *local_off == 0xFFFF_FFFF && ep + 8 <= end {
+                *local_off = rd_u64_le(extra, ep).unwrap_or(*local_off);
+            }
+            return;
+        }
+        p += sz;
+    }
+}
+
 fn list_zip_entries(zip: &[u8]) -> Result<Vec<ZipEntry<'_>>, String> {
     if zip.len() < 22 {
         return Err(String::from("ZIP too small"));
@@ -1643,8 +1693,13 @@ fn list_zip_entries(zip: &[u8]) -> Result<Vec<ZipEntry<'_>>, String> {
     let mut pos = zip.len() - 22;
     loop {
         if rd_u32_le(zip, pos) == Some(0x0605_4B50) {
-            eocd = Some(pos);
-            break;
+            // Verify comment length matches EOF so an embedded PK\x05\x06 inside compressed data
+            // cannot fool EOCD detection.
+            let cmt_len = rd_u16_le(zip, pos + 20).unwrap_or(u16::MAX) as usize;
+            if pos + 22 + cmt_len == zip.len() {
+                eocd = Some(pos);
+                break;
+            }
         }
         if pos <= search_start {
             break;
@@ -1652,42 +1707,85 @@ fn list_zip_entries(zip: &[u8]) -> Result<Vec<ZipEntry<'_>>, String> {
         pos -= 1;
     }
     let eocd = eocd.ok_or_else(|| String::from("ZIP EOCD not found"))?;
-    let total_entries = rd_u16_le(zip, eocd + 10).ok_or_else(|| String::from("bad EOCD"))? as usize;
-    let cd_size = rd_u32_le(zip, eocd + 12).ok_or_else(|| String::from("bad EOCD"))? as usize;
-    let cd_off = rd_u32_le(zip, eocd + 16).ok_or_else(|| String::from("bad EOCD"))? as usize;
-    let cd_end = cd_off.checked_add(cd_size).ok_or_else(|| String::from("CD overflow"))?;
+    let mut total_entries = rd_u16_le(zip, eocd + 10).ok_or_else(|| String::from("bad EOCD"))? as u64;
+    let mut cd_size = rd_u32_le(zip, eocd + 12).ok_or_else(|| String::from("bad EOCD"))? as u64;
+    let mut cd_off = rd_u32_le(zip, eocd + 16).ok_or_else(|| String::from("bad EOCD"))? as u64;
+
+    // Resolve ZIP64 EOCD Locator (`PK\x06\x07`) + ZIP64 EOCD (`PK\x06\x06`) if any sentinel is set.
+    if (total_entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_off == 0xFFFF_FFFF) && eocd >= 20 {
+        let loc = eocd - 20;
+        if rd_u32_le(zip, loc) == Some(0x0706_4B50) {
+            let z64_off = rd_u64_le(zip, loc + 8).unwrap_or(u64::MAX) as usize;
+            if z64_off + 56 <= zip.len() && rd_u32_le(zip, z64_off) == Some(0x0606_4B50) {
+                if total_entries == 0xFFFF {
+                    total_entries = rd_u64_le(zip, z64_off + 32).unwrap_or(total_entries);
+                }
+                if cd_size == 0xFFFF_FFFF {
+                    cd_size = rd_u64_le(zip, z64_off + 40).unwrap_or(cd_size);
+                }
+                if cd_off == 0xFFFF_FFFF {
+                    cd_off = rd_u64_le(zip, z64_off + 48).unwrap_or(cd_off);
+                }
+            }
+        }
+    }
+
+    let cd_off_usize = usize::try_from(cd_off).map_err(|_| String::from("CD offset overflow"))?;
+    let cd_size_usize = usize::try_from(cd_size).map_err(|_| String::from("CD size overflow"))?;
+    let cd_end = cd_off_usize
+        .checked_add(cd_size_usize)
+        .ok_or_else(|| String::from("CD overflow"))?;
     if cd_end > zip.len() {
         return Err(String::from("ZIP central directory out of bounds"));
     }
 
-    let mut entries = Vec::with_capacity(total_entries.min(1024));
-    let mut p = cd_off;
+    let mut entries = Vec::with_capacity((total_entries as usize).min(2048));
+    let mut p = cd_off_usize;
     for _ in 0..total_entries {
         if p + 46 > cd_end || rd_u32_le(zip, p) != Some(0x0201_4B50) {
             break;
         }
         let method = rd_u16_le(zip, p + 10).unwrap_or(0);
-        let comp_size = rd_u32_le(zip, p + 20).unwrap_or(0) as usize;
-        let uncomp_size = rd_u32_le(zip, p + 24).unwrap_or(0) as usize;
+        let mut comp_size = rd_u32_le(zip, p + 20).unwrap_or(0) as u64;
+        let mut uncomp_size = rd_u32_le(zip, p + 24).unwrap_or(0) as u64;
         let name_len = rd_u16_le(zip, p + 28).unwrap_or(0) as usize;
         let extra_len = rd_u16_le(zip, p + 30).unwrap_or(0) as usize;
         let comment_len = rd_u16_le(zip, p + 32).unwrap_or(0) as usize;
-        let local_off = rd_u32_le(zip, p + 42).unwrap_or(0) as usize;
+        let mut local_off = rd_u32_le(zip, p + 42).unwrap_or(0) as u64;
+
         let name_start = p + 46;
         let name_end = name_start + name_len;
-        if name_end > cd_end {
+        let extra_end = name_end + extra_len;
+        if extra_end > cd_end {
             break;
         }
-        if let Ok(name) = core::str::from_utf8(&zip[name_start..name_end]) {
+
+        // SharpZipLib (VaM's built-in .var creator) writes 0xFFFFFFFF in CD size fields with
+        // real 64-bit sizes in the 0x0001 ZIP64 extra field!
+        if uncomp_size == 0xFFFF_FFFF || comp_size == 0xFFFF_FFFF || local_off == 0xFFFF_FFFF {
+            apply_zip64_extra(
+                &zip[name_end..extra_end],
+                &mut uncomp_size,
+                &mut comp_size,
+                &mut local_off,
+            );
+        }
+
+        if let (Ok(name), Ok(csz), Ok(usz), Ok(loff)) = (
+            core::str::from_utf8(&zip[name_start..name_end]),
+            usize::try_from(comp_size),
+            usize::try_from(uncomp_size),
+            usize::try_from(local_off),
+        ) {
             entries.push(ZipEntry {
                 name,
                 method,
-                comp_size,
-                uncomp_size,
-                local_header_off: local_off,
+                comp_size: csz,
+                uncomp_size: usz,
+                local_header_off: loff,
             });
         }
-        p = name_end + extra_len + comment_len;
+        p = extra_end + comment_len;
     }
     Ok(entries)
 }
@@ -1699,13 +1797,28 @@ fn extract_zip_entry(zip: &[u8], e: &ZipEntry<'_>, max_bytes: usize) -> Result<V
     }
     let name_len = rd_u16_le(zip, lh + 26).unwrap_or(0) as usize;
     let extra_len = rd_u16_le(zip, lh + 28).unwrap_or(0) as usize;
-    let data_start = lh + 30 + name_len + extra_len;
-    let data_end = data_start.checked_add(e.comp_size).ok_or_else(|| String::from("ZIP data overflow"))?;
+    let data_start = lh
+        .checked_add(30)
+        .and_then(|v| v.checked_add(name_len))
+        .and_then(|v| v.checked_add(extra_len))
+        .ok_or_else(|| String::from("ZIP header overflow"))?;
+    let data_end = data_start
+        .checked_add(e.comp_size)
+        .ok_or_else(|| String::from("ZIP data overflow"))?;
     if data_end > zip.len() {
-        return Err(String::from("ZIP entry truncated"));
+        return Err(format!(
+            "ZIP entry '{}' truncated (off={lh:#x} start={data_start:#x} comp={} > zip_len={})",
+            e.name,
+            e.comp_size,
+            zip.len()
+        ));
     }
     if e.uncomp_size > max_bytes {
-        return Err(format!("ZIP entry {} exceeds {} MiB limit", e.name, max_bytes / (1024 * 1024)));
+        return Err(format!(
+            "ZIP entry {} exceeds {} MiB limit",
+            e.name,
+            max_bytes / (1024 * 1024)
+        ));
     }
     let raw = &zip[data_start..data_end];
     match e.method {
@@ -1930,6 +2043,119 @@ mod tests {
         assert_eq!(arch.scene_title, "TestCreator - DemoDance");
         assert_eq!(arch.clips.len(), 1);
         assert_eq!(arch.clips[0].name, "Spin");
+    }
+
+    #[test]
+    fn parse_zip64_and_bit3_data_descriptor_var() {
+        // Test BOTH SharpZipLib ZIP64 (`0xFFFF_FFFF` sentinels + 20-byte `0x0001` extra field,
+        // matching real VaM `.var` archives) AND Bit-3 data descriptors (LFH comp/uncomp = 0,
+        // authoritative sizes in Central Directory) with DEFLATE compression (method 8)!
+        let meta = br#"{"creatorName":"CuddleMocap","packageName":"Zip64Dance"}"#;
+        let scene = br#"{"Animation":{"Clips":[{"AnimationName":"SpinZ64","AnimationLength":"0.5","Loop":"1","Controllers":[{"Controller":"hipControl","X":["D000000000000000003"],"Y":["D000000006666863F03"],"Z":["D000000000000000003"],"RotX":["D000000000000000003"],"RotY":["D000000000000000003"],"RotZ":["D000000000000000003"],"RotW":["D000000000000803F03"]},{"Controller":"chestControl","X":["D000000000000000003"],"Y":["D000000000AD7A33F03"],"Z":["D000000000000000003"],"RotX":["D000000000000000003"],"RotY":["D000000000000000003"],"RotZ":["D000000000000000003"],"RotW":["D000000000000803F03"]},{"Controller":"headControl","X":["D000000000000000003"],"Y":["D000000006666CE3F03"],"Z":["D000000000000000003"],"RotX":["D000000000000000003"],"RotY":["D000000000000000003"],"RotZ":["D000000000000000003"],"RotW":["D000000000000803F03"]}]}]}}"#;
+
+        let meta_comp = miniz_oxide::deflate::compress_to_vec(meta, 6);
+        let scene_comp = miniz_oxide::deflate::compress_to_vec(scene, 6);
+
+        let mut zip = Vec::new();
+        let mut cd = Vec::new();
+
+        // Entry 0: meta.json with Bit-3 data descriptor (LFH flags=0x0008, LFH sizes=0, real sizes in CD)
+        let off0 = zip.len() as u32;
+        let name0 = b"meta.json";
+        zip.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0x0008u16.to_le_bytes()); // Bit 3 data descriptor
+        zip.extend_from_slice(&8u16.to_le_bytes()); // DEFLATE
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes()); // LFH comp_size = 0!
+        zip.extend_from_slice(&0u32.to_le_bytes()); // LFH uncomp_size = 0!
+        zip.extend_from_slice(&(name0.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name0);
+        zip.extend_from_slice(&meta_comp);
+        // 16-byte data descriptor after compressed payload
+        zip.extend_from_slice(&0x0807_4B50u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&(meta_comp.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+
+        cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0x0008u16.to_le_bytes());
+        cd.extend_from_slice(&8u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&(meta_comp.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(name0.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&off0.to_le_bytes());
+        cd.extend_from_slice(name0);
+
+        // Entry 1: Saves/scene/t.json with SharpZipLib ZIP64 (0xFFFFFFFF sentinels + 20B tag 0x0001 extra)
+        let off1 = zip.len() as u32;
+        let name1 = b"Saves/scene/t.json";
+        let mut z64_extra = Vec::new();
+        z64_extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        z64_extra.extend_from_slice(&16u16.to_le_bytes());
+        z64_extra.extend_from_slice(&(scene.len() as u64).to_le_bytes());
+        z64_extra.extend_from_slice(&(scene_comp.len() as u64).to_le_bytes());
+
+        zip.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        zip.extend_from_slice(&45u16.to_le_bytes());
+        zip.extend_from_slice(&0x0800u16.to_le_bytes());
+        zip.extend_from_slice(&8u16.to_le_bytes()); // DEFLATE
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // ZIP64 sentinel
+        zip.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // ZIP64 sentinel
+        zip.extend_from_slice(&(name1.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&(z64_extra.len() as u16).to_le_bytes());
+        zip.extend_from_slice(name1);
+        zip.extend_from_slice(&z64_extra);
+        zip.extend_from_slice(&scene_comp);
+
+        cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        cd.extend_from_slice(&45u16.to_le_bytes());
+        cd.extend_from_slice(&45u16.to_le_bytes());
+        cd.extend_from_slice(&0x0800u16.to_le_bytes());
+        cd.extend_from_slice(&8u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // ZIP64 sentinel!
+        cd.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // ZIP64 sentinel!
+        cd.extend_from_slice(&(name1.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&(z64_extra.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&off1.to_le_bytes());
+        cd.extend_from_slice(name1);
+        cd.extend_from_slice(&z64_extra);
+
+        let cd_off = zip.len() as u32;
+        let cd_len = cd.len() as u32;
+        zip.extend_from_slice(&cd);
+        zip.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&2u16.to_le_bytes());
+        zip.extend_from_slice(&2u16.to_le_bytes());
+        zip.extend_from_slice(&cd_len.to_le_bytes());
+        zip.extend_from_slice(&cd_off.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+
+        let arch = parse_vam_var_bytes(&zip, "fallback", zip.len() as u64, 1)
+            .expect("ZIP64 + Bit-3 .var must parse cleanly");
+        assert_eq!(arch.scene_title, "CuddleMocap - Zip64Dance");
+        assert_eq!(arch.clips.len(), 1);
+        assert_eq!(arch.clips[0].name, "SpinZ64");
     }
 
     #[test]

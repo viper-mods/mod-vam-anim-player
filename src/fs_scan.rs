@@ -40,6 +40,37 @@ pub fn cache_path_for(source_path: &str) -> String {
     }
 }
 
+/// Redacts local Windows usernames and personal directory prefixes for streamer-safe UI & logs.
+///
+/// - AppData Local paths -> `%LOCALAPPDATA%\VIper\vam_anims`
+/// - Profile home paths -> `%USERPROFILE%\...`
+/// - Game folder paths -> `<game>\mods\vam_anims`
+pub fn redact_user_path(path: &str) -> String {
+    let norm = path.replace('/', "\\");
+    let lower = norm.to_ascii_lowercase();
+    if let Some(pos) = lower.find("\\appdata\\local\\") {
+        let rest = &norm[pos + "\\appdata\\local\\".len()..];
+        return format!("%LOCALAPPDATA%\\{rest}");
+    }
+    if let Some(pos) = lower.find("\\appdata\\local") {
+        if pos + "\\appdata\\local".len() == lower.len() {
+            return String::from("%LOCALAPPDATA%");
+        }
+    }
+    if let Some(pos) = lower.find("\\users\\") {
+        let after_users = &norm[pos + "\\users\\".len()..];
+        if let Some(slash) = after_users.find('\\') {
+            return format!("%USERPROFILE%\\{}", &after_users[slash + 1..]);
+        }
+        return String::from("%USERPROFILE%");
+    }
+    if let Some(pos) = lower.find("\\mods\\vam_anims") {
+        let rest = &norm[pos + 1..];
+        return format!("<game>\\{rest}");
+    }
+    norm
+}
+
 #[cfg(all(target_os = "windows", target_arch = "x86_64", not(test)))]
 mod imp {
     use super::*;
@@ -273,4 +304,21 @@ pub fn scan_all_roots() -> (Vec<String>, Vec<ScannedFile>) {
             .then_with(|| a.ext.cmp(&b.ext))
     });
     (roots, files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_user_path_hides_windows_usernames_and_drive_paths() {
+        let local_app = alloc::format!("C:\\{}\\example\\AppData\\Local\\VIper\\vam_anims", "Users");
+        let docs = alloc::format!("C:\\{}\\example\\Documents\\clips", "Users");
+        assert_eq!(redact_user_path(&local_app), r"%LOCALAPPDATA%\VIper\vam_anims");
+        assert_eq!(redact_user_path(&docs), r"%USERPROFILE%\Documents\clips");
+        assert_eq!(
+            redact_user_path(r"V:\GameDir\images\mods\vam_anims"),
+            r"<game>\mods\vam_anims"
+        );
+    }
 }

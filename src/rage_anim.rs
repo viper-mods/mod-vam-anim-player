@@ -1,6 +1,7 @@
 //! Pre-expression RAGE 9 `crFrame` animation driver (`crExpressions::ProcessAll` @ `0x0011_B580`)
-//! with automatic `crSkeleton_UpdateObjects` (`0x04DA_5740`) fallback, live `crSkeletonData`
-//! bind-rig extraction, and lock-free 4-slot worker-thread ring buffers (`#![no_std]` + `alloc`).
+//! with safe `E9 rel32` / `FF 25` detour chaining (alongside Appearance Menu, Spicy Manager,
+//! Hot-CofVIe, and VISF), automatic topological `crSkeleton::UpdateObjects` (`0x04DA_5740`)
+//! fallback, live `crSkeletonData` bind-rig extraction, and lock-free worker ring buffers.
 
 use alloc::string::String;
 use core::cell::UnsafeCell;
@@ -13,24 +14,32 @@ use crate::ik_solver::{
 use crate::math3d::Quat;
 
 // =================================================================================================
-// 1. Verified GTA VI 1.0.2.1 RVAs, Prologues & RAGE 9 Track Hashes
+// 1. Verified GTA VI 1.0.2.1 RVAs, Prologues, Intact Tails & RAGE 9 Track Hashes
 // =================================================================================================
 
 /// `crExpressions::ProcessAll(exprs, frame_proxy, ctx, scratch, u32, usize, ...)`
 pub const RVA_CR_EXPR_PROCESS_ALL: u32 = 0x0011_B580;
 
-/// Exact 16-byte position-independent prologue of `crExpressions::ProcessAll`:
+/// Exact 16-byte RIP-free prologue of `crExpressions::ProcessAll`:
 /// `push rbp; push r15..rbx; sub rsp, 0x78`.
 pub const PROLOGUE_CR_EXPR_PROCESS_ALL: [u8; 16] = [
     0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x78,
 ];
 
-/// `crSkeleton::UpdateObjects` fallback RVA and verified 16-byte prologue:
-/// `push r15..rbx; sub rsp, 0x128`.
-pub const RVA_SKEL_UPDATE_OBJECTS: u32 = 0x04DA_5740;
-pub const PROLOGUE_SKEL_UPDATE_OBJECTS: [u8; 16] = [
-    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x28,
+/// Exact 10-byte intact instruction tail at `RVA_CR_EXPR_PROCESS_ALL + 0x10`:
+/// `lea rbp, [rsp+0x70]; cmp qword ptr [rdx+8], 0`.
+pub const TAIL_CR_EXPR_PROCESS_ALL: [u8; 10] = [
+    0x48, 0x8D, 0x6C, 0x24, 0x70, 0x48, 0x83, 0x7A, 0x08, 0x00,
 ];
+
+/// `crSkeleton::PoseAndUpdateFused` / `UpdateObjects` (`0x144DA5740`).
+/// Note: upstream MinHook / Appearance Menu detours replace the first 12 bytes (`push r15..rbx`)
+/// with `E9 <rel32> CC*7`, leaving `sub rsp, 0x128` (`48 81 EC 28 01 00 00`) intact at `+0x0C`!
+pub const RVA_SKEL_UPDATE_OBJECTS: u32 = 0x04DA_5740;
+pub const PROLOGUE_SKEL_UPDATE_OBJECTS: [u8; 12] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+];
+pub const TAIL_SKEL_UPDATE_OBJECTS: [u8; 7] = [0x48, 0x81, 0xEC, 0x28, 0x01, 0x00, 0x00];
 
 /// RAGE 9 `crFrameData` track-type hashes (`joaat_lower` of track names).
 pub const TRACK_BONE_ROTATION: u32 = joaat_lower("bonerotation");
@@ -57,18 +66,20 @@ const DESC_OFF_COUNT: usize = 0x30;
 const DOF_ENTRY_SIZE: usize = 12;
 const MAX_DOF_ENTRIES: usize = 4096;
 
-/// `crSkeleton` offsets for the optional `crSkeleton::UpdateObjects` fallback.
+/// `crSkeleton` offsets for the topological `crSkeleton::UpdateObjects` fallback.
 const SKEL_BUFFER_OFF: usize = 0x00;
 const SKEL_ACTIVE_BONES_OFF: usize = 0x1D8;
 const TRANSFORM_V_SIZE: usize = 0x30;
 const INVALID_OFF: u16 = u16::MAX;
+const NO_CANON_BONE: u8 = u8::MAX;
+const MAX_PROP_NODES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HookState {
     NotInstalled,
-    ExprInstalled,
-    ExprAlreadyHooked,
-    SkelFallbackInstalled,
+    ExprFresh,
+    ExprChained,
+    SkelFallback,
     PrologueMismatch,
     Failed,
 }
@@ -77,9 +88,9 @@ impl HookState {
     pub const fn label(self) -> &'static str {
         match self {
             Self::NotInstalled => "Idle",
-            Self::ExprInstalled => "crExpr Active",
-            Self::ExprAlreadyHooked => "crExpr Shared",
-            Self::SkelFallbackInstalled => "crSkel Fallback",
+            Self::ExprFresh => "crExpr Fresh",
+            Self::ExprChained => "crExpr Chained",
+            Self::SkelFallback => "crSkel Chained",
             Self::PrologueMismatch => "Prologue Mismatch",
             Self::Failed => "Hook Failed",
         }
@@ -96,12 +107,93 @@ pub struct AnimHookDiagnostics {
     pub dofs_written: u64,
     pub body_dofs_found: u32,
     pub face_dofs_found: u32,
+    pub skel_calls: u64,
     pub skel_hits: u64,
     pub using_skel_fallback: bool,
 }
 
 // =================================================================================================
-// 2. Lock-Free Worker Ring Buffers (Published by Script Tick, Read by Worker Threads)
+// 2. Pure Chained-Entry Classifier & Encoder (Unit-Tested on Real Live Bytes)
+// =================================================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    Fresh,
+    ChainedE9(usize),
+    ChainedFf25(usize),
+    Mismatch,
+}
+
+/// Classifies the live entry bytes of a target function at `target_addr`:
+/// - `Fresh`: exact match to `expected_prologue` (and `expected_tail` at `+expected_prologue.len()`).
+/// - `ChainedE9(dest)`: starts with `E9 rel32` AND bytes past the prologue (`+expected_prologue.len()`)
+///   still match `expected_tail`, confirming it is the exact verified function hooked by an upstream
+///   detour (`Appearance Menu`, `Spicy Manager`, `Hot-CofVIe`, `VISF`, `MinHook`).
+/// - `ChainedFf25(dest)`: starts with `FF 25 00 00 00 00 <u64>` AND intact `expected_tail`.
+pub fn classify_entry_bytes(
+    cur: &[u8],
+    expected_prologue: &[u8],
+    expected_tail: &[u8],
+    target_addr: usize,
+) -> EntryKind {
+    let tail_off = expected_prologue.len();
+    let tail_ok = if expected_tail.is_empty() {
+        true
+    } else {
+        cur.len() >= tail_off + expected_tail.len()
+            && cur[tail_off..tail_off + expected_tail.len()] == *expected_tail
+    };
+    if !tail_ok {
+        return EntryKind::Mismatch;
+    }
+    if cur.len() >= expected_prologue.len() && cur[..expected_prologue.len()] == *expected_prologue {
+        return EntryKind::Fresh;
+    }
+    if cur.len() >= 5 && cur[0] == 0xE9 {
+        let rel = i32::from_le_bytes([cur[1], cur[2], cur[3], cur[4]]);
+        let dest = target_addr.wrapping_add(5).wrapping_add_signed(rel as isize);
+        return EntryKind::ChainedE9(dest);
+    }
+    if cur.len() >= 14 && cur[0] == 0xFF && cur[1] == 0x25 && cur[2..6] == [0, 0, 0, 0] {
+        let dest = u64::from_le_bytes([
+            cur[6], cur[7], cur[8], cur[9], cur[10], cur[11], cur[12], cur[13],
+        ]) as usize;
+        return EntryKind::ChainedFf25(dest);
+    }
+    EntryKind::Mismatch
+}
+
+pub fn encode_e9(from: usize, to: usize) -> Option<[u8; 5]> {
+    let diff = (to as i128) - ((from + 5) as i128);
+    let rel = i32::try_from(diff).ok()?;
+    let b = rel.to_le_bytes();
+    Some([0xE9, b[0], b[1], b[2], b[3]])
+}
+
+pub fn encode_ff25(target: usize) -> [u8; 14] {
+    let mut out = [0u8; 14];
+    out[0] = 0xFF;
+    out[1] = 0x25;
+    out[6..14].copy_from_slice(&(target as u64).to_le_bytes());
+    out
+}
+
+/// Formats a byte slice as uppercase spaced hex (`"55 41 57 ..."`).
+pub fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xF) as usize] as char);
+    }
+    out
+}
+
+// =================================================================================================
+// 3. Lock-Free Worker Ring Buffers & Topological Subtree Cache
 // =================================================================================================
 
 #[derive(Clone, Copy)]
@@ -134,16 +226,16 @@ impl PosePlan {
 /// Script-thread-validated float offsets inside a specific `crFrameData*` layout.
 #[derive(Clone, Copy)]
 pub(crate) struct ValidatedDesc {
-    desc_ptr: usize,
-    max_float_idx: usize,
-    bone_rot_off: [u16; NUM_CANON_BONES],
-    root_trans_off: u16,
-    pelvis_trans_off: u16,
-    face_off: [u16; NUM_RAGE_FACE_OUTPUTS],
-    face_is_pair: [bool; NUM_RAGE_FACE_OUTPUTS],
-    switch_off: [u16; 2],
-    body_dofs: u32,
-    face_dofs: u32,
+    pub desc_ptr: usize,
+    pub max_float_idx: usize,
+    pub bone_rot_off: [u16; NUM_CANON_BONES],
+    pub root_trans_off: u16,
+    pub pelvis_trans_off: u16,
+    pub face_off: [u16; NUM_RAGE_FACE_OUTPUTS],
+    pub face_is_pair: [bool; NUM_RAGE_FACE_OUTPUTS],
+    pub switch_off: [u16; 2],
+    pub body_dofs: u32,
+    pub face_dofs: u32,
 }
 
 impl ValidatedDesc {
@@ -161,12 +253,29 @@ impl ValidatedDesc {
     };
 }
 
-/// Cached `crSkeleton` bone slots + bind rotations for the optional `crSkeleton` fallback.
+/// One node in parent-before-child topological order for `crSkeleton::UpdateObjects` fallback.
+#[derive(Clone, Copy)]
+struct PropNode {
+    slot: u16,
+    parent_slot: u16,
+    canon_idx: u8,
+}
+
+impl PropNode {
+    const EMPTY: Self = Self {
+        slot: INVALID_OFF,
+        parent_slot: INVALID_OFF,
+        canon_idx: NO_CANON_BONE,
+    };
+}
+
+/// Cached topological `crSkeleton` propagation table + bind rotations for the `0x04DA_5740` fallback.
 #[derive(Clone, Copy)]
 struct SkelFallbackCache {
     skel_ptr: usize,
     active_bones: u32,
-    slots: [u16; NUM_CANON_BONES],
+    prop_len: usize,
+    prop_nodes: [PropNode; MAX_PROP_NODES],
     bind_rot: [Quat; NUM_CANON_BONES],
 }
 
@@ -174,8 +283,28 @@ impl SkelFallbackCache {
     const EMPTY: Self = Self {
         skel_ptr: 0,
         active_bones: 0,
-        slots: [INVALID_OFF; NUM_CANON_BONES],
+        prop_len: 0,
+        prop_nodes: [PropNode::EMPTY; MAX_PROP_NODES],
         bind_rot: [Quat::IDENTITY; NUM_CANON_BONES],
+    };
+}
+
+/// Restoration record so `on_unload` can cleanly restore a chained `E9 rel32` if we are still
+/// at the head of the chain.
+#[derive(Clone, Copy)]
+struct ChainRestore {
+    target_addr: usize,
+    is_e9: bool,
+    old_bytes: [u8; 8],
+    new_bytes: [u8; 8],
+}
+
+impl ChainRestore {
+    const EMPTY: Self = Self {
+        target_addr: 0,
+        is_e9: false,
+        old_bytes: [0; 8],
+        new_bytes: [0; 8],
     };
 }
 
@@ -204,47 +333,26 @@ static SKEL_CACHE_RING: [SyncCell<SkelFallbackCache>; 2] = [
 ];
 static SKEL_CACHE_IDX: AtomicUsize = AtomicUsize::new(0);
 
+static EXPR_RESTORE: SyncCell<ChainRestore> = SyncCell(UnsafeCell::new(ChainRestore::EMPTY));
+static SKEL_RESTORE: SyncCell<ChainRestore> = SyncCell(UnsafeCell::new(ChainRestore::EMPTY));
+
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
 static TARGET_SKEL: AtomicUsize = AtomicUsize::new(0);
 static SEEN_DESC_PTR: AtomicUsize = AtomicUsize::new(0);
 
-static EXPR_TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
-static SKEL_TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
+static EXPR_ORIG: AtomicUsize = AtomicUsize::new(0);
+static SKEL_ORIG: AtomicUsize = AtomicUsize::new(0);
 static HOOK_STATE_CODE: AtomicU32 = AtomicU32::new(0);
 static USING_SKEL_FALLBACK: AtomicBool = AtomicBool::new(false);
 
 static EXPR_CALLS: AtomicU64 = AtomicU64::new(0);
 static EXPR_HITS: AtomicU64 = AtomicU64::new(0);
 static DOFS_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static SKEL_CALLS: AtomicU64 = AtomicU64::new(0);
 static SKEL_HITS: AtomicU64 = AtomicU64::new(0);
 static BODY_DOFS_FOUND: AtomicU32 = AtomicU32::new(0);
 static FACE_DOFS_FOUND: AtomicU32 = AtomicU32::new(0);
-
-/// Formats a byte slice as uppercase spaced hex (`"55 41 57 ..."`).
-pub fn hex_bytes(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(bytes.len() * 3);
-    for (i, &b) in bytes.iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0xF) as usize] as char);
-    }
-    out
-}
-
-/// Checks whether `actual` matches `expected` or starts with a valid jump detour (`E9`/`FF 25`).
-pub fn check_prologue_status(actual: &[u8], expected: &[u8]) -> &'static str {
-    if actual.len() >= expected.len() && actual[..expected.len()] == *expected {
-        return "match";
-    }
-    if actual.len() >= 2 && (actual[0] == 0xE9 || (actual[0] == 0xFF && actual[1] == 0x25)) {
-        return "already_hooked";
-    }
-    "mismatch"
-}
 
 /// Publishes a new solved pose into the lock-free 4-slot ring buffer.
 pub fn publish_pose(target_skel: usize, weight: f32, pose: &SolvedPose) {
@@ -273,9 +381,9 @@ pub fn clear_pose() {
 
 pub fn hook_state() -> HookState {
     match HOOK_STATE_CODE.load(Ordering::Acquire) {
-        1 => HookState::ExprInstalled,
-        2 => HookState::ExprAlreadyHooked,
-        3 => HookState::SkelFallbackInstalled,
+        1 => HookState::ExprFresh,
+        2 => HookState::ExprChained,
+        3 => HookState::SkelFallback,
         4 => HookState::PrologueMismatch,
         5 => HookState::Failed,
         _ => HookState::NotInstalled,
@@ -290,13 +398,14 @@ pub fn diagnostics() -> AnimHookDiagnostics {
         dofs_written: DOFS_WRITTEN.load(Ordering::Relaxed),
         body_dofs_found: BODY_DOFS_FOUND.load(Ordering::Relaxed),
         face_dofs_found: FACE_DOFS_FOUND.load(Ordering::Relaxed),
+        skel_calls: SKEL_CALLS.load(Ordering::Relaxed),
         skel_hits: SKEL_HITS.load(Ordering::Relaxed),
         using_skel_fallback: USING_SKEL_FALLBACK.load(Ordering::Acquire),
     }
 }
 
 // =================================================================================================
-// 3. Pure DOF Table Validator (Testable Offline + Safe on Script Thread)
+// 4. Pure DOF Table Validator (Testable Offline + Safe on Script Thread)
 // =================================================================================================
 
 /// Parses a raw 12-byte-per-entry `crFrameData` DOF array `{u32 id, u32 track, u8 fmt, u8 pad, u16 off}`
@@ -325,7 +434,6 @@ pub(crate) fn parse_frame_dof_entries(desc_ptr: usize, raw: &[u8]) -> Option<Val
         let fmt = raw[base + 8];
         let off = u16::from_le_bytes([raw[base + 10], raw[base + 11]]);
 
-        // Verify sorted (track, id) invariant checked by RAGE 9 `crFrame::FindDof`.
         let key = (track, id);
         if let Some(prev) = prev_key {
             if key <= prev {
@@ -335,10 +443,8 @@ pub(crate) fn parse_frame_dof_entries(desc_ptr: usize, raw: &[u8]) -> Option<Val
         prev_key = Some(key);
 
         let width = match fmt {
-            FMT_QUAT => 4usize,
-            FMT_VEC3 => 4usize,
+            FMT_QUAT | FMT_VEC3 => 4usize,
             FMT_PAIR => 2usize,
-            FMT_FLOAT => 1usize,
             _ => 1usize,
         };
         let end = (off as usize).saturating_add(width);
@@ -395,19 +501,31 @@ pub(crate) fn parse_frame_dof_entries(desc_ptr: usize, raw: &[u8]) -> Option<Val
 }
 
 // =================================================================================================
-// 4. Windows x86_64 Runtime Hooks & Live `crSkeletonData` Reader
+// 5. Windows x86_64 Chained Detours & Live `crSkeletonData` Reader
 // =================================================================================================
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64", not(test)))]
 mod runtime {
     use super::*;
+    use alloc::format;
     use alloc::vec;
+    use alloc::vec::Vec;
     use core::ffi::c_void;
     use viper::facial::{SkeletonBufferView, TransformV};
     use viper::native_mesh::{ped_skeleton, skeleton_bone_index};
     use viper::Ped;
-    use viper_rt::hooks;
-    use viper_rt::sys;
+    use viper_rt::{hooks, sys, win32};
+
+    const PAGE_LEN: usize = 0x1000;
+    const SLOT_LEN: usize = 64;
+    const MAX_SLOTS: usize = PAGE_LEN / SLOT_LEN;
+    const MEM_COMMIT_RESERVE: u32 = 0x3000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+    static RELAY_PAGE: AtomicUsize = AtomicUsize::new(0);
+    static RELAY_NEXT: AtomicUsize = AtomicUsize::new(0);
 
     #[inline]
     unsafe fn try_rd<T: Copy>(addr: usize) -> Option<T> {
@@ -426,6 +544,240 @@ mod runtime {
         }
     }
 
+    fn is_executable_addr(addr: usize) -> bool {
+        if addr < 0x1_0000 {
+            return false;
+        }
+        if let Some(reg) = sys::query(addr) {
+            return reg.readable();
+        }
+        // Fallback if VirtualQueryEx import is unbound on a custom runner: probe 1 byte safely.
+        let mut b = [0u8; 1];
+        unsafe { sys::try_read_bytes(addr, &mut b) }
+    }
+
+    unsafe fn alloc_relay_slot(near: usize) -> Result<(usize, usize), String> {
+        let mut page = RELAY_PAGE.load(Ordering::Acquire);
+        if page == 0 || (near as i128 - page as i128).abs() > 0x7000_0000 {
+            let api = win32::api().ok_or_else(|| String::from("Win32 API unavailable"))?;
+            let step: usize = 0x10000;
+            let base_aligned = near & !(step - 1);
+            let mut allocated = 0usize;
+            for k in 1..4096usize {
+                for dir in [1isize, -1isize] {
+                    let cand = base_aligned.wrapping_add_signed(dir * (k as isize) * (step as isize));
+                    if cand < 0x1000_0000 || (near as i128 - cand as i128).abs() > 0x7000_0000 {
+                        continue;
+                    }
+                    let p = (api.virtual_alloc)(
+                        cand as *const c_void,
+                        PAGE_LEN,
+                        MEM_COMMIT_RESERVE,
+                        PAGE_READWRITE,
+                    ) as usize;
+                    if p != 0 && (near as i128 - p as i128).abs() <= 0x7FFF_0000 {
+                        allocated = p;
+                        break;
+                    }
+                }
+                if allocated != 0 {
+                    break;
+                }
+            }
+            if allocated == 0 {
+                return Err(String::from("no +/-2GB relay page available"));
+            }
+            RELAY_PAGE.store(allocated, Ordering::Release);
+            RELAY_NEXT.store(0, Ordering::Release);
+            page = allocated;
+        }
+        let slot_idx = RELAY_NEXT.fetch_add(1, Ordering::AcqRel);
+        if slot_idx >= MAX_SLOTS {
+            return Err(String::from("relay page exhausted"));
+        }
+        Ok((page, page + slot_idx * SLOT_LEN))
+    }
+
+    /// Installs a fresh prologue detour OR safely chains on top of an existing `E9 rel32` /
+    /// `FF 25 [rip+0]` detour, validating both the intact prologue tail and upstream target memory.
+    unsafe fn detour_or_chain_rva(
+        rva: u32,
+        expected_prologue: &[u8],
+        expected_tail: &[u8],
+        replacement: usize,
+        orig_out: &AtomicUsize,
+        restore_slot: &SyncCell<ChainRestore>,
+    ) -> Result<&'static str, String> {
+        let base = hooks::game_base();
+        let size = hooks::game_size();
+        if base < 0x1_0000 {
+            return Err(String::from("game image base unavailable"));
+        }
+        let api = win32::api().ok_or_else(|| String::from("Win32 API unavailable"))?;
+        let read_len = (expected_prologue.len() + expected_tail.len()).max(32);
+        let end = (rva as usize)
+            .checked_add(read_len)
+            .ok_or_else(|| String::from("RVA overflow"))?;
+        if end > size {
+            return Err(format!("RVA {rva:#x} outside image"));
+        }
+        let target = base + rva as usize;
+        let mut live = [0u8; 32];
+        if !sys::try_read_bytes(target, &mut live) {
+            return Err(format!("unreadable target @ {rva:#x}"));
+        }
+        let kind = classify_entry_bytes(&live, expected_prologue, expected_tail, target);
+
+        match kind {
+            EntryKind::ChainedE9(prev_dest) => {
+                if !is_executable_addr(prev_dest) {
+                    return Err(format!(
+                        "chained-e9 target {prev_dest:#x} not readable (live 32B: {})",
+                        hex_bytes(&live)
+                    ));
+                }
+                let (page, relay) = alloc_relay_slot(target)?;
+                let relay_stub = encode_ff25(replacement);
+                let new_e9 = encode_e9(target, relay)
+                    .ok_or_else(|| format!("relay {relay:#x} out of rel32 reach"))?;
+
+                let mut old_p = 0u32;
+                if (api.virtual_protect)(page as *const c_void, PAGE_LEN, PAGE_EXECUTE_READWRITE, &mut old_p) == 0 {
+                    return Err(String::from("VirtualProtect(RWX relay) failed"));
+                }
+                core::ptr::copy_nonoverlapping(relay_stub.as_ptr(), relay as *mut u8, relay_stub.len());
+                let mut unused = 0u32;
+                (api.virtual_protect)(page as *const c_void, PAGE_LEN, PAGE_EXECUTE_READ, &mut unused);
+                (api.flush_instruction_cache)((api.get_current_process)(), relay as *const c_void, relay_stub.len());
+
+                orig_out.store(prev_dest, Ordering::Release);
+
+                let mut restore = ChainRestore::EMPTY;
+                restore.target_addr = target;
+                restore.is_e9 = true;
+                restore.old_bytes[..4].copy_from_slice(&live[1..5]);
+                restore.new_bytes[..4].copy_from_slice(&new_e9[1..5]);
+                *restore_slot.0.get() = restore;
+
+                let mut old_t = 0u32;
+                if (api.virtual_protect)(target as *const c_void, 5, PAGE_EXECUTE_READWRITE, &mut old_t) == 0 {
+                    return Err(String::from("VirtualProtect(RWX chain-e9) failed"));
+                }
+                core::ptr::copy_nonoverlapping(new_e9[1..5].as_ptr(), (target + 1) as *mut u8, 4);
+                (api.virtual_protect)(target as *const c_void, 5, old_t, &mut unused);
+                (api.flush_instruction_cache)((api.get_current_process)(), target as *const c_void, 5);
+                Ok("chained-e9")
+            }
+            EntryKind::ChainedFf25(prev_dest) => {
+                if !is_executable_addr(prev_dest) {
+                    return Err(format!("chained-ff25 target {prev_dest:#x} not readable"));
+                }
+                orig_out.store(prev_dest, Ordering::Release);
+                let new_bytes = (replacement as u64).to_le_bytes();
+                let mut restore = ChainRestore::EMPTY;
+                restore.target_addr = target;
+                restore.is_e9 = false;
+                restore.old_bytes.copy_from_slice(&live[6..14]);
+                restore.new_bytes.copy_from_slice(&new_bytes);
+                *restore_slot.0.get() = restore;
+
+                let mut old_t = 0u32;
+                if (api.virtual_protect)((target + 6) as *const c_void, 8, PAGE_EXECUTE_READWRITE, &mut old_t) == 0 {
+                    return Err(String::from("VirtualProtect(RWX chain-ff25) failed"));
+                }
+                core::ptr::copy_nonoverlapping(new_bytes.as_ptr(), (target + 6) as *mut u8, 8);
+                let mut unused = 0u32;
+                (api.virtual_protect)((target + 6) as *const c_void, 8, old_t, &mut unused);
+                (api.flush_instruction_cache)((api.get_current_process)(), target as *const c_void, 14);
+                Ok("chained-ff25")
+            }
+            EntryKind::Fresh => {
+                let (page, relay) = alloc_relay_slot(target)?;
+                let relay_stub = encode_ff25(replacement);
+                let tramp = relay + 16;
+                let back_jmp = encode_ff25(target + expected_prologue.len());
+                if 16 + expected_prologue.len() + back_jmp.len() > SLOT_LEN {
+                    return Err(String::from("prologue exceeds relay slot"));
+                }
+                let entry_e9 = encode_e9(target, relay)
+                    .ok_or_else(|| format!("relay {relay:#x} out of rel32 reach"))?;
+
+                let mut old_p = 0u32;
+                if (api.virtual_protect)(page as *const c_void, PAGE_LEN, PAGE_EXECUTE_READWRITE, &mut old_p) == 0 {
+                    return Err(String::from("VirtualProtect(RWX relay) failed"));
+                }
+                core::ptr::copy_nonoverlapping(relay_stub.as_ptr(), relay as *mut u8, relay_stub.len());
+                core::ptr::copy_nonoverlapping(expected_prologue.as_ptr(), tramp as *mut u8, expected_prologue.len());
+                core::ptr::copy_nonoverlapping(
+                    back_jmp.as_ptr(),
+                    (tramp + expected_prologue.len()) as *mut u8,
+                    back_jmp.len(),
+                );
+                let mut unused = 0u32;
+                (api.virtual_protect)(page as *const c_void, PAGE_LEN, PAGE_EXECUTE_READ, &mut unused);
+                (api.flush_instruction_cache)((api.get_current_process)(), relay as *const c_void, SLOT_LEN);
+
+                orig_out.store(tramp, Ordering::Release);
+
+                let mut old_t = 0u32;
+                if (api.virtual_protect)(target as *const c_void, 5, PAGE_EXECUTE_READWRITE, &mut old_t) == 0 {
+                    return Err(String::from("VirtualProtect(RWX fresh) failed"));
+                }
+                core::ptr::copy_nonoverlapping(entry_e9.as_ptr(), target as *mut u8, 5);
+                (api.virtual_protect)(target as *const c_void, 5, old_t, &mut unused);
+                (api.flush_instruction_cache)((api.get_current_process)(), target as *const c_void, 5);
+                Ok("fresh")
+            }
+            EntryKind::Mismatch => Err(format!(
+                "prologue/tail mismatch at {rva:#x} (live 32B: {})",
+                hex_bytes(&live)
+            )),
+        }
+    }
+
+    /// Safely restores a chained `E9 rel32` or `FF 25` pointer ONLY if the entry point still
+    /// points to our installed stub (never breaking a mod that chained after us).
+    unsafe fn try_restore_chain(restore_slot: &SyncCell<ChainRestore>) {
+        let r = *restore_slot.0.get();
+        if r.target_addr < 0x1_0000 {
+            return;
+        }
+        let Some(api) = win32::api() else {
+            return;
+        };
+        if r.is_e9 {
+            let mut cur = [0u8; 5];
+            if sys::try_read_bytes(r.target_addr, &mut cur)
+                && cur[0] == 0xE9
+                && cur[1..5] == r.new_bytes[..4]
+            {
+                let mut old_t = 0u32;
+                if (api.virtual_protect)(r.target_addr as *const c_void, 5, PAGE_EXECUTE_READWRITE, &mut old_t) != 0 {
+                    core::ptr::copy_nonoverlapping(r.old_bytes.as_ptr(), (r.target_addr + 1) as *mut u8, 4);
+                    let mut unused = 0u32;
+                    (api.virtual_protect)(r.target_addr as *const c_void, 5, old_t, &mut unused);
+                    (api.flush_instruction_cache)((api.get_current_process)(), r.target_addr as *const c_void, 5);
+                }
+            }
+        } else {
+            let mut cur = [0u8; 14];
+            if sys::try_read_bytes(r.target_addr, &mut cur)
+                && cur[0] == 0xFF
+                && cur[1] == 0x25
+                && cur[6..14] == r.new_bytes
+            {
+                let mut old_t = 0u32;
+                if (api.virtual_protect)((r.target_addr + 6) as *const c_void, 8, PAGE_EXECUTE_READWRITE, &mut old_t) != 0 {
+                    core::ptr::copy_nonoverlapping(r.old_bytes.as_ptr(), (r.target_addr + 6) as *mut u8, 8);
+                    let mut unused = 0u32;
+                    (api.virtual_protect)((r.target_addr + 6) as *const c_void, 8, old_t, &mut unused);
+                    (api.flush_instruction_cache)((api.get_current_process)(), r.target_addr as *const c_void, 14);
+                }
+            }
+        }
+        *restore_slot.0.get() = ChainRestore::EMPTY;
+    }
+
     /// Reads the target ped's live `crSkeleton*` pointer via VIper's verified `ped_skeleton`.
     pub fn ped_skel_ptr(ped: &Ped) -> Option<usize> {
         let s = ped_skeleton(ped);
@@ -433,19 +785,19 @@ mod runtime {
     }
 
     /// Reads live `crSkeletonData` bind pose from `skel`, un-rotates by `inv(root_bind_rot)`,
-    /// and caches slots for the optional `crSkeleton::UpdateObjects` fallback.
+    /// and builds a parent-before-child topological `prop_nodes` table for the `0x04DA_5740` fallback.
     pub fn read_ped_bind_rig(skel: usize) -> PedBindRig {
         let mut rig = PedBindRig::default_humanoid();
         let Some(view) = (unsafe { SkeletonBufferView::from_skeleton(skel) }) else {
             return rig;
         };
         let total = view.total_bones();
-        if total == 0 || total > 4096 {
+        let active = view.active_bones();
+        if total == 0 || total > 4096 || active == 0 || active > 4096 {
             return rig;
         }
 
-        // Compose bind object transforms top-down for every bone in `skel`.
-        let mut memo: alloc::vec::Vec<Option<TransformV>> = vec![None; total];
+        let mut memo: Vec<Option<TransformV>> = vec![None; total];
         fn bind_obj_of(
             view: &SkeletonBufferView,
             idx: usize,
@@ -467,7 +819,7 @@ mod runtime {
             Some(obj)
         }
 
-        // Measure static root bind rotation (RAGE 9 stores 180 deg Z on SKEL_ROOT in crSkeletonData
+        // Un-rotate static SKEL_ROOT bind rotation (RAGE 9 stores 180 deg Z in crSkeletonData
         // while live m_Object places SKEL_ROOT at identity!).
         let root_inv = skeleton_bone_index(skel, CANON_BONE_HASHES[B_ROOT])
             .and_then(|bi| usize::try_from(bi).ok())
@@ -477,8 +829,10 @@ mod runtime {
 
         let mut fb = SkelFallbackCache::EMPTY;
         fb.skel_ptr = skel;
-        fb.active_bones = view.active_bones() as u32;
+        fb.active_bones = active as u32;
 
+        // Map slot -> canonical bone index for all 58 driven bones.
+        let mut slot_to_canon = vec![NO_CANON_BONE; active];
         let mut found_any = false;
         for b in 0..NUM_CANON_BONES {
             if let Some(bi) = skeleton_bone_index(skel, CANON_BONE_HASHES[b])
@@ -491,12 +845,12 @@ mod runtime {
                         rig.present[b] = true;
                         rig.bind_pos[b] = pos;
                         rig.bind_rot[b] = rot;
+                        fb.bind_rot[b] = rot;
                         found_any = true;
                     }
                     if let Some(slot) = view.bone_to_slot(bi) {
-                        if slot < u16::MAX as usize {
-                            fb.slots[b] = slot as u16;
-                            fb.bind_rot[b] = rot;
+                        if slot < active {
+                            slot_to_canon[slot] = b as u8;
                         }
                     }
                 } else {
@@ -506,6 +860,49 @@ mod runtime {
                 rig.present[b] = false;
             }
         }
+
+        // Build depth-sorted topological propagation table over all active bones in `skel`
+        // so every child bone (BM_*, MH_*, RB_*, SEC_*, clothing, fingers) follows parent poses!
+        let mut order: Vec<(usize, u16, u16, u8)> = Vec::with_capacity(active.min(MAX_PROP_NODES));
+        let mut seen_slot = vec![false; active];
+        for bi in 0..total {
+            let Some(slot) = view.bone_to_slot(bi) else {
+                continue;
+            };
+            if slot >= active || seen_slot[slot] {
+                continue;
+            }
+            seen_slot[slot] = true;
+            let mut depth = 0usize;
+            let mut cur = bi;
+            for _ in 0..64 {
+                match view.parent_index(cur) {
+                    Some(p) if p != cur => {
+                        cur = p;
+                        depth += 1;
+                    }
+                    _ => break,
+                }
+            }
+            let parent_slot = view
+                .parent_index(bi)
+                .and_then(|p| view.bone_to_slot(p))
+                .filter(|&ps| ps < active && ps != slot)
+                .map(|ps| ps as u16)
+                .unwrap_or(INVALID_OFF);
+            order.push((depth, slot as u16, parent_slot, slot_to_canon[slot]));
+        }
+        order.sort_unstable_by_key(|&(d, s, _, _)| (d, s));
+        let n = order.len().min(MAX_PROP_NODES);
+        fb.prop_len = n;
+        for i in 0..n {
+            fb.prop_nodes[i] = PropNode {
+                slot: order[i].1,
+                parent_slot: order[i].2,
+                canon_idx: order[i].3,
+            };
+        }
+
         if found_any {
             rig.recompute_metrics();
             let next = (SKEL_CACHE_IDX.load(Ordering::Relaxed) + 1) & 1;
@@ -516,7 +913,7 @@ mod runtime {
     }
 
     /// Script-thread tick: validates any newly seen `crFrameData*` safely via `try_read_bytes`
-    /// and activates the `crSkeleton` fallback if a ped's `crFrame` exposes zero body DOFs.
+    /// and engages the chained `crSkeleton::UpdateObjects` fallback if `body_dofs < 10`.
     pub fn validate_pending_desc() {
         let seen = SEEN_DESC_PTR.load(Ordering::Acquire);
         if seen < 0x1_0000 {
@@ -556,21 +953,23 @@ mod runtime {
         unsafe { *DESC_RING[next].0.get() = validated; }
         DESC_IDX.store(next, Ordering::Release);
         viper::log!(
-            "vam-anim: validated crFrameData {seen:#x}: {count} total DOFs, {body_n}/58 body bone rots, {face_n}/21 facial channels (root_t={}, pel_t={})",
+            "vam-anim: validated crFrameData {seen:#x}: {count} total DOFs, {body_n}/58 body rots, {face_n}/21 facial channels (root_t={}, pel_t={})",
             validated.root_trans_off != INVALID_OFF,
             validated.pelvis_trans_off != INVALID_OFF,
         );
 
-        // If this ped's crExpressions frame carries facial DOFs only (0 body DOFs), engage the
-        // crSkeleton_UpdateObjects fallback automatically for body bones while keeping facial live!
-        if body_n == 0 && !USING_SKEL_FALLBACK.load(Ordering::Acquire) {
-            viper::log!("vam-anim: crFrame has 0 body bone DOFs — installing crSkeleton_UpdateObjects fallback for body");
+        // If this ped's crExpressions frame holds only facial DOFs (< 10 body DOFs), chain onto
+        // crSkeleton::UpdateObjects (0x04DA_5740) for full-body bones while keeping crExpr facial live!
+        if body_n < 10 && !USING_SKEL_FALLBACK.load(Ordering::Acquire) {
+            viper::log!(
+                "vam-anim: crFrame has {body_n} body DOFs — chaining crSkeleton::UpdateObjects (0x04DA_5740) for body + keeping crExpr facial"
+            );
             install_skel_fallback();
         }
     }
 
     /// Lock-free pre-expression detour on `crExpressions::ProcessAll` (`0x0011_B580`).
-    /// Runs on multiple game worker threads: ZERO allocs, ZERO locks, ZERO logging.
+    /// Writes our `crFrame` DOFs BEFORE calling `orig` (upstream mod + Rockstar `ProcessAll`).
     extern "C" fn expr_process_all_detour(
         a1: usize,
         frame_proxy: usize,
@@ -582,9 +981,9 @@ mod runtime {
         a8: usize,
     ) -> u64 {
         EXPR_CALLS.fetch_add(1, Ordering::Relaxed);
-        let tramp = EXPR_TRAMPOLINE.load(Ordering::Acquire);
+        let orig_addr = EXPR_ORIG.load(Ordering::Acquire);
         let orig: extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> u64 =
-            unsafe { core::mem::transmute(tramp) };
+            unsafe { core::mem::transmute(orig_addr) };
 
         if !HOOK_ACTIVE.load(Ordering::Acquire) || frame_proxy < 0x1_0000 {
             return orig(a1, frame_proxy, a3, a4, a5, a6, a7, a8);
@@ -704,12 +1103,14 @@ mod runtime {
         orig(a1, frame_proxy, a3, a4, a5, a6, a7, a8)
     }
 
-    /// Optional post-IK fallback on `crSkeleton::UpdateObjects` (`0x04DA_5740`) engaged only
-    /// if `crExpressions::ProcessAll` prologue mismatches or a ped's `crFrame` exposes 0 body DOFs.
+    /// Chained post-FK topological fallback on `crSkeleton::UpdateObjects` (`0x04DA_5740`).
+    /// Propagates every child bone (`BM_*`, `MH_*`, `RB_*`, `SEC_*`, clothing, fingers) cleanly
+    /// via parent-before-child `TransformV::compose(parent_obj, local)` so limbs never detach!
     extern "C" fn skel_update_fallback_detour(skel: usize, a2: usize, a3: usize, a4: usize) -> u64 {
-        let tramp = SKEL_TRAMPOLINE.load(Ordering::Acquire);
+        SKEL_CALLS.fetch_add(1, Ordering::Relaxed);
+        let orig_addr = SKEL_ORIG.load(Ordering::Acquire);
         let orig: extern "C" fn(usize, usize, usize, usize) -> u64 =
-            unsafe { core::mem::transmute(tramp) };
+            unsafe { core::mem::transmute(orig_addr) };
         let ret = orig(skel, a2, a3, a4);
 
         if !HOOK_ACTIVE.load(Ordering::Acquire) || !USING_SKEL_FALLBACK.load(Ordering::Acquire) {
@@ -727,35 +1128,51 @@ mod runtime {
             let cache = &*SKEL_CACHE_RING[c_idx].0.get();
             let p_idx = PLAN_IDX.load(Ordering::Acquire);
             let plan = &*PLAN_RING[p_idx].0.get();
-            if cache.skel_ptr == skel && plan.active && plan.weight > 1e-3 {
+            if cache.skel_ptr == skel && cache.prop_len > 0 && plan.active && plan.weight > 1e-3 {
                 let buf = core::ptr::read_volatile((skel + SKEL_BUFFER_OFF) as *const usize);
                 let active = core::ptr::read_volatile((skel + SKEL_ACTIVE_BONES_OFF) as *const i32);
                 if buf >= 0x1_0000 && active > 0 && active as u32 == cache.active_bones {
                     let act = active as usize;
                     let obj_base = buf + (act + 1) * TRANSFORM_V_SIZE;
                     let w = plan.weight.clamp(0.0, 1.0);
-                    for b in 0..NUM_CANON_BONES {
-                        if (plan.pose.bone_mask & (1u64 << b)) == 0 {
+                    let mut written = 0u64;
+
+                    for i in 0..cache.prop_len {
+                        let node = cache.prop_nodes[i];
+                        let slot = node.slot as usize;
+                        if slot >= act {
                             continue;
                         }
-                        let slot = cache.slots[b];
-                        if slot == INVALID_OFF || (slot as usize) >= act {
+                        let local = core::ptr::read_unaligned((buf + slot * TRANSFORM_V_SIZE) as *const TransformV);
+                        let old_obj = core::ptr::read_unaligned((obj_base + slot * TRANSFORM_V_SIZE) as *const TransformV);
+                        if !old_obj.trans[0].is_finite() || !old_obj.trans[1].is_finite() || !old_obj.trans[2].is_finite() {
                             continue;
                         }
-                        let ptr = (obj_base + (slot as usize) * TRANSFORM_V_SIZE) as *mut TransformV;
-                        let mut xf = core::ptr::read_unaligned(ptr);
-                        if b == B_ROOT {
-                            xf.trans[0] += plan.pose.root_delta[0] * w;
-                            xf.trans[1] += plan.pose.root_delta[1] * w;
-                            xf.trans[2] += plan.pose.root_delta[2] * w;
+                        let mut new_obj = if node.parent_slot != INVALID_OFF && (node.parent_slot as usize) < act {
+                            let po = core::ptr::read_unaligned(
+                                (obj_base + (node.parent_slot as usize) * TRANSFORM_V_SIZE) as *const TransformV,
+                            );
+                            TransformV::compose(po, local)
                         } else {
-                            let target_rot = plan.pose.world_delta[b].mul(cache.bind_rot[b]);
-                            let cur = Quat::from_array(xf.rot).normalized();
-                            let blended = Quat::slerp(cur, target_rot, w);
-                            xf.rot = blended.to_array();
+                            old_obj
+                        };
+
+                        let ci = node.canon_idx as usize;
+                        if ci == B_ROOT {
+                            new_obj.trans[0] += plan.pose.root_delta[0] * w;
+                            new_obj.trans[1] += plan.pose.root_delta[1] * w;
+                            new_obj.trans[2] += plan.pose.root_delta[2] * w;
+                            written += 1;
+                        } else if ci < NUM_CANON_BONES && (plan.pose.bone_mask & (1u64 << ci)) != 0 {
+                            let target_rot = plan.pose.world_delta[ci].mul(cache.bind_rot[ci]);
+                            let cur_rot = Quat::from_array(new_obj.rot).normalized();
+                            new_obj.rot = Quat::slerp(cur_rot, target_rot, w).to_array();
+                            written += 1;
                         }
-                        core::ptr::write_unaligned(ptr, xf);
+
+                        core::ptr::write_unaligned((obj_base + slot * TRANSFORM_V_SIZE) as *mut TransformV, new_obj);
                     }
+                    DOFS_WRITTEN.fetch_add(written, Ordering::Relaxed);
                 }
             }
         }
@@ -764,125 +1181,66 @@ mod runtime {
     }
 
     fn install_skel_fallback() {
-        if SKEL_TRAMPOLINE.load(Ordering::Acquire) != 0 {
+        if SKEL_ORIG.load(Ordering::Acquire) != 0 {
             USING_SKEL_FALLBACK.store(true, Ordering::Release);
             return;
         }
-        let base = hooks::game_base();
-        let size = hooks::game_size();
-        if base < 0x1_0000 {
-            return;
-        }
-        let mut live = [0u8; 32];
-        let ok_read = unsafe { sys::try_read_bytes(base + RVA_SKEL_UPDATE_OBJECTS as usize, &mut live) };
-        if !ok_read {
-            viper::log!("vam-anim: cannot read crSkeleton::UpdateObjects @ {RVA_SKEL_UPDATE_OBJECTS:#x}");
-            return;
-        }
-        let res = unsafe {
-            hooks::detour_prologue(
-                base,
-                size,
+        match unsafe {
+            detour_or_chain_rva(
                 RVA_SKEL_UPDATE_OBJECTS,
                 &PROLOGUE_SKEL_UPDATE_OBJECTS,
-                skel_update_fallback_detour as *const c_void,
-                Some(&SKEL_TRAMPOLINE),
+                &TAIL_SKEL_UPDATE_OBJECTS,
+                skel_update_fallback_detour as *const c_void as usize,
+                &SKEL_ORIG,
+                &SKEL_RESTORE,
             )
-        };
-        match res {
-            Ok(Some(_)) => {
+        } {
+            Ok(mode) => {
                 USING_SKEL_FALLBACK.store(true, Ordering::Release);
-                if HOOK_STATE_CODE.load(Ordering::Acquire) != 1 {
+                if HOOK_STATE_CODE.load(Ordering::Acquire) != 1 && HOOK_STATE_CODE.load(Ordering::Acquire) != 2 {
                     HOOK_STATE_CODE.store(3, Ordering::Release);
                 }
-                viper::log!("vam-anim: installed crSkeleton::UpdateObjects fallback hook @ {RVA_SKEL_UPDATE_OBJECTS:#x}");
-            }
-            Ok(None) => {
                 viper::log!(
-                    "vam-anim: crSkeleton::UpdateObjects @ {RVA_SKEL_UPDATE_OBJECTS:#x} already hooked (bytes: {})",
-                    hex_bytes(&live)
+                    "vam-anim: crSkeleton::UpdateObjects @ {RVA_SKEL_UPDATE_OBJECTS:#x} hooked ({mode}, orig={:#x})",
+                    SKEL_ORIG.load(Ordering::Acquire)
                 );
             }
             Err(e) => {
-                viper::log!(
-                    "vam-anim: crSkeleton fallback failed: {e} (live 32B: {})",
-                    hex_bytes(&live)
-                );
+                viper::log!("vam-anim: crSkeleton::UpdateObjects hook failed: {e}");
             }
         }
     }
 
-    /// Installs the primary `crExpressions::ProcessAll` (`0x0011_B580`) detour with strict
-    /// 32-byte diagnostic logging and automatic fallback if the prologue mismatches.
+    /// Installs or chains onto `crExpressions::ProcessAll` (`0x0011_B580`), falling back cleanly
+    /// to chained `crSkeleton::UpdateObjects` (`0x04DA_5740`) if needed.
     pub fn install_hooks() -> HookState {
         let cur = hook_state();
-        if matches!(cur, HookState::ExprInstalled | HookState::SkelFallbackInstalled) {
+        if matches!(cur, HookState::ExprFresh | HookState::ExprChained | HookState::SkelFallback) {
             HOOK_ACTIVE.store(true, Ordering::Release);
             return cur;
         }
-        let base = hooks::game_base();
-        let size = hooks::game_size();
-        if base < 0x1_0000 {
-            HOOK_STATE_CODE.store(5, Ordering::Release);
-            return HookState::Failed;
-        }
-
-        let mut live32 = [0u8; 32];
-        if !unsafe { sys::try_read_bytes(base + RVA_CR_EXPR_PROCESS_ALL as usize, &mut live32) } {
-            viper::log!("vam-anim: unreadable crExpressions::ProcessAll @ {RVA_CR_EXPR_PROCESS_ALL:#x}");
-            HOOK_STATE_CODE.store(5, Ordering::Release);
-            return HookState::Failed;
-        }
-        let status = check_prologue_status(&live32, &PROLOGUE_CR_EXPR_PROCESS_ALL);
-        viper::log!(
-            "vam-anim: probe crExpressions::ProcessAll @ {RVA_CR_EXPR_PROCESS_ALL:#x} => {status} (live 32B: {})",
-            hex_bytes(&live32)
-        );
-
-        match status {
-            "match" => {
-                let res = unsafe {
-                    hooks::detour_prologue(
-                        base,
-                        size,
-                        RVA_CR_EXPR_PROCESS_ALL,
-                        &PROLOGUE_CR_EXPR_PROCESS_ALL,
-                        expr_process_all_detour as *const c_void,
-                        Some(&EXPR_TRAMPOLINE),
-                    )
-                };
-                match res {
-                    Ok(Some(_)) => {
-                        HOOK_ACTIVE.store(true, Ordering::Release);
-                        HOOK_STATE_CODE.store(1, Ordering::Release);
-                        viper::log!("vam-anim: crExpressions::ProcessAll pre-expression hook LIVE");
-                        HookState::ExprInstalled
-                    }
-                    Ok(None) => {
-                        HOOK_STATE_CODE.store(2, Ordering::Release);
-                        install_skel_fallback();
-                        hook_state()
-                    }
-                    Err(e) => {
-                        viper::log!("vam-anim: crExpressions::ProcessAll detour failed: {e}");
-                        HOOK_STATE_CODE.store(5, Ordering::Release);
-                        install_skel_fallback();
-                        hook_state()
-                    }
-                }
-            }
-            "already_hooked" => {
-                viper::log!("vam-anim: crExpressions::ProcessAll already hooked by another tool; engaging crSkeleton fallback");
-                HOOK_STATE_CODE.store(2, Ordering::Release);
+        match unsafe {
+            detour_or_chain_rva(
+                RVA_CR_EXPR_PROCESS_ALL,
+                &PROLOGUE_CR_EXPR_PROCESS_ALL,
+                &TAIL_CR_EXPR_PROCESS_ALL,
+                expr_process_all_detour as *const c_void as usize,
+                &EXPR_ORIG,
+                &EXPR_RESTORE,
+            )
+        } {
+            Ok(mode) => {
                 HOOK_ACTIVE.store(true, Ordering::Release);
-                install_skel_fallback();
+                let code = if mode == "fresh" { 1 } else { 2 };
+                HOOK_STATE_CODE.store(code, Ordering::Release);
+                viper::log!(
+                    "vam-anim: crExpressions::ProcessAll @ {RVA_CR_EXPR_PROCESS_ALL:#x} hooked ({mode}, orig={:#x})",
+                    EXPR_ORIG.load(Ordering::Acquire)
+                );
                 hook_state()
             }
-            _ => {
-                viper::log!(
-                    "vam-anim: crExpressions::ProcessAll prologue mismatch! Expected {} | Engaging crSkeleton fallback",
-                    hex_bytes(&PROLOGUE_CR_EXPR_PROCESS_ALL)
-                );
+            Err(e) => {
+                viper::log!("vam-anim: crExpressions::ProcessAll hook failed: {e}; trying crSkeleton::UpdateObjects chain");
                 HOOK_STATE_CODE.store(4, Ordering::Release);
                 HOOK_ACTIVE.store(true, Ordering::Release);
                 install_skel_fallback();
@@ -891,17 +1249,21 @@ mod runtime {
         }
     }
 
-    /// Cleanly disables hooks and drains worker threads on mod unload / hot reload.
+    /// Cleanly disables hooks, drains in-flight worker threads, and restores chained `E9`/`FF 25`
+    /// pointers if we are still at the head of the chain.
     pub fn uninstall_hooks() {
         clear_pose();
         HOOK_ACTIVE.store(false, Ordering::Release);
         USING_SKEL_FALLBACK.store(false, Ordering::Release);
-        // Brief spin-drain so no worker thread remains inside our detour.
         for _ in 0..100_000 {
             if IN_FLIGHT.load(Ordering::Acquire) == 0 {
                 break;
             }
             core::hint::spin_loop();
+        }
+        unsafe {
+            try_restore_chain(&EXPR_RESTORE);
+            try_restore_chain(&SKEL_RESTORE);
         }
     }
 }
@@ -937,28 +1299,82 @@ mod tests {
     use alloc::vec::Vec;
 
     #[test]
-    fn prologue_matcher_and_hex_formatter() {
-        let mut live = [0u8; 32];
-        live[..16].copy_from_slice(&PROLOGUE_CR_EXPR_PROCESS_ALL);
-        assert_eq!(check_prologue_status(&live, &PROLOGUE_CR_EXPR_PROCESS_ALL), "match");
+    fn classify_chained_e9_using_live_captures() {
+        let base: usize = 0x1_4000_0000;
 
-        live[0] = 0xE9;
-        assert_eq!(check_prologue_status(&live, &PROLOGUE_CR_EXPR_PROCESS_ALL), "already_hooked");
+        // Exact 32-byte capture from live test log at `crExpressions::ProcessAll` (0x11B580):
+        // E9 3B 4B AA FF CC*11 + intact tail `48 8D 6C 24 70 48 83 7A 08 00 ...`
+        let expr_live: [u8; 32] = [
+            0xE9, 0x3B, 0x4B, 0xAA, 0xFF, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
+            0xCC, 0xCC, 0x48, 0x8D, 0x6C, 0x24, 0x70, 0x48, 0x83, 0x7A, 0x08, 0x00, 0x4C, 0x89,
+            0x4D, 0xF8, 0x48, 0x89,
+        ];
+        let expr_addr = base + RVA_CR_EXPR_PROCESS_ALL as usize;
+        let expected_dest = expr_addr
+            .wrapping_add(5)
+            .wrapping_add_signed(i32::from_le_bytes([0x3B, 0x4B, 0xAA, 0xFF]) as isize);
+        assert_eq!(
+            classify_entry_bytes(&expr_live, &PROLOGUE_CR_EXPR_PROCESS_ALL, &TAIL_CR_EXPR_PROCESS_ALL, expr_addr),
+            EntryKind::ChainedE9(expected_dest)
+        );
 
-        live[0] = 0x90;
-        assert_eq!(check_prologue_status(&live, &PROLOGUE_CR_EXPR_PROCESS_ALL), "mismatch");
+        // Exact 32-byte capture from live test log at `crSkeleton::UpdateObjects` (0x4DA5740):
+        // E9 BB A8 E1 FA CC*7 + intact tail `48 81 EC 28 01 00 00 ...`
+        let skel_live: [u8; 32] = [
+            0xE9, 0xBB, 0xA8, 0xE1, 0xFA, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0x48, 0x81,
+            0xEC, 0x28, 0x01, 0x00, 0x00, 0xC5, 0x78, 0x29, 0x9C, 0x24, 0x10, 0x01, 0x00, 0x00,
+            0xC5, 0x78, 0x29, 0x94,
+        ];
+        let skel_addr = base + RVA_SKEL_UPDATE_OBJECTS as usize;
+        let expected_skel_dest = skel_addr
+            .wrapping_add(5)
+            .wrapping_add_signed(i32::from_le_bytes([0xBB, 0xA8, 0xE1, 0xFA]) as isize);
+        assert_eq!(
+            classify_entry_bytes(&skel_live, &PROLOGUE_SKEL_UPDATE_OBJECTS, &TAIL_SKEL_UPDATE_OBJECTS, skel_addr),
+            EntryKind::ChainedE9(expected_skel_dest)
+        );
+
+        // Corrupt tail MUST fail closed with Mismatch even if byte 0 is E9!
+        let mut bad_tail = expr_live;
+        bad_tail[16] = 0x90;
+        assert_eq!(
+            classify_entry_bytes(&bad_tail, &PROLOGUE_CR_EXPR_PROCESS_ALL, &TAIL_CR_EXPR_PROCESS_ALL, expr_addr),
+            EntryKind::Mismatch
+        );
+
+        // Fresh stock prologue + tail must classify as Fresh!
+        let mut fresh = [0u8; 32];
+        fresh[..16].copy_from_slice(&PROLOGUE_CR_EXPR_PROCESS_ALL);
+        fresh[16..26].copy_from_slice(&TAIL_CR_EXPR_PROCESS_ALL);
+        assert_eq!(
+            classify_entry_bytes(&fresh, &PROLOGUE_CR_EXPR_PROCESS_ALL, &TAIL_CR_EXPR_PROCESS_ALL, expr_addr),
+            EntryKind::Fresh
+        );
         assert!(hex_bytes(&PROLOGUE_CR_EXPR_PROCESS_ALL).starts_with("55 41 57 41 56"));
     }
 
     #[test]
+    fn encode_e9_and_ff25_roundtrip() {
+        let from = 0x1_4011_B580usize;
+        let to = 0x1_3FBC_00C0usize;
+        let e9 = encode_e9(from, to).expect("within rel32");
+        let rel = i32::from_le_bytes([e9[1], e9[2], e9[3], e9[4]]);
+        assert_eq!(from.wrapping_add(5).wrapping_add_signed(rel as isize), to);
+
+        let ff25 = encode_ff25(0x7FF6_ABCD_1234);
+        assert_eq!(&ff25[0..6], &[0xFF, 0x25, 0, 0, 0, 0]);
+        let decoded = u64::from_le_bytes(ff25[6..14].try_into().unwrap()) as usize;
+        assert_eq!(decoded, 0x7FF6_ABCD_1234);
+    }
+
+    #[test]
     fn parse_sorted_crframe_dof_table() {
-        // Build a synthetic sorted 12-byte DOF array with BoneRotation + BoneTranslation + FacialTranslation + GenericControl.
         let mut entries: Vec<(u32, u32, u8, u16)> = Vec::new();
         entries.push((CANON_BONE_HASHES[B_ROOT], TRACK_BONE_TRANSLATION, FMT_VEC3, 0));
         entries.push((CANON_BONE_HASHES[B_PELVIS], TRACK_BONE_ROTATION, FMT_QUAT, 4));
         entries.push((CANON_BONE_HASHES[crate::ik_solver::B_HEAD], TRACK_BONE_ROTATION, FMT_QUAT, 8));
-        entries.push((0xFFA7_2C3E, TRACK_FACIAL_TRANSLATION, FMT_PAIR, 12)); // jaw
-        entries.push((0x3CAA_0E93, TRACK_FACIAL_TRANSLATION, FMT_FLOAT, 14)); // lid.a
+        entries.push((0xFFA7_2C3E, TRACK_FACIAL_TRANSLATION, FMT_PAIR, 12));
+        entries.push((0x3CAA_0E93, TRACK_FACIAL_TRANSLATION, FMT_FLOAT, 14));
         entries.push((FACE_SWITCH_IDS[0], TRACK_GENERIC_CONTROL, FMT_FLOAT, 15));
         entries.push((FACE_SWITCH_IDS[1], TRACK_GENERIC_CONTROL, FMT_FLOAT, 16));
         entries.sort_by_key(|&(id, tr, _, _)| (tr, id));
@@ -981,7 +1397,6 @@ mod tests {
         assert!(vd.face_is_pair[0]);
         assert_eq!(vd.switch_off, [15, 16]);
 
-        // Unsorted DOF table must be rejected (fail-closed safety invariant).
         let mut unsorted = raw.clone();
         let last = unsorted.len() - DOF_ENTRY_SIZE;
         for k in 0..DOF_ENTRY_SIZE {

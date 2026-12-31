@@ -53,7 +53,10 @@ const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Playback tick cadence (~60 Hz on script thread; worker threads read lock-free snapshots).
 const TICK_MS: u64 = 16;
-const MENU_REFRESH_MS: u64 = 500;
+const MENU_REFRESH_MS: u64 = 250;
+/// Grace window after pressing Play so holding controller `A` (`INPUT_JUMP`) or `Enter` never
+/// immediately triggers `Cancel on Move` on tick 1!
+const CANCEL_GRACE_MS: u64 = 600;
 const MAX_SOURCE_READ_BYTES: usize = 320 * 1024 * 1024;
 const DEFAULT_BLEND_MS: u32 = 250;
 
@@ -205,7 +208,7 @@ struct ActivePlayback {
     elapsed_in_ms: u64,
     blend_out_start_ms: u64,
     blend_out_from_w: f32,
-    last_tick_ms: u64,
+    last_tick_us: u64,
     target_mode: TargetMode,
     /// Locked ped pointer for `NearestNpc` so the dancing NPC stays locked throughout the clip.
     locked_ped_addr: usize,
@@ -228,6 +231,7 @@ struct ModState {
     blend_ms: u32,
     tick_task: Option<TaskId>,
     last_menu_refresh_ms: u64,
+    menu_open: bool,
     scanned_once: bool,
 }
 
@@ -248,6 +252,7 @@ impl Default for ModState {
             blend_ms: DEFAULT_BLEND_MS,
             tick_task: None,
             last_menu_refresh_ms: 0,
+            menu_open: false,
             scanned_once: false,
         }
     }
@@ -384,10 +389,11 @@ pub(crate) fn compute_blend_weight(
 
 fn format_diag_detail(d: &AnimHookDiagnostics, pb: Option<&ActivePlayback>) -> String {
     let hs = rage_anim::hook_state().label();
+    let hits = d.expr_hits + d.skel_hits;
     if let Some(p) = pb {
-        format!("{hs} | {}", format_mmss(p.clip_time_sec))
+        format!("{hs} | {} | {hits} hits", format_mmss(p.clip_time_sec))
     } else {
-        format!("{hs} | {} hits", d.expr_hits + d.skel_hits)
+        format!("{hs} | {hits} hits")
     }
 }
 
@@ -407,11 +413,12 @@ fn format_diag_description(
         _ => String::from("None"),
     };
     format!(
-        "Hook={} (calls={} hits={} skel_hits={} fb={}) | Clip={} | DOFs: body={}/58 face={}/21 written={}",
+        "Hook={} (expr={}/{} skel={}/{} fb={}) | Clip={} | DOFs: body={}/58 face={}/21 written={}",
         rage_anim::hook_state().label(),
-        d.expr_calls,
         d.expr_hits,
+        d.expr_calls,
         d.skel_hits,
+        d.skel_calls,
         if d.using_skel_fallback { "YES" } else { "NO" },
         clip_info,
         d.body_dofs_found,
@@ -573,6 +580,12 @@ fn begin_blend_out(st: &mut ModState, now_ms: u64) {
 }
 
 #[cfg(not(test))]
+fn monotonic_now_us(g: &Game<'_>) -> u64 {
+    let us = viper_rt::sys::now_us();
+    if us > 0 { us } else { g.now_ms().saturating_mul(1000) }
+}
+
+#[cfg(not(test))]
 fn start_clip_playback(
     g: &Game<'_>,
     state: &Rc<RefCell<ModState>>,
@@ -580,8 +593,8 @@ fn start_clip_playback(
     clip_idx: usize,
 ) -> Result<()> {
     let hook_st = rage_anim::install_hooks();
-    if matches!(hook_st, HookState::Failed) {
-        let _ = g.notify("VaM Anim Player: failed to hook RAGE9 animation pass (see viper.log).");
+    if matches!(hook_st, HookState::Failed | HookState::PrologueMismatch) {
+        let _ = g.notify("VaM Anim Player: hook install failed (see viper.log).");
         return Ok(());
     }
 
@@ -623,7 +636,7 @@ fn start_clip_playback(
         return Ok(());
     };
     let rig = rage_anim::read_ped_bind_rig(skel);
-    let now = g.now_ms();
+    let now_us = monotonic_now_us(g);
     let ped_addr = ped.address();
 
     {
@@ -638,7 +651,7 @@ fn start_clip_playback(
             elapsed_in_ms: 0,
             blend_out_start_ms: 0,
             blend_out_from_w: 1.0,
-            last_tick_ms: now,
+            last_tick_us: now_us,
             target_mode,
             locked_ped_addr: ped_addr,
             last_skel_ptr: skel,
@@ -664,7 +677,8 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
     let st_rc = Rc::clone(state);
     let id = g.every(TICK_MS, move |g| {
         rage_anim::validate_pending_desc();
-        let now = g.now_ms();
+        let now_ms = g.now_ms();
+        let now_us = monotonic_now_us(g);
         let mut st = st_rc.borrow_mut();
         if st.playback.is_none() {
             rage_anim::clear_pose();
@@ -672,21 +686,35 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             return Ok(Flow::Stop);
         }
 
-        let (target_mode, locked_addr, cancel_on_move, speed, loop_anim, root_motion, facial, blend_ms) = {
+        let (
+            target_mode,
+            locked_addr,
+            cancel_on_move,
+            menu_open,
+            speed,
+            loop_anim,
+            root_motion,
+            facial,
+            blend_ms,
+            elapsed_in_ms,
+        ) = {
             let pb = st.playback.as_ref().unwrap();
             (
                 pb.target_mode,
                 pb.locked_ped_addr,
                 st.cancel_on_move,
+                st.menu_open,
                 st.speed(),
                 st.loop_anim,
                 st.root_motion,
                 st.facial_enabled,
                 st.blend_ms,
+                pb.elapsed_in_ms,
             )
         };
 
         let Some(ped) = find_target_ped(g, target_mode, locked_addr) else {
+            viper::log!("vam-anim: stopped (target ped lost)");
             rage_anim::clear_pose();
             st.playback = None;
             st.tick_task = None;
@@ -697,15 +725,26 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         let dead = ped.death_state().map(|d| d.is_dead()).unwrap_or(false);
         let in_veh = ped.vehicle().ok().flatten().is_some();
         if dead || in_veh {
+            viper::log!("vam-anim: stopped (dead={dead} in_veh={in_veh})");
             rage_anim::clear_pose();
             st.playback = None;
             st.tick_task = None;
             return Ok(Flow::Stop);
         }
 
-        // Smooth cancel on player movement / combat input.
-        if target_mode == TargetMode::Player && cancel_on_move && player_wants_cancel(g) {
-            begin_blend_out(&mut st, now);
+        // Smooth cancel on player movement / combat input ONLY after startup grace period and
+        // while the VIper menu is closed (prevents Xbox controller `A`/stick menu navigation from
+        // immediately self-cancelling Play on tick 1!).
+        if target_mode == TargetMode::Player
+            && cancel_on_move
+            && !menu_open
+            && elapsed_in_ms >= CANCEL_GRACE_MS
+            && player_wants_cancel(g)
+        {
+            if st.playback.as_ref().is_some_and(|p| p.phase == PlayPhase::Active) {
+                viper::log!("vam-anim: blending out (player movement/combat input)");
+            }
+            begin_blend_out(&mut st, now_ms);
         }
 
         // Refresh bind rig if ped skeleton rebuilt (e.g., outfit change or body pack swap).
@@ -720,17 +759,17 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             }
         }
 
-        // Advance monotonic clip timeline and compute smooth blend weight.
+        // Advance monotonic microsecond timeline and compute smooth blend weight.
         let (phase, clip_time, weight, rig, src_idx, clip_idx) = {
             let pb = st.playback.as_mut().unwrap();
-            let dt_ms = now.saturating_sub(pb.last_tick_ms).min(100);
-            pb.last_tick_ms = now;
-            pb.elapsed_in_ms = pb.elapsed_in_ms.saturating_add(dt_ms);
-            pb.clip_time_sec += (dt_ms as f32 * 0.001) * speed;
+            let dt_us = now_us.saturating_sub(pb.last_tick_us).min(250_000);
+            pb.last_tick_us = now_us;
+            pb.elapsed_in_ms = pb.elapsed_in_ms.saturating_add(dt_us / 1000);
+            pb.clip_time_sec += (dt_us as f32 * 1e-6) * speed;
             let w = compute_blend_weight(
                 pb.phase,
                 pb.elapsed_in_ms,
-                now.saturating_sub(pb.blend_out_start_ms),
+                now_ms.saturating_sub(pb.blend_out_start_ms),
                 pb.blend_out_from_w,
                 blend_ms,
             );
@@ -763,7 +802,8 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
 
         // End-of-clip smooth blend-out when non-looping.
         if !loop_anim && phase == PlayPhase::Active && clip_time >= clip_dur {
-            begin_blend_out(&mut st, now);
+            viper::log!("vam-anim: blending out (clip finished)");
+            begin_blend_out(&mut st, now_ms);
         }
 
         rage_anim::publish_pose(skel, weight, &solved);
@@ -819,18 +859,13 @@ impl VamAnimMenu {
             RootMotionMode::InPlace => "In-Place",
             RootMotionMode::Full => "Full",
         };
-        let folder_hint = st
-            .roots
-            .first()
-            .cloned()
-            .unwrap_or_else(|| String::from("<game>\\mods\\vam_anims\\"));
 
         vec![
             Row::submenu("Browse Animations")
                 .detail(browse_detail)
-                .description(format!(
-                    "Browse VaM .var, .json, and .vama files in {folder_hint}."
-                )),
+                .description(
+                    "Browse VaM .var, .json, and .vama files in <game>\\mods\\vam_anims\\ or %LOCALAPPDATA%\\VIper\\vam_anims\\.",
+                ),
             Row::action(play_label)
                 .detail(play_detail)
                 .description("Plays the last chosen VaM clip or smoothly blends out the currently active animation."),
@@ -848,12 +883,12 @@ impl VamAnimMenu {
             Row::toggle("Facial Expressions", st.facial_enabled)
                 .description("Drive GTA VI native FaceEngine channels (eyelids, jaw, brows, lips) from VaM Face layers."),
             Row::toggle("Cancel on Move", st.cancel_on_move)
-                .description("Automatically blend out when pressing WASD, moving the stick, jumping, aiming, or entering a vehicle."),
+                .description("Automatically blend out when pressing WASD, moving the stick, jumping, aiming, or entering a vehicle (paused while menu is open)."),
             Row::action("Rescan mods\\vam_anims\\")
                 .detail("SCAN")
-                .description(format!(
-                    "Rescan {folder_hint} and %LOCALAPPDATA%\\VIper\\vam_anims\\ for newly dropped .var/.json/.vama files."
-                )),
+                .description(
+                    "Rescan <game>\\mods\\vam_anims\\ and %LOCALAPPDATA%\\VIper\\vam_anims\\ for newly dropped .var/.json/.vama files.",
+                ),
             Row::action("Diagnostics")
                 .detail(format_diag_detail(&diag, pb))
                 .description(format_diag_description(&diag, pb, dur)),
@@ -939,6 +974,7 @@ impl MenuHandler for VamAnimMenu {
     fn open(&mut self, g: &Game<'_>) -> Result<Page> {
         {
             let mut st = self.state.borrow_mut();
+            st.menu_open = true;
             if !st.scanned_once {
                 st.rescan();
             }
@@ -953,6 +989,16 @@ impl MenuHandler for VamAnimMenu {
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
         match event {
+            Event::Closed => {
+                self.state.borrow_mut().menu_open = false;
+            }
+            Event::Left { .. } => {
+                if let Some(p) = menu.page_mut() {
+                    if p.id == PAGE_MAIN {
+                        p.set_rows(self.build_main_rows());
+                    }
+                }
+            }
             Event::Toggled { page: PAGE_MAIN, row, on } => {
                 {
                     let mut st = self.state.borrow_mut();
@@ -1113,9 +1159,12 @@ impl MenuHandler for VamAnimMenu {
 
     fn tick(&mut self, g: &Game<'_>, menu: &mut Menu) {
         let now = g.now_ms();
+        let is_open = menu.is_open();
+        let on_main = menu.page().is_some_and(|p| p.id == PAGE_MAIN);
         let refresh = {
             let mut st = self.state.borrow_mut();
-            if now.saturating_sub(st.last_menu_refresh_ms) >= MENU_REFRESH_MS {
+            st.menu_open = is_open;
+            if on_main && now.saturating_sub(st.last_menu_refresh_ms) >= MENU_REFRESH_MS {
                 st.last_menu_refresh_ms = now;
                 true
             } else {
@@ -1170,10 +1219,11 @@ fn register(m: &mut Mod) {
                 let dummy = ModState::default();
                 load_persisted_settings(g, &dummy, &mut s);
                 s.rescan();
+                let redacted: Vec<String> = s.roots.iter().map(|r| fs_scan::redact_user_path(r)).collect();
                 viper::log!(
                     "vam-anim: v{MOD_VERSION} ready ({} files in {:?})",
                     s.sources.len(),
-                    s.roots
+                    redacted
                 );
             }
             let _ = rage_anim::install_hooks();
