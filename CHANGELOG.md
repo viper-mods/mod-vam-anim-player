@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.0
+
+First stable release of **VaM Animation Player** for GTA VI (VIper):
+
+- **Direct Virt-A-Mate `.var` (ZIP/ZIP64) & `.json` Loader + `.vama` v2 Cache:** Streaming zero-DOM parser for `AcidBubbles.Timeline` (`VamTimeline.AtomPlugin`) supporting `SerializeMode=2` hex (`A/B/C/D`) and `SerializeMode=0/1` dict keyframes, cross-atom filtering, and automatic compact binary `.vama` caching (`20–25x` smaller, `< 5 ms` reload).
+- **Native Pre-Expression & Pre-FK RAGE 9 Pipeline (`0x0011_B580`, `0x04DA_5740`, `0x04DA_4DB0`):** Chained `E9`/`FF 25` hooks with lazy installation and zero-write idle fast-path. Injects real-parent-compensated `SKEL_*` rotations + `FacialTranslation` before `crExpressions::ProcessAll` (so Rockstar natively drives every `RB_*`/`BM_*`/`MH_*`/`SEC_*` corrective helper bone & FaceEngine) and writes `frame_data` before `PoseAndUpdateFused` so `Appearance Menu`, `VI CBBE`, and `spicy_manager`'s 18-bone `soft_genital_rig` run natively on top of the dancing skeleton.
+- **Strand Hair Sync (`smhGroomInstance` @ `0x04ED_DD90`, `0x051F_C540`):** Keeps strand-hair quantization bounds locked to the dancing ped's `SKEL_Head` with a clean one-shot sim reset on stop.
+- **Zero-Snap Full-Body + 30-Finger Orthonormal Hinge-Plane IK (`60–120 FPS`):** Socket-anchored 2-bone IK with pure 1-DOF elbow/knee hinges, C1 soft pole hemisphere guards + body-local Riemannian parallel-transport temporal smoothing (`0` snaps `>40°` across all 40,536 frames of both CuddleMocap scenes), exact ground-plane foot pinning (`0.00 mm` planted floor error), DAZ G2F A-pose wrist calibration, and GTA VI 4-bone palm-inward finger curl (`Finger00..02`, `Finger11..13`..`Finger41..43`).
+- **In-Game Menu & Launcher UI:** Clip browser, Play/Stop, Target (`Player` / `Nearest NPC`), Loop, Speed (`0.25x–2.0x`), Root Motion (`In-Place` / `Full`), Facial Expressions toggle, Cancel on Move, Rescan, privacy-safe `%LOCALAPPDATA%` path display, and live diagnostics.
+
 ## v0.1.0-beta.7
 
 - **Zero-Snap Orthonormal Hinge-Plane Limb Solver (`ik_solver.rs`):** Replaces `shortest_arc` + post-hoc `swing_twist.clamp_angle` (which caused `100°–179°` single-frame twist cliffs whenever axial twist crossed `±180°`) with exact orthonormal hinge-plane alignment (`align_hinge_segment` via `Quat::from_basis_to_basis`) — keeping `SKEL_L/R_Forearm` and `SKEL_L/R_Calf` as pure 1-DOF anatomical hinges while Rockstar's native `RB_L/R_ForeArmRoll` expressions distribute wrist pronation/supination.
