@@ -19,7 +19,7 @@ use crate::math3d::{
 
 /// Binary `.vama` magic and format version.
 pub const VAMA_MAGIC: [u8; 4] = *b"VAMA";
-pub const VAMA_VERSION: u32 = 3;
+pub const VAMA_VERSION: u32 = 4;
 
 /// Default uniform bake sample rate (Hz) for `.vama` clips.
 pub const BAKE_FPS: f32 = 30.0;
@@ -1643,7 +1643,9 @@ fn bake_single_actor_clip(
     fingers_in: &[(usize, Curve)],
     faces_in: &[RawFaceCurve],
     single_static_frame: bool,
-) -> Option<(VamaClip, [f32; 3], Quat)> {
+    atom_ctrl_pos_u: [f32; 3],
+    atom_ctrl_rot_u: Quat,
+) -> Option<VamaClip> {
     ctrls.sort_by_key(|c| c.ctrl as usize);
     let mut ctrl_mask = 0u32;
     for c in &ctrls {
@@ -1661,6 +1663,7 @@ fn bake_single_actor_clip(
     };
     let has_fingers = !fingers_in.is_empty();
     let has_face = !faces_in.is_empty();
+    let has_ctrl_track = ctrls.first().is_some_and(|c| c.ctrl == VamCtrl::Control);
 
     let mut c_hints = vec![[0usize; 7]; ctrls.len()];
     let mut fg_hints = vec![0usize; fingers_in.len()];
@@ -1670,8 +1673,6 @@ fn bake_single_actor_clip(
     let mut anchor_hip_r = [0.0f32, 0.0, 1.0];
     let mut anchor_yaw_rad = 0.0f32;
     let mut min_foot_z = f32::MAX;
-    let mut f0_hip_pos_u = [0.0f32, 1.0, 0.0];
-    let mut f0_hip_rot_u = Quat::IDENTITY;
 
     for fi in 0..frame_count {
         let t = ((fi as f32) / fps).min(dur);
@@ -1680,31 +1681,65 @@ fn bake_single_actor_clip(
         let mut f0_lfoot_r = None;
         let mut f0_rfoot_r = None;
 
+        // Evaluate this actor's dynamic scene-world `control` transform at timestamp `t` (if the
+        // clip animates `VamCtrl::Control`, e.g. multi-segment VaM scenes like `012 Cyber
+        // Striptease` Segments 2 & 3 that move `Girl.control` by +0.85m / +1.00m closer to
+        // `TheDUDE`!), falling back to the atom's static scene `control` storable when absent.
+        let (cp_u, cq_u) = if has_ctrl_track {
+            let c = &ctrls[0];
+            let h = &mut c_hints[0];
+            let cx = if c.x.keys.is_empty() { atom_ctrl_pos_u[0] } else { c.x.eval_cursor(t, &mut h[0]) };
+            let cy = if c.y.keys.is_empty() { atom_ctrl_pos_u[1] } else { c.y.eval_cursor(t, &mut h[1]) };
+            let cz = if c.z.keys.is_empty() { atom_ctrl_pos_u[2] } else { c.z.eval_cursor(t, &mut h[2]) };
+            let cq = if c.rx.keys.is_empty()
+                && c.ry.keys.is_empty()
+                && c.rz.keys.is_empty()
+                && c.rw.keys.is_empty()
+            {
+                atom_ctrl_rot_u
+            } else {
+                let qx = c.rx.eval_cursor(t, &mut h[3]);
+                let qy = c.ry.eval_cursor(t, &mut h[4]);
+                let qz = c.rz.eval_cursor(t, &mut h[5]);
+                let qw = c.rw.eval_cursor(t, &mut h[6]);
+                Quat::new(qx, qy, qz, qw).normalized()
+            };
+            ([cx, cy, cz], cq)
+        } else {
+            (atom_ctrl_pos_u, atom_ctrl_rot_u)
+        };
+
         for (ci, c) in ctrls.iter().enumerate() {
-            let h = &mut c_hints[ci];
-            let px = c.x.eval_cursor(t, &mut h[0]);
-            let py = c.y.eval_cursor(t, &mut h[1]);
-            let pz = c.z.eval_cursor(t, &mut h[2]);
-            let qx = c.rx.eval_cursor(t, &mut h[3]);
-            let qy = c.ry.eval_cursor(t, &mut h[4]);
-            let qz = c.rz.eval_cursor(t, &mut h[5]);
-            let qw = c.rw.eval_cursor(t, &mut h[6]);
-            let q = Quat::new(qx, qy, qz, qw).normalized();
+            let (pos_u, rot_u) = if c.ctrl == VamCtrl::Control {
+                (cp_u, cq_u)
+            } else {
+                let h = &mut c_hints[ci];
+                let px = c.x.eval_cursor(t, &mut h[0]);
+                let py = c.y.eval_cursor(t, &mut h[1]);
+                let pz = c.z.eval_cursor(t, &mut h[2]);
+                let qx = c.rx.eval_cursor(t, &mut h[3]);
+                let qy = c.ry.eval_cursor(t, &mut h[4]);
+                let qz = c.rz.eval_cursor(t, &mut h[5]);
+                let qw = c.rw.eval_cursor(t, &mut h[6]);
+                let q_loc = Quat::new(qx, qy, qz, qw).normalized();
+                // Compose `control`-local body controller into shared scene-world Unity space!
+                let p_scene = v_add(cp_u, cq_u.rotate([px, py, pz]));
+                let q_scene = cq_u.mul(q_loc).normalized();
+                (p_scene, q_scene)
+            };
             packed_ctrls.push(PackedCtrlPose {
-                pos: [px, py, pz],
-                rot_q16: q.pack_i16(),
+                pos: pos_u,
+                rot_q16: rot_u.pack_i16(),
             });
 
-            let pos_r = unity_pos_to_rage([px, py, pz]);
+            let pos_r = unity_pos_to_rage(pos_u);
             if matches!(c.ctrl, VamCtrl::LFoot | VamCtrl::RFoot) && pos_r[2] < min_foot_z {
                 min_foot_z = pos_r[2];
             }
             if fi == 0 {
                 if c.ctrl == VamCtrl::Hip || (c.ctrl == VamCtrl::Pelvis && f0_hip_q.is_none()) {
                     anchor_hip_r = pos_r;
-                    f0_hip_pos_u = [px, py, pz];
-                    f0_hip_rot_u = q;
-                    f0_hip_q = Some(unity_quat_to_rage(q.to_array()));
+                    f0_hip_q = Some(unity_quat_to_rage(rot_u.to_array()));
                 } else if c.ctrl == VamCtrl::LFoot {
                     f0_lfoot_r = Some(pos_r);
                 } else if c.ctrl == VamCtrl::RFoot {
@@ -1750,26 +1785,22 @@ fn bake_single_actor_clip(
         min_foot_z = 0.04;
     }
 
-    Some((
-        VamaClip {
-            name,
-            segment,
-            actor_name,
-            duration_sec: dur,
-            fps,
-            looped,
-            ctrl_mask,
-            has_fingers,
-            has_face,
-            anchor_hip_r,
-            anchor_yaw_rad,
-            min_foot_z,
-            frames,
-            partner: None,
-        },
-        f0_hip_pos_u,
-        f0_hip_rot_u,
-    ))
+    Some(VamaClip {
+        name,
+        segment,
+        actor_name,
+        duration_sec: dur,
+        fps,
+        looped,
+        ctrl_mask,
+        has_fingers,
+        has_face,
+        anchor_hip_r,
+        anchor_yaw_rad,
+        min_foot_z,
+        frames,
+        partner: None,
+    })
 }
 
 fn bake_raw_clips(
@@ -1853,7 +1884,11 @@ fn bake_raw_clips(
             cl.name.clone()
         };
 
-        let Some((mut clip_a, a_hip_loc_u, a_hip_q_loc_u)) = bake_single_actor_clip(
+        let (ap_u, aq_u) = atom_a
+            .map(|pa| (pa.control_pos_u, pa.control_rot_u))
+            .unwrap_or(([0.0; 3], Quat::IDENTITY));
+
+        let Some(mut clip_a) = bake_single_actor_clip(
             cl.owner_atom.clone(),
             clip_name.clone(),
             cl.segment.clone(),
@@ -1864,6 +1899,8 @@ fn bake_raw_clips(
             &cl.fingers,
             &cl.faces,
             false,
+            ap_u,
+            aq_u,
         ) else {
             continue;
         };
@@ -1961,7 +1998,7 @@ fn bake_raw_clips(
                 }
             }
 
-            if let Some((clip_b, b_hip_loc_u, b_hip_q_loc_u)) = bake_single_actor_clip(
+            if let Some(clip_b) = bake_single_actor_clip(
                 pb.atom_id.clone(),
                 clip_name,
                 cl.segment.clone(),
@@ -1972,23 +2009,16 @@ fn bake_raw_clips(
                 &b_fingers,
                 &b_faces,
                 !b_has_anim,
+                pb.control_pos_u,
+                pb.control_rot_u,
             ) {
-                // Compute exact shared scene-world relative placement of Partner B vs Actor A
-                // in Actor A's un-yawed RAGE 9 Z-up character frame (`+X` Right, `+Y` Forward)!
-                let (ap_u, aq_u) = atom_a
-                    .map(|pa| (pa.control_pos_u, pa.control_rot_u))
-                    .unwrap_or(([0.0; 3], Quat::IDENTITY));
-                let (bp_u, bq_u) = (pb.control_pos_u, pb.control_rot_u);
-
-                let a_hip_scene_u = v_add(ap_u, aq_u.rotate(a_hip_loc_u));
-                let a_hip_q_scene_u = aq_u.mul(a_hip_q_loc_u);
-                let b_hip_scene_u = v_add(bp_u, bq_u.rotate(b_hip_loc_u));
-                let b_hip_q_scene_u = bq_u.mul(b_hip_q_loc_u);
-
-                let a_p_r = unity_pos_to_rage(a_hip_scene_u);
-                let b_p_r = unity_pos_to_rage(b_hip_scene_u);
-                let a_yaw = compute_anchor_yaw(unity_quat_to_rage(a_hip_q_scene_u.to_array()), None, None);
-                let b_yaw = compute_anchor_yaw(unity_quat_to_rage(b_hip_q_scene_u.to_array()), None, None);
+                // Both `clip_a` and `clip_b` are already composed into shared scene-world space
+                // (including any per-segment animated `VamCtrl::Control` offsets/rotations!), so
+                // `anchor_hip_r` & `anchor_yaw_rad` directly yield exact relative placement!
+                let a_p_r = clip_a.anchor_hip_r;
+                let b_p_r = clip_b.anchor_hip_r;
+                let a_yaw = clip_a.anchor_yaw_rad;
+                let b_yaw = clip_b.anchor_yaw_rad;
 
                 let delta_xy = [b_p_r[0] - a_p_r[0], b_p_r[1] - a_p_r[1], 0.0];
                 let rel_pos_r = Quat::from_rot_z(-a_yaw).rotate(delta_xy);
@@ -2685,7 +2715,45 @@ mod tests {
                 solved_b.root_delta[2],
             );
 
-            // Bit-exact VAMA v3 round-trip!
+            // Verify ALL 3 segments of `012 Cyber Striptease` compose per-clip `VamCtrl::Control`
+            // so Girl reaches right up to / onto TheDUDE in Segments 1, 2, AND 3 (no 1.0m offset!).
+            for (si, cl) in arch.clips.iter().enumerate() {
+                let p = cl.partner.as_ref().expect("every 012 segment must pair with TheDUDE");
+                let mut min_dist = f32::MAX;
+                let q_unyaw = Quat::from_rot_z(-cl.anchor_yaw_rad);
+                for fi in (0..cl.frames.len()).step_by(5) {
+                    let sf = cl.sample(fi as f32 / cl.fps, Some(false));
+                    let hp = sf.ctrls[VamCtrl::Hip as usize];
+                    if hp.present {
+                        let hr = unity_pos_to_rage(hp.pos_u);
+                        let rel_xy = q_unyaw.rotate([hr[0] - cl.anchor_hip_r[0], hr[1] - cl.anchor_hip_r[1], 0.0]);
+                        let dx = rel_xy[0] - p.rel_pos_r[0];
+                        let dy = rel_xy[1] - p.rel_pos_r[1];
+                        let dd = crate::math3d::sqrt_f32(dx * dx + dy * dy);
+                        if dd < min_dist { min_dist = dd; }
+                    }
+                }
+                let t0_dist = crate::math3d::sqrt_f32(
+                    p.rel_pos_r[0] * p.rel_pos_r[0] + p.rel_pos_r[1] * p.rel_pos_r[1],
+                );
+                println!(
+                    "[PAIRED SEG {}] 012 {}/{}: rel=({:+.3},{:+.3})m dist0={t0_dist:.3}m yaw={:+.1}deg | min_hip_dist_to_DUDE={min_dist:.3}m",
+                    si + 1,
+                    cl.segment,
+                    cl.name,
+                    p.rel_pos_r[0],
+                    p.rel_pos_r[1],
+                    p.rel_yaw_rad.to_degrees(),
+                );
+                assert!(
+                    min_dist < 0.45,
+                    "Segment {} ({}) failed to compose VamCtrl::Control — min_dist={min_dist:.3}m (expected < 0.45m)",
+                    si + 1,
+                    cl.name
+                );
+            }
+
+            // Bit-exact VAMA v4 round-trip!
             let bin = arch.to_bytes();
             assert!(VamaArchive::matches_source_stamp(&bin, bytes.len() as u64, 123));
             let decoded = VamaArchive::from_bytes(&bin).expect("decode VAMA v3");

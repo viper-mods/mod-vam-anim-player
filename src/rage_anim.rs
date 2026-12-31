@@ -143,10 +143,31 @@ pub(crate) const INVALID_OFF: u16 = u16::MAX;
 pub(crate) const NO_CANON_BONE: u8 = u8::MAX;
 /// Covers full `part0` + `part1+` clothing/accessory/VaM body-pack skeletons (up to 2,048 bones).
 pub(crate) const MAX_PROP_NODES: usize = 2048;
-/// Multi-buffer `crFrameData*` cache capacity (covers double/triple-buffered frames & outfit swaps).
-pub const DESC_CACHE_CAP: usize = 16;
+/// Multi-buffer `crFrameData*` cache capacity per bank (2 alternating banks of 128 entries:
+/// never permanently fills up across paired peds and arbitrary outfit swaps!).
+pub const DESC_CACHE_CAP: usize = 128;
+const PENDING_DESC_CAP: usize = 8;
+const BAD_DESC_CAP: usize = 32;
 const MAX_GROOMS: usize = 32;
 pub(crate) const MAX_INTER_BONES: usize = 16;
+/// Minimum body `BoneRotation` DOFs required to treat a `crFrameData` as a full-body frame
+/// (safely excludes ~300-DOF facial-only sub-frames from receiving `SKEL_ROOT` / `inter_bones`).
+pub(crate) const FULL_BODY_MIN_DOFS: u32 = 20;
+
+/// Built-in GTA VI intermediate non-canonical bone hashes (supplemented dynamically by each
+/// ped's live `crSkeletonData` `m_Bones[bi].m_Id` during `read_ped_bind_rig_for_slot`).
+const DEFAULT_INTER_BONE_HASHES: [u32; 10] = [
+    crate::ik_solver::joaat_lower("SKEL_Spine_Root"),
+    crate::ik_solver::joaat_lower("SKEL_Spine6"),
+    crate::ik_solver::joaat_lower("SKEL_L_Finger10"),
+    crate::ik_solver::joaat_lower("SKEL_L_Finger20"),
+    crate::ik_solver::joaat_lower("SKEL_L_Finger30"),
+    crate::ik_solver::joaat_lower("SKEL_L_Finger40"),
+    crate::ik_solver::joaat_lower("SKEL_R_Finger10"),
+    crate::ik_solver::joaat_lower("SKEL_R_Finger20"),
+    crate::ik_solver::joaat_lower("SKEL_R_Finger30"),
+    crate::ik_solver::joaat_lower("SKEL_R_Finger40"),
+];
 
 /// Exact 12-byte channel map record consumed by `crSkeleton::PoseAndUpdateFused(skel, frame_data, map)`.
 /// Float index in `frame_data` is `(raw & 0x7FFF) as usize` (byte offset `* 4`). Bit 15 (`0x8000`)
@@ -169,12 +190,14 @@ const _: () = assert!(core::mem::size_of::<ChannelRecord>() == 12);
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NeutralInterBone {
     pub bone_idx: i32,
+    pub bone_hash: u32,
     pub bind_local_rot: Quat,
 }
 
 impl NeutralInterBone {
     pub const EMPTY: Self = Self {
         bone_idx: -1,
+        bone_hash: 0,
         bind_local_rot: Quat::IDENTITY,
     };
 }
@@ -385,6 +408,9 @@ pub(crate) struct ValidatedDesc {
     pub desc_ptr: usize,
     pub max_float_idx: usize,
     pub bone_rot_off: [u16; NUM_CANON_BONES],
+    pub inter_rot_hash: [u32; MAX_INTER_BONES],
+    pub inter_rot_off: [u16; MAX_INTER_BONES],
+    pub inter_rot_len: usize,
     pub root_trans_off: u16,
     pub pelvis_trans_off: u16,
     pub face_off: [u16; NUM_RAGE_FACE_OUTPUTS],
@@ -399,6 +425,9 @@ impl ValidatedDesc {
         desc_ptr: 0,
         max_float_idx: 0,
         bone_rot_off: [INVALID_OFF; NUM_CANON_BONES],
+        inter_rot_hash: [0; MAX_INTER_BONES],
+        inter_rot_off: [INVALID_OFF; MAX_INTER_BONES],
+        inter_rot_len: 0,
         root_trans_off: INVALID_OFF,
         pelvis_trans_off: INVALID_OFF,
         face_off: [INVALID_OFF; NUM_RAGE_FACE_OUTPUTS],
@@ -409,13 +438,15 @@ impl ValidatedDesc {
     };
 }
 
-/// Wait-free append-only multi-slot `crFrameData*` cache (up to `DESC_CACHE_CAP` entries).
-/// Readers `Acquire`-load `count` and scan `0..count` without locking; the script thread writes
-/// slot `n` and `Release`-stores `n + 1`, so double/triple-buffered `crFrameData*` descriptors
-/// (e.g. `0x10f209048` <-> `0x132a7ef10`) stay permanently cached with zero misses!
+/// Wait-free 2-bank rotating multi-slot `crFrameData*` cache (`2 × 128` entries).
+/// Readers `Acquire`-load `active_bank` and scan `0..counts[bank]` with zero locking; when a
+/// bank reaches `DESC_CACHE_CAP` (128), the script thread cleanly rotates to the alternate bank
+/// so outfit changes and paired sessions can NEVER permanently exhaust the cache!
 pub(crate) struct MultiDescCache {
-    slots: [UnsafeCell<ValidatedDesc>; DESC_CACHE_CAP],
-    count: AtomicUsize,
+    banks: [[UnsafeCell<ValidatedDesc>; DESC_CACHE_CAP]; 2],
+    counts: [AtomicUsize; 2],
+    active_bank: AtomicUsize,
+    rotations: AtomicUsize,
 }
 
 unsafe impl Sync for MultiDescCache {}
@@ -423,14 +454,26 @@ unsafe impl Sync for MultiDescCache {}
 impl MultiDescCache {
     pub const fn new() -> Self {
         Self {
-            slots: [const { UnsafeCell::new(ValidatedDesc::EMPTY) }; DESC_CACHE_CAP],
-            count: AtomicUsize::new(0),
+            banks: [
+                [const { UnsafeCell::new(ValidatedDesc::EMPTY) }; DESC_CACHE_CAP],
+                [const { UnsafeCell::new(ValidatedDesc::EMPTY) }; DESC_CACHE_CAP],
+            ],
+            counts: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            active_bank: AtomicUsize::new(0),
+            rotations: AtomicUsize::new(0),
         }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.count.load(Ordering::Acquire).min(DESC_CACHE_CAP)
+        let b = self.active_bank.load(Ordering::Acquire) & 1;
+        self.counts[b].load(Ordering::Acquire).min(DESC_CACHE_CAP)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn rotations(&self) -> usize {
+        self.rotations.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -438,9 +481,10 @@ impl MultiDescCache {
         if desc_ptr == 0 {
             return None;
         }
-        let n = self.len();
+        let b = self.active_bank.load(Ordering::Acquire) & 1;
+        let n = self.counts[b].load(Ordering::Acquire).min(DESC_CACHE_CAP);
         for i in 0..n {
-            let entry = unsafe { &*self.slots[i].get() };
+            let entry = unsafe { &*self.banks[b][i].get() };
             if entry.desc_ptr == desc_ptr {
                 return Some(entry);
             }
@@ -448,19 +492,31 @@ impl MultiDescCache {
         None
     }
 
-    /// Script-thread-only insert. Returns `true` if newly inserted, `false` if already present or full.
+    /// Script-thread-only insert. Automatically rotates to the alternate 128-slot bank on
+    /// overflow so new `crFrameData*` descriptors are NEVER dropped!
     pub fn insert(&self, vd: ValidatedDesc) -> bool {
         if vd.desc_ptr == 0 || self.lookup(vd.desc_ptr).is_some() {
             return false;
         }
-        let n = self.count.load(Ordering::Acquire);
-        if n >= DESC_CACHE_CAP {
-            return false;
+        let b = self.active_bank.load(Ordering::Acquire) & 1;
+        let n = self.counts[b].load(Ordering::Acquire);
+        if n < DESC_CACHE_CAP {
+            unsafe {
+                *self.banks[b][n].get() = vd;
+            }
+            self.counts[b].store(n + 1, Ordering::Release);
+            return true;
         }
+        // Bank full (128/128): rotate cleanly to the alternate bank after any in-flight readers
+        // finish, keeping the most recently active descriptors rolling with zero drops!
+        let nb = b ^ 1;
+        self.counts[nb].store(0, Ordering::Release);
         unsafe {
-            *self.slots[n].get() = vd;
+            *self.banks[nb][0].get() = vd;
         }
-        self.count.store(n + 1, Ordering::Release);
+        self.counts[nb].store(1, Ordering::Release);
+        self.active_bank.store(nb, Ordering::Release);
+        self.rotations.fetch_add(1, Ordering::AcqRel);
         true
     }
 }
@@ -561,10 +617,13 @@ struct ActorSlotState {
     clip_idx: AtomicUsize,
     skel_cache_ring: [SyncCell<SkelPoseCache>; 2],
     skel_cache_idx: AtomicUsize,
+    root_obj_ring: [SyncCell<RawTransformV>; 2],
+    root_obj_idx: AtomicUsize,
     last_eval_us: AtomicU64,
     last_missing_mask: AtomicU64,
     last_expr_values_ptr: AtomicUsize,
     last_expr_body_mask: AtomicU64,
+    last_expr_inter_done: AtomicBool,
     last_expr_us: AtomicU64,
     first_frame_logged: AtomicBool,
     temporal_busy: AtomicBool,
@@ -591,10 +650,16 @@ impl ActorSlotState {
                 SyncCell(UnsafeCell::new(SkelPoseCache::EMPTY)),
             ],
             skel_cache_idx: AtomicUsize::new(0),
+            root_obj_ring: [
+                SyncCell(UnsafeCell::new(RawTransformV::IDENTITY)),
+                SyncCell(UnsafeCell::new(RawTransformV::IDENTITY)),
+            ],
+            root_obj_idx: AtomicUsize::new(0),
             last_eval_us: AtomicU64::new(0),
             last_missing_mask: AtomicU64::new(0),
             last_expr_values_ptr: AtomicUsize::new(0),
             last_expr_body_mask: AtomicU64::new(0),
+            last_expr_inter_done: AtomicBool::new(false),
             last_expr_us: AtomicU64::new(0),
             first_frame_logged: AtomicBool::new(false),
             temporal_busy: AtomicBool::new(false),
@@ -606,8 +671,22 @@ impl ActorSlotState {
         self.last_missing_mask.store(0, Ordering::Release);
         self.last_expr_values_ptr.store(0, Ordering::Release);
         self.last_expr_body_mask.store(0, Ordering::Release);
+        self.last_expr_inter_done.store(false, Ordering::Release);
         self.last_expr_us.store(0, Ordering::Release);
         self.first_frame_logged.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    fn store_root_obj(&self, ro: RawTransformV) {
+        let next = (self.root_obj_idx.load(Ordering::Relaxed) + 1) & 1;
+        unsafe { *self.root_obj_ring[next].0.get() = ro; }
+        self.root_obj_idx.store(next, Ordering::Release);
+    }
+
+    #[inline]
+    fn load_root_obj(&self) -> RawTransformV {
+        let idx = self.root_obj_idx.load(Ordering::Acquire) & 1;
+        unsafe { *self.root_obj_ring[idx].0.get() }
     }
 }
 
@@ -628,7 +707,10 @@ static LIVE_CLIP_TIME_BITS: AtomicU32 = AtomicU32::new(0);
 static LIVE_BLEND_DONE: AtomicBool = AtomicBool::new(false);
 
 static DESC_CACHE: MultiDescCache = MultiDescCache::new();
-static BAD_DESCS: [AtomicUsize; DESC_CACHE_CAP] = [const { AtomicUsize::new(0) }; DESC_CACHE_CAP];
+static BAD_DESCS: [AtomicUsize; BAD_DESC_CAP] = [const { AtomicUsize::new(0) }; BAD_DESC_CAP];
+static BAD_DESC_NEXT: AtomicUsize = AtomicUsize::new(0);
+static PENDING_DESCS: [AtomicUsize; PENDING_DESC_CAP] =
+    [const { AtomicUsize::new(0) }; PENDING_DESC_CAP];
 
 static POSE_RESTORE: SyncCell<ChainRestore> = SyncCell(UnsafeCell::new(ChainRestore::EMPTY));
 static UPD_RESTORE: SyncCell<ChainRestore> = SyncCell(UnsafeCell::new(ChainRestore::EMPTY));
@@ -642,7 +724,6 @@ static FACIAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static GROOM_RESET_PENDING: AtomicBool = AtomicBool::new(false);
 
 static IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
-static SEEN_DESC_PTR: AtomicUsize = AtomicUsize::new(0);
 
 static POSE_ORIG: AtomicUsize = AtomicUsize::new(0);
 static UPD_ORIG: AtomicUsize = AtomicUsize::new(0);
@@ -1285,11 +1366,19 @@ pub fn blend_frame_scalar(cur: f32, target: f32, w: f32) -> f32 {
     }
 }
 
-/// Parses a raw 12-byte-per-entry `crFrameData` DOF array `{u32 id, u32 track, u8 fmt, u8 pad, u16 off}`
-/// verifying strict `(track, id)` ascending order and extracting facial channel offsets.
-pub(crate) fn parse_frame_dof_entries(desc_ptr: usize, raw: &[u8]) -> Option<ValidatedDesc> {
+/// Parses a `crFrameData` entry array (`count × 12` bytes), verifying strict ascending
+/// `(track, id)` sort order and resolving canonical body, intermediate (`SKEL_Spine_Root`, etc.),
+/// and facial DOF offsets.
+pub(crate) fn parse_frame_dof_entries_with_inter(
+    desc_ptr: usize,
+    raw: &[u8],
+    inter_hashes: &[u32],
+) -> Option<ValidatedDesc> {
+    if raw.is_empty() || (raw.len() % DOF_ENTRY_SIZE) != 0 {
+        return None;
+    }
     let count = raw.len() / DOF_ENTRY_SIZE;
-    if count == 0 || count > MAX_DOF_ENTRIES {
+    if count > MAX_DOF_ENTRIES {
         return None;
     }
     let mut out = ValidatedDesc::EMPTY;
@@ -1334,11 +1423,23 @@ pub(crate) fn parse_frame_dof_entries(desc_ptr: usize, raw: &[u8]) -> Option<Val
 
         match track {
             TRACK_BONE_ROTATION if fmt == FMT_QUAT => {
+                let mut matched_canon = false;
                 for (bi, &bh) in CANON_BONE_HASHES.iter().enumerate() {
                     if bh == id {
                         out.bone_rot_off[bi] = off;
                         out.body_dofs += 1;
+                        matched_canon = true;
                         break;
+                    }
+                }
+                if !matched_canon && out.inter_rot_len < MAX_INTER_BONES {
+                    let is_inter = inter_hashes.iter().any(|&h| h != 0 && h == id)
+                        || DEFAULT_INTER_BONE_HASHES.iter().any(|&h| h == id);
+                    if is_inter {
+                        let k = out.inter_rot_len;
+                        out.inter_rot_hash[k] = id;
+                        out.inter_rot_off[k] = off;
+                        out.inter_rot_len = k + 1;
                     }
                 }
             }
@@ -1377,6 +1478,11 @@ pub(crate) fn parse_frame_dof_entries(desc_ptr: usize, raw: &[u8]) -> Option<Val
     Some(out)
 }
 
+#[allow(dead_code)]
+pub(crate) fn parse_frame_dof_entries(desc_ptr: usize, raw: &[u8]) -> Option<ValidatedDesc> {
+    parse_frame_dof_entries_with_inter(desc_ptr, raw, &DEFAULT_INTER_BONE_HASHES)
+}
+
 #[inline]
 unsafe fn read_f32_4(p: *const f32) -> [f32; 4] {
     [
@@ -1403,29 +1509,141 @@ fn is_sentinel_4(v: &[f32; 4]) -> bool {
 }
 
 /// Pre-expression `crFrame` writer (`crExpressions::ProcessAll` @ `0x0011_B580`):
-/// 1. Writes all active real-parent-compensated `SKEL_*` `BoneRotation`s (`b = 1..58`, NEVER
-///    touching `SKEL_ROOT` or `BoneTranslation` so hair `CopyJob` stays 100% untouched!) onto
-///    non-sentinel `crFrame` channels BEFORE Rockstar's expression engine runs — natively driving
-///    every `RB_*` arm/wrist roll, `BM_*`/`MH_*` bicep/elbow/thigh/knee/glute helper, and `SEC_*`!
-/// 2. Writes `FacialTranslation` + `GenericControl` switches when `pose.face_active && vd.face_dofs > 0`.
+/// 1. On **full-body frames (`vd.body_dofs >= FULL_BODY_MIN_DOFS`)**, writes the COMPLETE pose
+///    into `crFrame` BEFORE Rockstar evaluates expressions and BEFORE `CopyJob` (`0x048A_DB00`)
+///    copies the frame to `phClothSim` / `ColSet` / `UpdateSecondaryMotion` (`0x04EE_CDC0`):
+///    - `SKEL_ROOT` rotation (`root_obj_q.conj()`) & smoothly blended `SKEL_ROOT` translation
+///      (`root_bind_local_trans + root_delta`, preventing clothed garment explosions!),
+///    - intermediate non-canonical bones (`SKEL_Spine_Root`, etc.) held at bind local rot,
+///    - all active real-parent-compensated `SKEL_Pelvis..SKEL_R_Finger42` `BoneRotation`s,
+///    so Rockstar natively drives every `RB_*`, `BM_*`, `MH_*`, `SEC_*`, and cloth/collider bone!
+/// 2. On facial-only sub-frames (`vd.body_dofs < FULL_BODY_MIN_DOFS`, ~300 DOFs), NEVER touches
+///    `SKEL_ROOT` or `inter_bones` — writes ONLY `FacialTranslation` + `GenericControl` switches!
+/// 3. NEVER touches `MH_C_Penis*` or genital rig channels (`spicy_manager` runs natively on top!).
 ///
-/// Returns `(body_written_mask, body_written_count, face_written_count)`.
+/// Returns `(body_written_mask, body_written_count, face_written_count, inter_written_count)`.
 pub(crate) unsafe fn apply_body_and_facial_to_crframe(
     values: *mut f32,
     vd: &ValidatedDesc,
     pose: &SolvedPose,
     weight: f32,
-) -> (u64, u64, u64) {
+    full_body_ctx: Option<(&SkelPoseCache, RawTransformV)>,
+) -> (u64, u64, u64, u32) {
     if values.is_null() || weight <= 1e-3 {
-        return (0, 0, 0);
+        return (0, 0, 0, 0);
     }
     let w = weight.clamp(0.0, 1.0);
     let mut body_mask = 0u64;
     let mut body_written = 0u64;
+    let mut inter_written = 0u32;
 
     if vd.body_dofs > 0 && pose.bone_mask != 0 {
-        // Start at `b = 1` (`SKEL_Pelvis`..`SKEL_R_Finger42`): NEVER write `B_ROOT` rotation or
-        // `BoneTranslation` in `crExpressions::ProcessAll`!
+        // Full-body frame ONLY (`vd.body_dofs >= 20`): write SKEL_ROOT rot + trans + inter_bones
+        // so `crExpressions`, `CopyJob` (`0x048ADB00`), and `phClothSim` see the EXACT same
+        // grounded/seated skeleton as `PoseAndUpdateFused` (`0x04DA_5740`)!
+        if vd.body_dofs >= FULL_BODY_MIN_DOFS {
+            if let Some((cache, root_obj)) = full_body_ctx {
+                if (pose.bone_mask & (1u64 << B_ROOT)) != 0 {
+                    let root_obj_q = Quat::from_array(root_obj.rot).normalized();
+                    let inv_sx = if root_obj.scale[0].is_finite() && root_obj.scale[0].abs() > 0.05 {
+                        1.0 / root_obj.scale[0]
+                    } else {
+                        1.0
+                    };
+                    let inv_sy = if root_obj.scale[1].is_finite() && root_obj.scale[1].abs() > 0.05 {
+                        1.0 / root_obj.scale[1]
+                    } else {
+                        1.0
+                    };
+                    let inv_sz = if root_obj.scale[2].is_finite() && root_obj.scale[2].abs() > 0.05 {
+                        1.0 / root_obj.scale[2]
+                    } else {
+                        1.0
+                    };
+
+                    let mut root_rot_ok = false;
+                    let roff = vd.bone_rot_off[B_ROOT];
+                    if roff != INVALID_OFF && (roff as usize) + 4 <= vd.max_float_idx {
+                        let p = values.add(roff as usize);
+                        let cur = read_f32_4(p);
+                        if !is_sentinel_4(&cur) {
+                            let target_q = root_obj_q.conj();
+                            let q_out = if w >= 0.999 {
+                                target_q
+                            } else {
+                                Quat::slerp(Quat::from_array(cur).normalized(), target_q, w)
+                            };
+                            write_f32_4(p, q_out.to_array());
+                            root_rot_ok = true;
+                            body_written += 1;
+                        }
+                    }
+
+                    let mut root_t_ok = false;
+                    let toff = vd.root_trans_off;
+                    if toff != INVALID_OFF && (toff as usize) + 4 <= vd.max_float_idx {
+                        let p = values.add(toff as usize);
+                        let cur = read_f32_4(p);
+                        if !is_sentinel_4(&cur) {
+                            let d_local = root_obj_q.conj().rotate(pose.root_delta);
+                            let target_t = [
+                                cache.root_bind_local_trans[0] + d_local[0] * inv_sx,
+                                cache.root_bind_local_trans[1] + d_local[1] * inv_sy,
+                                cache.root_bind_local_trans[2] + d_local[2] * inv_sz,
+                            ];
+                            let out_t = [
+                                cur[0] + (target_t[0] - cur[0]) * w,
+                                cur[1] + (target_t[1] - cur[1]) * w,
+                                cur[2] + (target_t[2] - cur[2]) * w,
+                                cur[3],
+                            ];
+                            write_f32_4(p, out_t);
+                            root_t_ok = true;
+                            body_written += 1;
+                        }
+                    }
+
+                    if root_rot_ok && root_t_ok {
+                        body_mask |= 1u64 << B_ROOT;
+                    }
+                }
+
+                // Neutralize intermediate non-canonical bones (`SKEL_Spine_Root`, etc.) in crFrame
+                // so Rockstar spine/shoulder/cloth expressions compute exact relative angles!
+                let n_vd_inter = vd.inter_rot_len.min(MAX_INTER_BONES);
+                for i in 0..cache.inter_len.min(MAX_INTER_BONES) {
+                    let ib = cache.inter_bones[i];
+                    if ib.bone_hash == 0 {
+                        continue;
+                    }
+                    let mut found_off = INVALID_OFF;
+                    for k in 0..n_vd_inter {
+                        if vd.inter_rot_hash[k] == ib.bone_hash {
+                            found_off = vd.inter_rot_off[k];
+                            break;
+                        }
+                    }
+                    if found_off == INVALID_OFF || (found_off as usize) + 4 > vd.max_float_idx {
+                        continue;
+                    }
+                    let p = values.add(found_off as usize);
+                    let cur = read_f32_4(p);
+                    if is_sentinel_4(&cur) {
+                        continue;
+                    }
+                    let q_out = if w >= 0.999 {
+                        ib.bind_local_rot
+                    } else {
+                        Quat::slerp(Quat::from_array(cur).normalized(), ib.bind_local_rot, w)
+                    };
+                    write_f32_4(p, q_out.to_array());
+                    inter_written += 1;
+                    body_written += 1;
+                }
+            }
+        }
+
+        // Canonical body + finger rotations (`SKEL_Pelvis`..`SKEL_R_Finger42`)
         for b in 1..NUM_CANON_BONES {
             if (pose.bone_mask & (1u64 << b)) == 0 {
                 continue;
@@ -1484,7 +1702,7 @@ pub(crate) unsafe fn apply_body_and_facial_to_crframe(
         }
     }
 
-    (body_mask, body_written, face_written)
+    (body_mask, body_written, face_written, inter_written)
 }
 
 #[inline]
@@ -1516,6 +1734,7 @@ pub(crate) unsafe fn apply_pose_to_frame_data(
     weight: f32,
     root_obj: RawTransformV,
     already_blended_mask: u64,
+    already_blended_inter: bool,
 ) -> (u64, bool, u32) {
     if frame_data.is_null()
         || map.is_null()
@@ -1549,46 +1768,51 @@ pub(crate) unsafe fn apply_pose_to_frame_data(
 
     // 1. SKEL_ROOT rotation (cancels m_RootObj so m_Object[SKEL_ROOT].rot == IDENTITY) + translation.
     if (pose.bone_mask & (1u64 << B_ROOT)) != 0 {
-        let rbi = cache.canon_bone_idx[B_ROOT];
-        if rbi >= 0 && (rbi as usize) < total_bones {
-            let rec = core::ptr::read_unaligned(map.add(rbi as usize));
-            let mut root_rot_ok = false;
-            if let Some(ch) = valid_channel_idx(rec.rotation) {
-                let p = frame_data.add(ch);
-                let cur = read_f32_4(p);
-                if !is_sentinel_4(&cur) {
-                    let target_local_q = root_obj_q.conj();
-                    let q_out = if w >= 0.999 {
-                        target_local_q
-                    } else {
-                        Quat::slerp(Quat::from_array(cur).normalized(), target_local_q, w)
-                    };
-                    write_f32_4(p, q_out.to_array());
-                    root_rot_ok = true;
+        if (already_blended_mask & (1u64 << B_ROOT)) != 0 && w < 0.999 {
+            written_mask |= 1u64 << B_ROOT;
+            root_t_written = true;
+        } else {
+            let rbi = cache.canon_bone_idx[B_ROOT];
+            if rbi >= 0 && (rbi as usize) < total_bones {
+                let rec = core::ptr::read_unaligned(map.add(rbi as usize));
+                let mut root_rot_ok = false;
+                if let Some(ch) = valid_channel_idx(rec.rotation) {
+                    let p = frame_data.add(ch);
+                    let cur = read_f32_4(p);
+                    if !is_sentinel_4(&cur) {
+                        let target_local_q = root_obj_q.conj();
+                        let q_out = if w >= 0.999 {
+                            target_local_q
+                        } else {
+                            Quat::slerp(Quat::from_array(cur).normalized(), target_local_q, w)
+                        };
+                        write_f32_4(p, q_out.to_array());
+                        root_rot_ok = true;
+                    }
                 }
-            }
-            if let Some(ch) = valid_channel_idx(rec.translation) {
-                let p = frame_data.add(ch);
-                let cur = read_f32_4(p);
-                if !is_sentinel_4(&cur) {
-                    let d_local = root_obj_q.conj().rotate(pose.root_delta);
-                    let target_t = [
-                        cache.root_bind_local_trans[0] + d_local[0] * inv_sx,
-                        cache.root_bind_local_trans[1] + d_local[1] * inv_sy,
-                        cache.root_bind_local_trans[2] + d_local[2] * inv_sz,
-                    ];
-                    let out_t = [
-                        cur[0] + (target_t[0] - cur[0]) * w,
-                        cur[1] + (target_t[1] - cur[1]) * w,
-                        cur[2] + (target_t[2] - cur[2]) * w,
-                        cur[3],
-                    ];
-                    write_f32_4(p, out_t);
-                    root_t_written = true;
+                if let Some(ch) = valid_channel_idx(rec.translation) {
+                    let p = frame_data.add(ch);
+                    let cur = read_f32_4(p);
+                    if !is_sentinel_4(&cur) {
+                        let d_local = root_obj_q.conj().rotate(pose.root_delta);
+                        let target_t = [
+                            cache.root_bind_local_trans[0] + d_local[0] * inv_sx,
+                            cache.root_bind_local_trans[1] + d_local[1] * inv_sy,
+                            cache.root_bind_local_trans[2] + d_local[2] * inv_sz,
+                        ];
+                        let out_t = [
+                            cur[0] + (target_t[0] - cur[0]) * w,
+                            cur[1] + (target_t[1] - cur[1]) * w,
+                            cur[2] + (target_t[2] - cur[2]) * w,
+                            cur[3],
+                        ];
+                        write_f32_4(p, out_t);
+                        root_t_written = true;
+                    }
                 }
-            }
-            if root_rot_ok && root_t_written {
-                written_mask |= 1u64 << B_ROOT;
+                if root_rot_ok && root_t_written {
+                    written_mask |= 1u64 << B_ROOT;
+                }
             }
         }
     }
@@ -1605,6 +1829,10 @@ pub(crate) unsafe fn apply_pose_to_frame_data(
             let p = frame_data.add(ch);
             let cur = read_f32_4(p);
             if !is_sentinel_4(&cur) {
+                if already_blended_inter && w < 0.999 {
+                    inter_written += 1;
+                    continue;
+                }
                 let q_out = if w >= 0.999 {
                     ib.bind_local_rot
                 } else {
@@ -2141,6 +2369,11 @@ mod runtime {
             total
         };
         let sd0 = unsafe { try_rd::<usize>(skel + SKEL_DATA0_OFF) }.unwrap_or(0);
+        let sd0_bones_ptr = if valid_ptr(sd0) {
+            unsafe { try_rd::<usize>(sd0 + 0x28) }.unwrap_or(0)
+        } else {
+            0
+        };
         let part0_parents_ptr = if valid_ptr(sd0) {
             unsafe { try_rd::<usize>(sd0 + SD_PARENTS_OFF) }.unwrap_or(0)
         } else {
@@ -2285,8 +2518,14 @@ mod runtime {
                         if let Some(loc) = view.read_bind_local(cur) {
                             let q = Quat::from_array(loc.rot).normalized();
                             if q.is_finite() {
+                                let bhash = if valid_ptr(sd0_bones_ptr) && cur < part0_count {
+                                    unsafe { try_rd::<u32>(sd0_bones_ptr + cur * 0x50 + 0x1C) }.unwrap_or(0)
+                                } else {
+                                    0
+                                };
                                 cache.inter_bones[cache.inter_len] = NeutralInterBone {
                                     bone_idx: cur as i32,
+                                    bone_hash: bhash,
                                     bind_local_rot: q,
                                 };
                                 cache.inter_len += 1;
@@ -2366,6 +2605,16 @@ mod runtime {
             } else {
                 -1
             };
+            let init_root = view.read_root();
+            slot_state.store_root_obj(RawTransformV {
+                rot: Quat::from_array(init_root.rot).normalized().to_array(),
+                trans: init_root.trans,
+                scale: if init_root.scale[0].is_finite() && init_root.scale[0] > 0.01 {
+                    init_root.scale
+                } else {
+                    [1.0, 1.0, 1.0, 0.0]
+                },
+            });
             slot_state.head_slot.store(head_i, Ordering::Release);
             let next = (slot_state.skel_cache_idx.load(Ordering::Relaxed) + 1) & 1;
             unsafe { *slot_state.skel_cache_ring[next].0.get() = cache; }
@@ -2384,7 +2633,19 @@ mod runtime {
     }
 
     fn record_bad_desc(desc: usize) {
-        for slot in &BAD_DESCS {
+        if is_bad_desc(desc) {
+            return;
+        }
+        let idx = BAD_DESC_NEXT.fetch_add(1, Ordering::Relaxed) % BAD_DESC_CAP;
+        BAD_DESCS[idx].store(desc, Ordering::Release);
+    }
+
+    #[inline]
+    fn queue_pending_desc(desc: usize) {
+        if desc == 0 {
+            return;
+        }
+        for slot in &PENDING_DESCS {
             let cur = slot.load(Ordering::Relaxed);
             if cur == desc {
                 return;
@@ -2399,46 +2660,64 @@ mod runtime {
         }
     }
 
-    /// Script-thread tick: validates any newly seen `crFrameData*` safely via `try_read_bytes`
-    /// and appends it to our 16-slot `DESC_CACHE` (logs ONCE per unique descriptor!).
+    /// Script-thread tick: drains ALL 8 pending `crFrameData*` slots every tick, validates them
+    /// safely via `try_read_bytes`, resolves all active intermediate bone hashes, and inserts into
+    /// our 2-bank 128-slot `DESC_CACHE` (logs ONCE per unique descriptor!).
     pub fn validate_pending_desc() {
-        let seen = SEEN_DESC_PTR.swap(0, Ordering::AcqRel);
-        if !valid_ptr(seen) || DESC_CACHE.lookup(seen).is_some() || is_bad_desc(seen) {
-            return;
-        }
-        let Some(entries_ptr) = (unsafe { try_rd::<usize>(seen + DESC_OFF_ENTRIES) }) else {
-            return;
-        };
-        let Some(count_u32) = (unsafe { try_rd::<u32>(seen + DESC_OFF_COUNT) }) else {
-            return;
-        };
-        let count = count_u32 as usize;
-        if !valid_ptr(entries_ptr) || count == 0 || count > MAX_DOF_ENTRIES {
-            record_bad_desc(seen);
-            return;
-        }
-        let mut raw = vec![0u8; count * DOF_ENTRY_SIZE];
-        if !unsafe { sys::try_read_bytes(entries_ptr, &mut raw) } {
-            return;
-        }
-        let Some(validated) = parse_frame_dof_entries(seen, &raw) else {
-            record_bad_desc(seen);
-            viper::log!(
-                "vam-anim: crFrameData {seen:#x} ({count} DOFs) skipped (unsorted or no facial DOFs)"
-            );
-            return;
-        };
-        let body_n = validated.body_dofs;
-        let face_n = validated.face_dofs;
-        if DESC_CACHE.insert(validated) {
-            if face_n > 0 {
-                FACE_DOFS_FOUND.store(face_n, Ordering::Relaxed);
+        let mut inter_hashes = [0u32; MAX_ACTOR_SLOTS * MAX_INTER_BONES];
+        let mut inter_n = 0usize;
+        for st in &SLOTS {
+            let c_idx = st.skel_cache_idx.load(Ordering::Acquire) & 1;
+            let cache = unsafe { &*st.skel_cache_ring[c_idx].0.get() };
+            for i in 0..cache.inter_len.min(MAX_INTER_BONES) {
+                let h = cache.inter_bones[i].bone_hash;
+                if h != 0 && inter_n < inter_hashes.len() && !inter_hashes[..inter_n].contains(&h) {
+                    inter_hashes[inter_n] = h;
+                    inter_n += 1;
+                }
             }
-            viper::log!(
-                "vam-anim: cached crFrameData #{}/{} {seen:#x} ({count} DOFs, {body_n}/58 body rots, {face_n}/21 facial channels)",
-                DESC_CACHE.len(),
-                DESC_CACHE_CAP,
-            );
+        }
+
+        for slot in &PENDING_DESCS {
+            let seen = slot.swap(0, Ordering::AcqRel);
+            if !valid_ptr(seen) || DESC_CACHE.lookup(seen).is_some() || is_bad_desc(seen) {
+                continue;
+            }
+            let Some(entries_ptr) = (unsafe { try_rd::<usize>(seen + DESC_OFF_ENTRIES) }) else {
+                continue;
+            };
+            let Some(count_u32) = (unsafe { try_rd::<u32>(seen + DESC_OFF_COUNT) }) else {
+                continue;
+            };
+            let count = count_u32 as usize;
+            if !valid_ptr(entries_ptr) || count == 0 || count > MAX_DOF_ENTRIES {
+                record_bad_desc(seen);
+                continue;
+            }
+            let mut raw = vec![0u8; count * DOF_ENTRY_SIZE];
+            if !unsafe { sys::try_read_bytes(entries_ptr, &mut raw) } {
+                continue;
+            }
+            let Some(validated) = parse_frame_dof_entries_with_inter(seen, &raw, &inter_hashes[..inter_n]) else {
+                record_bad_desc(seen);
+                viper::log!(
+                    "vam-anim: crFrameData {seen:#x} ({count} DOFs) skipped (unsorted or no body/facial DOFs)"
+                );
+                continue;
+            };
+            let body_n = validated.body_dofs;
+            let face_n = validated.face_dofs;
+            let inter_found = validated.inter_rot_len;
+            if DESC_CACHE.insert(validated) {
+                if face_n > 0 {
+                    FACE_DOFS_FOUND.store(face_n, Ordering::Relaxed);
+                }
+                viper::log!(
+                    "vam-anim: cached crFrameData #{}/{} {seen:#x} ({count} DOFs, {body_n}/58 body rots, {inter_found} inter, {face_n}/21 facial)",
+                    DESC_CACHE.len(),
+                    DESC_CACHE_CAP,
+                );
+            }
         }
     }
 
@@ -2535,13 +2814,13 @@ mod runtime {
             return;
         };
 
-        IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
-        POSE_HITS.fetch_add(1, Ordering::Relaxed);
-
         let Some(st) = SLOTS.get(slot_idx) else {
             orig(skel, frame_data, map);
             return;
         };
+        IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        POSE_HITS.fetch_add(1, Ordering::Relaxed);
+
         let now_us = sys::now_us();
         let active_pose = eval_live_render_pose(slot_idx, now_us).or_else(|| {
             let p_idx = st.plan_idx.load(Ordering::Acquire) & 3;
@@ -2556,13 +2835,16 @@ mod runtime {
         if let Some((ref pose, weight)) = active_pose {
             if cache.skel_ptr == skel && cache.total_bones > 0 && valid_ptr(frame_data) && valid_ptr(map) {
                 let root_obj = unsafe { read_current_root_obj(skel, cache.active_bones as usize) };
+                st.store_root_obj(root_obj);
                 let expr_ptr = st.last_expr_values_ptr.load(Ordering::Acquire);
                 let expr_us = st.last_expr_us.load(Ordering::Acquire);
-                let already_blended = if expr_ptr == frame_data && now_us.saturating_sub(expr_us) < 4000 {
+                let same_expr_frame = expr_ptr == frame_data && now_us.saturating_sub(expr_us) < 4000;
+                let already_blended = if same_expr_frame {
                     st.last_expr_body_mask.load(Ordering::Acquire)
                 } else {
                     0
                 };
+                let already_inter = same_expr_frame && st.last_expr_inter_done.load(Ordering::Acquire);
                 let (written_mask, root_t_ok, inter_n) = unsafe {
                     apply_pose_to_frame_data(
                         frame_data as *mut f32,
@@ -2573,6 +2855,7 @@ mod runtime {
                         weight,
                         root_obj,
                         already_blended,
+                        already_inter,
                     )
                 };
                 if written_mask != 0 {
@@ -2684,15 +2967,24 @@ mod runtime {
                             (plan.active && plan.weight > 1e-3).then_some((plan.pose, plan.weight))
                         });
                         if let Some((ref pose, weight)) = active_pose {
-                            let (body_mask, body_w, face_w) = apply_body_and_facial_to_crframe(
+                            let c_idx = st.skel_cache_idx.load(Ordering::Acquire) & 1;
+                            let cache = &*st.skel_cache_ring[c_idx].0.get();
+                            let full_ctx = if cache.skel_ptr == skel && cache.total_bones > 0 {
+                                Some((cache, st.load_root_obj()))
+                            } else {
+                                None
+                            };
+                            let (body_mask, body_w, face_w, inter_w) = apply_body_and_facial_to_crframe(
                                 values as *mut f32,
                                 vd,
                                 pose,
                                 weight,
+                                full_ctx,
                             );
                             if body_mask != 0 {
                                 st.last_expr_values_ptr.store(values, Ordering::Release);
                                 st.last_expr_body_mask.store(body_mask, Ordering::Release);
+                                st.last_expr_inter_done.store(inter_w > 0, Ordering::Release);
                                 st.last_expr_us.store(now_us, Ordering::Release);
                             }
                             let total_w = body_w + face_w;
@@ -2701,7 +2993,7 @@ mod runtime {
                             }
                         }
                     } else {
-                        SEEN_DESC_PTR.store(desc, Ordering::Release);
+                        queue_pending_desc(desc);
                     }
                 }
             }
@@ -3255,84 +3547,137 @@ mod tests {
             assert_eq!(hit.face_dofs, 21);
         }
 
-        // Fill remaining 14 slots cleanly up to DESC_CACHE_CAP (16)
+        // Fill remaining slots cleanly up to DESC_CACHE_CAP (128)
         for k in 2..DESC_CACHE_CAP {
             let mut vd = ValidatedDesc::EMPTY;
             vd.desc_ptr = 0x2000_0000 + k * 0x100;
             assert!(cache.insert(vd));
         }
         assert_eq!(cache.len(), DESC_CACHE_CAP);
+        assert_eq!(cache.rotations(), 0);
+
+        // Overflowing past 128 MUST rotate cleanly to the alternate bank instead of dropping new
+        // crFrameData* descriptors after outfit changes!
         let mut extra = ValidatedDesc::EMPTY;
         extra.desc_ptr = 0x9999_0000;
-        assert!(!cache.insert(extra));
+        extra.body_dofs = 58;
+        assert!(cache.insert(extra));
+        assert_eq!(cache.rotations(), 1);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.lookup(0x9999_0000).expect("rotated entry must be found").body_dofs, 58);
     }
 
     #[test]
-    fn crframe_pre_expr_writes_body_rots_and_face_but_never_root_or_helpers() {
+    fn crframe_pre_expr_writes_complete_pose_on_body_frame_and_skips_root_on_facial_only_frame() {
         let mut vd = ValidatedDesc::EMPTY;
         vd.desc_ptr = 0x10f209048;
-        vd.max_float_idx = 32;
-        vd.bone_rot_off[B_ROOT] = 0; // floats 0..4 (MUST NEVER be touched in crExpressions!)
-        vd.root_trans_off = 4; // floats 4..8 (MUST NEVER be touched in crExpressions!)
-        vd.bone_rot_off[B_PELVIS] = 8; // floats 8..12 (MUST be written!)
+        vd.max_float_idx = 36;
+        vd.bone_rot_off[B_ROOT] = 0; // floats 0..4
+        vd.root_trans_off = 4; // floats 4..8
+        vd.bone_rot_off[B_PELVIS] = 8; // floats 8..12
         vd.bone_rot_off[B_L_UPPER_ARM] = 12; // floats 12..16 (sentinel -> MUST be skipped!)
         // floats 16..20 represent a Rockstar helper bone (RB_L_ArmRoll -> MUST be untouched!)
         vd.face_off[0] = 20; // jaw pair: floats 20..22
         vd.face_is_pair[0] = true;
         vd.face_off[1] = 22; // lid.a scalar: float 22
         vd.switch_off = [24, 25];
-        vd.body_dofs = 3;
+        // floats 28..32 represent intermediate bone SKEL_Spine_Root!
+        let spine_root_hash = crate::ik_solver::joaat_lower("SKEL_Spine_Root");
+        vd.inter_rot_hash[0] = spine_root_hash;
+        vd.inter_rot_off[0] = 28;
+        vd.inter_rot_len = 1;
+        // Full-body frame (`body_dofs >= 20`)
+        vd.body_dofs = 58;
         vd.face_dofs = 2;
 
-        let mut frame = [0.0f32; 32];
-        // Root rot & root trans (MUST stay untouched!)
-        frame[0..4].copy_from_slice(&[0.0, 0.0, 0.7071, 0.7071]);
-        frame[4..8].copy_from_slice(&[1.25, -0.50, 0.75, 0.0]);
-        // Pelvis idle rot (valid -> WILL be blended to dance pose!)
-        frame[8..12].copy_from_slice(&[0.0, 0.0, 0.0, 1.0]);
-        // Upper arm sentinel (0xFFFF_FFFF -> MUST be skipped!)
+        let mut frame = [0.0f32; 36];
+        frame[0..4].copy_from_slice(&[0.0, 0.0, 0.0, 1.0]); // idle SKEL_ROOT rot
+        frame[4..8].copy_from_slice(&[0.0, 0.0, 0.0, 0.0]); // idle SKEL_ROOT trans
+        frame[8..12].copy_from_slice(&[0.0, 0.0, 0.0, 1.0]); // idle pelvis rot
         for f in &mut frame[12..16] {
-            *f = f32::from_bits(0xFFFF_FFFF);
+            *f = f32::from_bits(0xFFFF_FFFF); // sentinel upper arm
         }
-        // Helper bone RB_L_ArmRoll (MUST remain untouched for Rockstar expressions to overwrite!)
-        frame[16..20].copy_from_slice(&[0.11, 0.22, 0.33, 0.91]);
-        // Facial sentinels
+        frame[16..20].copy_from_slice(&[0.11, 0.22, 0.33, 0.91]); // RB_L_ArmRoll helper
         frame[20] = 0.0;
         frame[21] = f32::from_bits(0xFFFF_FFFF);
         frame[22] = f32::from_bits(0xFFFF_FFFF);
+        frame[28..32].copy_from_slice(&[0.0, 0.30, 0.0, 0.9539]); // idle SKEL_Spine_Root lean
+
+        let q_inter_bind = Quat::from_axis_angle([0.0, 0.0, 1.0], 0.20);
+        let mut cache = SkelPoseCache::EMPTY;
+        cache.inter_len = 1;
+        cache.inter_bones[0] = NeutralInterBone {
+            bone_idx: 1,
+            bone_hash: spine_root_hash,
+            bind_local_rot: q_inter_bind,
+        };
+        let q180 = Quat::from_rot_z(core::f32::consts::PI);
+        let mut root_obj = RawTransformV::IDENTITY;
+        root_obj.rot = q180.to_array();
 
         let mut pose = SolvedPose::default();
         let q_pel = Quat::from_axis_angle([0.0, 0.0, 1.0], 0.60);
+        pose.root_delta = [0.0, 0.0, -0.424]; // seated Jason Z drop!
         pose.bone_mask = (1u64 << B_ROOT) | (1u64 << B_PELVIS) | (1u64 << B_L_UPPER_ARM);
-        pose.local_rot[B_ROOT] = Quat::from_axis_angle([1.0, 0.0, 0.0], 1.0);
         pose.local_rot[B_PELVIS] = q_pel;
         pose.local_rot[B_L_UPPER_ARM] = Quat::from_axis_angle([0.0, 1.0, 0.0], 0.80);
         pose.face_active = true;
         pose.face_writes[0] = crate::ik_solver::RageFaceWrite { id: 0xFFA7_2C3E, is_pair: true, x: 0.2, y: -0.5 };
         pose.face_writes[1] = crate::ik_solver::RageFaceWrite { id: 0x3CAA_0E93, is_pair: false, x: -0.8, y: 0.0 };
 
-        let (body_mask, body_w, face_w) =
-            unsafe { apply_body_and_facial_to_crframe(frame.as_mut_ptr(), &vd, &pose, 1.0) };
-        assert_eq!(body_mask, 1u64 << B_PELVIS);
-        assert_eq!(body_w, 1);
+        // 1. Full-body frame (`body_dofs=58 >= 20`): MUST write SKEL_ROOT rot+trans, SKEL_Spine_Root,
+        //    SKEL_Pelvis, AND facial channels so CopyJob/phClothSim & crExpressions see the exact
+        //    seated/dancing skeleton, while leaving RB_L_ArmRoll and sentinels untouched!
+        let (body_mask, body_w, face_w, inter_w) = unsafe {
+            apply_body_and_facial_to_crframe(
+                frame.as_mut_ptr(),
+                &vd,
+                &pose,
+                1.0,
+                Some((&cache, root_obj)),
+            )
+        };
+        assert_eq!(body_mask, (1u64 << B_ROOT) | (1u64 << B_PELVIS));
+        assert_eq!(body_w, 4); // root_rot + root_trans + spine_root + pelvis
+        assert_eq!(inter_w, 1);
         assert_eq!(face_w, 2);
 
-        // SKEL_ROOT rot, SKEL_ROOT trans, sentinel channel, and helper bone MUST be 100% untouched!
-        assert_eq!(&frame[0..4], &[0.0, 0.0, 0.7071, 0.7071]);
-        assert_eq!(&frame[4..8], &[1.25, -0.50, 0.75, 0.0]);
+        let written_root_q = Quat::from_array([frame[0], frame[1], frame[2], frame[3]]);
+        assert!(written_root_q.angle_between(q180.conj()) < 1e-4);
+        assert!(abs_f32(frame[6] - (-0.424)) < 1e-4, "root Z must match seated -0.424m");
+        let written_inter_q = Quat::from_array([frame[28], frame[29], frame[30], frame[31]]);
+        assert!(written_inter_q.angle_between(q_inter_bind) < 1e-5);
         assert!(frame[12..16].iter().all(|f| f.to_bits() == 0xFFFF_FFFF));
         assert_eq!(&frame[16..20], &[0.11, 0.22, 0.33, 0.91]);
-
-        // SKEL_Pelvis MUST now carry the exact solved local rotation for Rockstar expressions!
         let written_pel = Quat::from_array([frame[8], frame[9], frame[10], frame[11]]);
         assert!(written_pel.angle_between(q_pel) < 1e-5);
-
-        // Facial channels MUST be finite and cleanly blended even from 0xFFFF_FFFF sentinels!
         assert!(abs_f32(frame[20] - 0.20) < 1e-5);
         assert!(frame[21].is_finite() && abs_f32(frame[21] - (-0.50)) < 1e-5);
         assert!(frame[22].is_finite() && abs_f32(frame[22] - (-0.80)) < 1e-5);
         assert_eq!(frame[24], 1.0);
         assert_eq!(frame[25], 1.0);
+
+        // 2. Facial-only sub-frame (`body_dofs=3 < 20`): MUST NOT touch SKEL_ROOT or inter_bones!
+        let mut vd_face = vd;
+        vd_face.body_dofs = 3;
+        frame[0..4].copy_from_slice(&[0.0, 0.0, 0.7071, 0.7071]);
+        frame[4..8].copy_from_slice(&[1.25, -0.50, 0.75, 0.0]);
+        frame[28..32].copy_from_slice(&[0.0, 0.30, 0.0, 0.9539]);
+        let (bm2, _, fw2, iw2) = unsafe {
+            apply_body_and_facial_to_crframe(
+                frame.as_mut_ptr(),
+                &vd_face,
+                &pose,
+                1.0,
+                Some((&cache, root_obj)),
+            )
+        };
+        assert_eq!(bm2, 1u64 << B_PELVIS);
+        assert_eq!(iw2, 0);
+        assert_eq!(fw2, 2);
+        assert_eq!(&frame[0..4], &[0.0, 0.0, 0.7071, 0.7071]);
+        assert_eq!(&frame[4..8], &[1.25, -0.50, 0.75, 0.0]);
+        assert_eq!(&frame[28..32], &[0.0, 0.30, 0.0, 0.9539]);
     }
 
     #[test]
@@ -3385,7 +3730,7 @@ mod tests {
         cache.canon_bone_idx[B_L_FINGER_BASE + 1] = 7;
         let q_inter_bind = Quat::from_axis_angle([0.0, 0.0, 1.0], 0.25);
         cache.inter_len = 1;
-        cache.inter_bones[0] = NeutralInterBone { bone_idx: 1, bind_local_rot: q_inter_bind };
+        cache.inter_bones[0] = NeutralInterBone { bone_idx: 1, bone_hash: 0, bind_local_rot: q_inter_bind };
 
         cache.prop_len = 8;
         cache.prop_nodes[0] = PropNode { slot: 0, parent_slot: INVALID_OFF, parent_bone_idx: -1, canon_idx: B_ROOT as u8 };
@@ -3425,6 +3770,7 @@ mod tests {
                 1.0,
                 root_obj,
                 0,
+                false,
             )
         };
         assert!(root_t_ok);

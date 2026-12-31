@@ -226,6 +226,16 @@
       </div>
       <div class="toggle-row">
         <div class="toggle-copy">
+          <strong>Partner Erection (Spicy Manager Bridge)</strong>
+          <span>Notifies Spicy Manager via VIper Bus (<code>vam:scene_state</code>) to enable erection &amp; Penis Magnet during paired scenes.</span>
+        </div>
+        <label class="switch">
+          <input id="default_partner_erection" type="checkbox" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
           <strong>Loop Animations</strong>
           <span>Seamlessly repeat clips when they reach the end.</span>
         </div>
@@ -273,6 +283,7 @@ const DEFAULTS = {
   default_partner_mode: "auto",
   default_partner_spacing: "0.0",
   default_swap_roles: false,
+  default_partner_erection: true,
   default_speed: "1.0",
   default_root_motion: "in_place",
   blend_ms: "250",
@@ -290,6 +301,7 @@ function applyForm(mod) {
   document.getElementById("default_partner_mode").value = m.default_partner_mode || DEFAULTS.default_partner_mode;
   document.getElementById("default_partner_spacing").value = String(m.default_partner_spacing ?? DEFAULTS.default_partner_spacing);
   document.getElementById("default_swap_roles").checked = m.default_swap_roles !== undefined ? Boolean(m.default_swap_roles) : DEFAULTS.default_swap_roles;
+  document.getElementById("default_partner_erection").checked = m.default_partner_erection !== undefined ? Boolean(m.default_partner_erection) : DEFAULTS.default_partner_erection;
   document.getElementById("default_speed").value = String(m.default_speed ?? DEFAULTS.default_speed);
   document.getElementById("default_root_motion").value = m.default_root_motion || DEFAULTS.default_root_motion;
   document.getElementById("blend_ms").value = String(m.blend_ms ?? DEFAULTS.blend_ms);
@@ -307,6 +319,7 @@ function collectMod() {
     default_partner_mode: document.getElementById("default_partner_mode").value,
     default_partner_spacing: parseFloat(document.getElementById("default_partner_spacing").value) || 0.0,
     default_swap_roles: document.getElementById("default_swap_roles").checked,
+    default_partner_erection: document.getElementById("default_partner_erection").checked,
     default_speed: parseFloat(document.getElementById("default_speed").value) || 1.0,
     default_root_motion: document.getElementById("default_root_motion").value,
     blend_ms: blend,

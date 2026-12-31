@@ -31,7 +31,7 @@ use viper::controls;
 #[cfg(not(test))]
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 #[cfg(not(test))]
-use viper::{Flow, Game, Key, Mod, Ped, Result, ScriptHandle, TaskId, Vec3};
+use viper::{Args as BusArgs, Flow, Game, Key, Mod, Ped, Result, ScriptHandle, TaskId, Vec3};
 #[cfg(test)]
 use viper::TaskId;
 #[cfg(not(test))]
@@ -77,6 +77,7 @@ const K_TARGET: &str = "vam_anim.target";
 const K_PARTNER_MODE: &str = "vam_anim.partner_mode";
 const K_SWAP_ROLES: &str = "vam_anim.swap_roles";
 const K_SPACING_IDX: &str = "vam_anim.spacing_idx";
+const K_PARTNER_ERECTION: &str = "vam_anim.partner_erection";
 const K_LOOP: &str = "vam_anim.loop";
 const K_SPEED_IDX: &str = "vam_anim.speed_idx";
 const K_ROOT_MOTION: &str = "vam_anim.root_motion";
@@ -95,13 +96,14 @@ const ROW_PLAYBACK_MODE: usize = 2;
 const ROW_TARGET: usize = 3;
 const ROW_SWAP_ROLES: usize = 4;
 const ROW_SPACING: usize = 5;
-const ROW_LOOP: usize = 6;
-const ROW_SPEED: usize = 7;
-const ROW_ROOT_MOTION: usize = 8;
-const ROW_FACIAL: usize = 9;
-const ROW_CANCEL_MOVE: usize = 10;
-const ROW_RESCAN: usize = 11;
-const ROW_DIAGNOSTICS: usize = 12;
+const ROW_PARTNER_ERECTION: usize = 6;
+const ROW_LOOP: usize = 7;
+const ROW_SPEED: usize = 8;
+const ROW_ROOT_MOTION: usize = 9;
+const ROW_FACIAL: usize = 10;
+const ROW_CANCEL_MOVE: usize = 11;
+const ROW_RESCAN: usize = 12;
+const ROW_DIAGNOSTICS: usize = 13;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackMode {
@@ -293,19 +295,165 @@ pub fn compute_paired_world_placement(
     }
 }
 
-/// Returns `true` for GTA VI Story Companion ped model hashes (Jason / Lucia variants).
-pub const fn is_companion_model_hash(hash: u64) -> bool {
+/// Live GTA VI 64-bit archetype hashes for Jason (`LEAD_MAN`) & Lucia (`LEAD_WOMAN`).
+const HASH_LEAD_MAN: u64 = 0x16B4_57A4_49D2_42C3;
+const HASH_LEAD_WOMAN: u64 = 0x6B13_B6B4_3F95_9856;
+
+/// Returns `true` for known male protagonist / companion model hashes.
+pub const fn is_male_model_hash(hash: u64) -> bool {
     matches!(
         hash,
-        0x072B_3FF4 // player_jason
+        HASH_LEAD_MAN
+            | 0x072B_3FF4 // player_jason
             | 0x257E_5BAC // jason
-            | 0xD058_819F // player_lucia
-            | 0x2FE5_AF54 // lucia
             | 0x4E87_39CA // cs_jason
             | 0x6280_1F3A // ig_jason
+    )
+}
+
+/// Returns `true` for known female protagonist / companion model hashes.
+pub const fn is_female_model_hash(hash: u64) -> bool {
+    matches!(
+        hash,
+        HASH_LEAD_WOMAN
+            | 0xD058_819F // player_lucia
+            | 0x2FE5_AF54 // lucia
             | 0x23C7_4B3D // cs_lucia
             | 0xC61D_E9D2 // ig_lucia
     )
+}
+
+/// Returns `true` for GTA VI Story Companion ped model hashes (Jason / Lucia variants).
+pub const fn is_companion_model_hash(hash: u64) -> bool {
+    is_male_model_hash(hash) || is_female_model_hash(hash)
+}
+
+/// Heuristic fallback for generic NPCs when classifying male actor role from VaM atom name.
+pub fn is_male_actor_name(name: &str) -> bool {
+    let lo = name.to_ascii_lowercase();
+    lo.contains("dude")
+        || lo.contains("male")
+        || lo.contains("jason")
+        || lo.contains("guy")
+        || lo.contains("boy")
+        || lo.contains("bbc")
+        || contains_word(&lo, "man")
+        || contains_word(&lo, "him")
+}
+
+/// Returns `true` if `haystack` (ASCII lowercase) contains `word` bounded by non-alphanumeric chars.
+fn contains_word(haystack: &str, word: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let wb = word.as_bytes();
+    if wb.is_empty() || wb.len() > hb.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + wb.len() <= hb.len() {
+        if &hb[i..i + wb.len()] == wb {
+            let left_ok = i == 0 || !hb[i - 1].is_ascii_alphanumeric();
+            let right_ok = i + wb.len() == hb.len() || !hb[i + wb.len()].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Resolves `(actor0_ped, actor1_ped)` for the `"vam:scene_state"` VIper Bus event:
+/// - Paired & one ped is male: `actor0_ped` is ALWAYS the male ped, `actor1_ped` the female/other!
+/// - Solo: `(ped_a, 0)`.
+/// - Same-sex / unknown: `(ped_a, ped_b)`.
+pub const fn resolve_bus_actors(
+    paired: bool,
+    ped_a: usize,
+    male_a: bool,
+    ped_b: usize,
+    male_b: bool,
+) -> (usize, usize) {
+    if !paired {
+        return (ped_a, 0);
+    }
+    if male_b && !male_a {
+        (ped_b, ped_a)
+    } else {
+        (ped_a, ped_b)
+    }
+}
+
+/// Classifies a VaM scene/clip title into `(contact_mode, oral_role)` for `viper_spicy_manager`:
+/// - `contact_mode`: `0=Auto`, `1=Foreplay`, `2=Oral`, `3=Vaginal`, `4=Anal`
+/// - `oral_role`: `0=None`, `1=FemaleToMale`, `2=MaleToFemale`, `3=Mutual69`
+pub fn classify_vam_scene_contact(scene_title: &str, clip_label: &str) -> (i64, i64) {
+    let text = format!("{scene_title} {clip_label}").to_ascii_lowercase();
+
+    // 4 = Anal (word-bounded so "final" / "canal" never false-triggers!)
+    if contains_word(&text, "anal") || text.contains("buttsex") || text.contains("analsex") {
+        return (4, 0);
+    }
+
+    // 2 = Oral (`oral_role`: 3=Mutual69, 2=MaleToFemale, 1=FemaleToMale)
+    if contains_word(&text, "69")
+        || text.contains("sixtynine")
+        || text.contains("sixty-nine")
+        || contains_word(&text, "oral")
+        || text.contains("blowjob")
+        || contains_word(&text, "bj")
+        || text.contains("suck")
+        || text.contains("deepthroat")
+        || text.contains("cunnilingus")
+        || text.contains("facefuck")
+        || text.contains("throat")
+    {
+        let oral_role = if contains_word(&text, "69")
+            || text.contains("sixtynine")
+            || text.contains("sixty-nine")
+        {
+            3
+        } else if contains_word(&text, "m2f") || text.contains("cunnilingus") {
+            2
+        } else {
+            1
+        };
+        return (2, oral_role);
+    }
+
+    // 3 = Vaginal
+    if text.contains("vaginal")
+        || text.contains("cowgirl")
+        || text.contains("missionary")
+        || text.contains("doggy")
+        || text.contains("penetration")
+        || text.contains("creampie")
+        || text.contains("fucking")
+        || contains_word(&text, "fuck")
+        || contains_word(&text, "sex")
+        || contains_word(&text, "ride")
+        || contains_word(&text, "riding")
+    {
+        return (3, 0);
+    }
+
+    // 1 = Foreplay (striptease, lap dance, dance, tease, handjob/titjob, cuddle)
+    if text.contains("striptease")
+        || text.contains("strip")
+        || text.contains("dance")
+        || contains_word(&text, "lap")
+        || text.contains("tease")
+        || text.contains("foreplay")
+        || text.contains("handjob")
+        || text.contains("titjob")
+        || text.contains("boobjob")
+        || text.contains("cuddle")
+        || text.contains("confident")
+        || text.contains("sensual")
+    {
+        return (1, 0);
+    }
+
+    (0, 0)
 }
 
 /// Verified RAGE 9 (`1.0.2.1`) entity freeze & collision natives (reused from `paired-anim-player`).
@@ -483,9 +631,14 @@ struct ActivePlayback {
     source_idx: usize,
     clip_idx: usize,
     clip_label: String,
+    stage_name: String,
     actors_label: String,
     paired_active: bool,
     swap_roles: bool,
+    bus_actor0_ped: usize,
+    bus_actor1_ped: usize,
+    bus_contact_mode: i64,
+    bus_oral_role: i64,
     phase: PlayPhase,
     clip_time_sec: f32,
     elapsed_in_ms: u64,
@@ -525,6 +678,7 @@ struct ModState {
     partner_mode: PartnerMode,
     swap_roles: bool,
     spacing_idx: usize,
+    partner_erection: bool,
     loop_anim: bool,
     speed_idx: usize,
     root_motion: RootMotionMode,
@@ -535,6 +689,8 @@ struct ModState {
     last_menu_refresh_ms: u64,
     menu_open: bool,
     scanned_once: bool,
+    #[cfg(not(test))]
+    bus_state_active: bool,
     #[cfg(not(test))]
     pair_natives: PairNatives,
 }
@@ -552,6 +708,7 @@ impl Default for ModState {
             partner_mode: PartnerMode::Auto,
             swap_roles: false,
             spacing_idx: DEFAULT_SPACING_IDX,
+            partner_erection: true,
             loop_anim: true,
             speed_idx: 3, // 1.00x
             root_motion: RootMotionMode::InPlace,
@@ -562,6 +719,8 @@ impl Default for ModState {
             last_menu_refresh_ms: 0,
             menu_open: false,
             scanned_once: false,
+            #[cfg(not(test))]
+            bus_state_active: false,
             #[cfg(not(test))]
             pair_natives: PairNatives::default(),
         }
@@ -768,6 +927,9 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
     if let Some(b) = cfg.get_bool("default_swap_roles") {
         st.swap_roles = b;
     }
+    if let Some(b) = cfg.get_bool("default_partner_erection") {
+        st.partner_erection = b;
+    }
     if let Some(sp_m) = cfg.get_f32("default_partner_spacing") {
         let mut best_i = DEFAULT_SPACING_IDX;
         let mut best_d = f32::MAX;
@@ -825,6 +987,9 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
     }
     if let Some(b) = store.get_bool(K_SWAP_ROLES) {
         st.swap_roles = b;
+    }
+    if let Some(b) = store.get_bool(K_PARTNER_ERECTION) {
+        st.partner_erection = b;
     }
     if let Some(idx) = store.get_i64(K_SPACING_IDX) {
         if idx >= 0 && (idx as usize) < SPACING_PRESETS.len() {
@@ -960,10 +1125,70 @@ fn unlock_playback_peds(st: &mut ModState) {
 }
 
 #[cfg(not(test))]
-fn stop_playback_now(st: &mut ModState) {
+fn detect_ped_is_male(ped: &Ped<'_>, actor_name: &str) -> bool {
+    if let Ok(m) = ped.model() {
+        let h = m.hash();
+        if is_male_model_hash(h) {
+            return true;
+        }
+        if is_female_model_hash(h) {
+            return false;
+        }
+    }
+    is_male_actor_name(actor_name)
+}
+
+#[cfg(not(test))]
+fn emit_vam_scene_state(
+    g: &Game<'_>,
+    st: &mut ModState,
+    active: bool,
+    actor0_ped: usize,
+    actor1_ped: usize,
+    contact_mode: i64,
+    oral_role: i64,
+    want_erection: bool,
+    stage_name: &str,
+) {
+    // Clamp stage_name safely so encoded VIper Bus payload stays well under 448 bytes!
+    let mut stage_trunc = stage_name;
+    if stage_trunc.len() > 160 {
+        let mut end = 160;
+        while end > 0 && !stage_trunc.is_char_boundary(end) {
+            end -= 1;
+        }
+        stage_trunc = &stage_trunc[..end];
+    }
+    let args = BusArgs::new()
+        .with(active)
+        .with(actor0_ped as i64)
+        .with(actor1_ped as i64)
+        .with(contact_mode)
+        .with(oral_role)
+        .with(want_erection)
+        .with(stage_trunc);
+    let _ = g.emit("vam:scene_state", args);
+    st.bus_state_active = active;
+    if active {
+        viper::log!(
+            "vam-anim: emitted vam:scene_state active=true actor0={actor0_ped:#x} actor1={actor1_ped:#x} mode={contact_mode} oral={oral_role} erect={want_erection} stage='{stage_trunc}'"
+        );
+    }
+}
+
+#[cfg(not(test))]
+fn emit_vam_scene_inactive(g: &Game<'_>, st: &mut ModState, force: bool) {
+    if force || st.bus_state_active {
+        emit_vam_scene_state(g, st, false, 0, 0, 0, 0, false, "");
+    }
+}
+
+#[cfg(not(test))]
+fn stop_playback_now(g: &Game<'_>, st: &mut ModState) {
     unlock_playback_peds(st);
     rage_anim::clear_pose();
     st.playback = None;
+    emit_vam_scene_inactive(g, st, false);
 }
 
 #[cfg(not(test))]
@@ -982,6 +1207,7 @@ fn player_wants_cancel(g: &Game<'_>) -> bool {
 fn begin_blend_out(g: &Game<'_>, st: &mut ModState, now_ms: u64) {
     let bms = st.blend_ms;
     unlock_playback_peds(st);
+    emit_vam_scene_inactive(g, st, false);
     if let Some(pb) = st.playback.as_mut() {
         if pb.phase == PlayPhase::Active {
             let cur_w = compute_blend_weight(PlayPhase::Active, pb.elapsed_in_ms, 0, 1.0, bms);
@@ -1069,6 +1295,8 @@ fn start_clip_playback(
         partner_mode,
         swap_roles,
         spacing_m,
+        partner_erection,
+        scene_title,
         clip_label,
         clip_clone,
         loop_anim,
@@ -1086,6 +1314,7 @@ fn start_clip_playback(
                 return Ok(());
             }
         };
+        let scene_title = arch.scene_title.clone();
         let Some(cl) = arch.clips.get(clip_idx) else {
             return Ok(());
         };
@@ -1101,6 +1330,8 @@ fn start_clip_playback(
             st.partner_mode,
             st.swap_roles,
             st.spacing_m(),
+            st.partner_erection,
+            scene_title,
             lbl,
             clip_clone,
             st.loop_anim,
@@ -1110,6 +1341,8 @@ fn start_clip_playback(
             st.blend_ms,
         )
     };
+    let stage_name = format!("{scene_title} / {clip_label}");
+    let (contact_mode, oral_role) = classify_vam_scene_contact(&scene_title, &clip_label);
 
     // Branch 1: Paired (2-Person) playback when Paired mode is enabled AND clip has Partner B!
     if playback_mode == PlaybackMode::Paired && clip_clone.partner.is_some() {
@@ -1191,6 +1424,9 @@ fn start_clip_playback(
         let now_us = monotonic_now_us(g);
         let addr_a = ped_a.address();
         let addr_b = ped_b.address();
+        let male_a = detect_ped_is_male(&ped_a, &clip_clone.actor_name);
+        let male_b = detect_ped_is_male(&ped_b, &partner_actor_name);
+        let (bus_a0, bus_a1) = resolve_bus_actors(true, addr_a, male_a, addr_b, male_b);
 
         // Paired scenes always use Full root motion so Actor A travels into Partner B cleanly!
         rage_anim::start_paired_render_playback(
@@ -1217,9 +1453,14 @@ fn start_clip_playback(
                 source_idx,
                 clip_idx,
                 clip_label: clip_label.clone(),
+                stage_name: stage_name.clone(),
                 actors_label: actors_label.clone(),
                 paired_active: true,
                 swap_roles,
+                bus_actor0_ped: bus_a0,
+                bus_actor1_ped: bus_a1,
+                bus_contact_mode: contact_mode,
+                bus_oral_role: oral_role,
                 phase: PlayPhase::Active,
                 clip_time_sec: 0.0,
                 elapsed_in_ms: 0,
@@ -1240,6 +1481,17 @@ fn start_clip_playback(
                 locked_handles: [h_a, h_b],
                 peds_unlocked: false,
             });
+            emit_vam_scene_state(
+                g,
+                &mut st,
+                true,
+                bus_a0,
+                bus_a1,
+                contact_mode,
+                oral_role,
+                partner_erection,
+                &stage_name,
+            );
         }
 
         ensure_tick_running(g, state);
@@ -1297,9 +1549,14 @@ fn start_clip_playback(
             source_idx,
             clip_idx,
             clip_label: clip_label.clone(),
+            stage_name: stage_name.clone(),
             actors_label: actors_label.clone(),
             paired_active: false,
             swap_roles: false,
+            bus_actor0_ped: ped_addr,
+            bus_actor1_ped: 0,
+            bus_contact_mode: contact_mode,
+            bus_oral_role: oral_role,
             phase: PlayPhase::Active,
             clip_time_sec: 0.0,
             elapsed_in_ms: 0,
@@ -1320,6 +1577,17 @@ fn start_clip_playback(
             locked_handles: [None, None],
             peds_unlocked: true,
         });
+        emit_vam_scene_state(
+            g,
+            &mut st,
+            true,
+            ped_addr,
+            0,
+            contact_mode,
+            oral_role,
+            false,
+            &stage_name,
+        );
     }
 
     ensure_tick_running(g, state);
@@ -1383,7 +1651,7 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         };
         let Some(ped0) = ped0 else {
             viper::log!("vam-anim: stopped (slot 0 ped lost)");
-            stop_playback_now(&mut st);
+            stop_playback_now(g, &mut st);
             st.tick_task = None;
             return Ok(Flow::Stop);
         };
@@ -1392,7 +1660,7 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         let in_veh0 = ped0.vehicle().ok().flatten().is_some();
         if dead0 || in_veh0 {
             viper::log!("vam-anim: stopped (slot0 dead={dead0} in_veh={in_veh0})");
-            stop_playback_now(&mut st);
+            stop_playback_now(g, &mut st);
             st.tick_task = None;
             return Ok(Flow::Stop);
         }
@@ -1400,7 +1668,7 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         let ped1 = if paired_active {
             let Some(p1) = find_ped_by_addr(g, slot1_addr) else {
                 viper::log!("vam-anim: stopped (partner ped lost)");
-                stop_playback_now(&mut st);
+                stop_playback_now(g, &mut st);
                 st.tick_task = None;
                 return Ok(Flow::Stop);
             };
@@ -1408,7 +1676,7 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             let in_veh1 = p1.vehicle().ok().flatten().is_some();
             if dead1 || in_veh1 {
                 viper::log!("vam-anim: stopped (partner dead={dead1} in_veh={in_veh1})");
-                stop_playback_now(&mut st);
+                stop_playback_now(g, &mut st);
                 st.tick_task = None;
                 return Ok(Flow::Stop);
             }
@@ -1480,7 +1748,7 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         };
 
         if phase == PlayPhase::BlendingOut && (weight <= 1e-3 || rage_anim::is_blend_out_finished()) {
-            stop_playback_now(&mut st);
+            stop_playback_now(g, &mut st);
             st.tick_task = None;
             return Ok(Flow::Stop);
         }
@@ -1492,7 +1760,7 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             .and_then(|a| a.clips.get(clip_idx))
             .map(|clip| clip.duration_sec)
         else {
-            stop_playback_now(&mut st);
+            stop_playback_now(g, &mut st);
             st.tick_task = None;
             return Ok(Flow::Stop);
         };
@@ -1591,6 +1859,8 @@ impl VamAnimMenu {
             Row::action("Partner Spacing")
                 .detail(spacing_str)
                 .description("Fine-tune Paired partner distance (-0.20 m to +0.20 m) for height/body-pack differences. Updates live during playback!"),
+            Row::toggle("Partner Erection", st.partner_erection)
+                .description("Paired mode: notifies Spicy Manager via VIper Bus (vam:scene_state) to enable male erection + Penis Magnet during paired scenes."),
             Row::toggle("Loop Animation", st.loop_anim)
                 .description("Repeat the active clip seamlessly when it reaches the end."),
             Row::action("Playback Speed")
@@ -1752,6 +2022,22 @@ impl MenuHandler for VamAnimMenu {
                             let _ = g.store().set(K_SWAP_ROLES, if on { "true" } else { "false" });
                             if st.playback.as_ref().is_some_and(|p| p.paired_active) {
                                 swapped_while_playing = true;
+                            }
+                        }
+                        ROW_PARTNER_ERECTION => {
+                            st.partner_erection = on;
+                            let _ = g
+                                .store()
+                                .set(K_PARTNER_ERECTION, if on { "true" } else { "false" });
+                            if let Some(p) = st.playback.as_ref().filter(|p| p.paired_active) {
+                                let (a0, a1, cm, or, sn) = (
+                                    p.bus_actor0_ped,
+                                    p.bus_actor1_ped,
+                                    p.bus_contact_mode,
+                                    p.bus_oral_role,
+                                    p.stage_name.clone(),
+                                );
+                                emit_vam_scene_state(g, &mut st, true, a0, a1, cm, or, on, &sn);
                             }
                         }
                         ROW_LOOP => {
@@ -2040,7 +2326,8 @@ fn register(m: &mut Mod) {
             if let Some(id) = s.tick_task.take() {
                 let _ = g.cancel(id);
             }
-            stop_playback_now(&mut s);
+            stop_playback_now(g, &mut s);
+            emit_vam_scene_inactive(g, &mut s, true);
             rage_anim::uninstall_hooks();
             viper::log!("vam-anim: unloaded cleanly");
             Ok(())
@@ -2147,5 +2434,38 @@ mod tests {
                 + (p1_n[1] - p0_n[1]) * (p1_n[1] - p0_n[1]),
         );
         assert!((nudged_dist - (base_dist + 0.15)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn vam_scene_state_classification_and_male_actor_ordering() {
+        // Foreplay / dance / lap dance
+        assert_eq!(classify_vam_scene_contact("012 Cyber Striptease", "Segment 1 / Anim A1"), (1, 0));
+        assert_eq!(classify_vam_scene_contact("049 Confident - Part 3", "Anim 1"), (1, 0));
+        assert_eq!(classify_vam_scene_contact("Lap Dance Club", "Clip 1"), (1, 0));
+
+        // Oral (FemaleToMale, MaleToFemale, Mutual69)
+        assert_eq!(classify_vam_scene_contact("Blowjob Scene", "Part 1"), (2, 1));
+        assert_eq!(classify_vam_scene_contact("Oral M2F Cunnilingus", "Clip 2"), (2, 2));
+        assert_eq!(classify_vam_scene_contact("Hot 69 Session", "Loop"), (2, 3));
+
+        // Vaginal
+        assert_eq!(classify_vam_scene_contact("Cowgirl Ride", "Fast"), (3, 0));
+        assert_eq!(classify_vam_scene_contact("Missionary Passion", "Main"), (3, 0));
+        assert_eq!(classify_vam_scene_contact("Doggy Style", "Slow"), (3, 0));
+
+        // Anal (must NOT false-trigger on "Final" or "Canal"!)
+        assert_eq!(classify_vam_scene_contact("Anal Play", "Clip 1"), (4, 0));
+        assert_eq!(classify_vam_scene_contact("Final Canal Walk", "Pose 1"), (0, 0));
+
+        // Actor ordering: male ALWAYS in actor0_ped when paired & one is male!
+        assert_eq!(resolve_bus_actors(true, 0x1000, false, 0x2000, true), (0x2000, 0x1000));
+        assert_eq!(resolve_bus_actors(true, 0x2000, true, 0x1000, false), (0x2000, 0x1000));
+        assert_eq!(resolve_bus_actors(false, 0x1000, false, 0x2000, true), (0x1000, 0));
+        assert!(is_male_model_hash(HASH_LEAD_MAN));
+        assert!(is_female_model_hash(HASH_LEAD_WOMAN));
+        assert!(is_companion_model_hash(HASH_LEAD_MAN));
+        assert!(is_companion_model_hash(HASH_LEAD_WOMAN));
+        assert!(is_male_actor_name("TheDUDE"));
+        assert!(!is_male_actor_name("Girl"));
     }
 }
