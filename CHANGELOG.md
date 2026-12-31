@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.2.0
+
+Major stable release adding **Paired 2-Person Virt-A-Mate Scene Playback**, **Live Mesh-Fitted Body-Surface Hand Clearance**, **Zero-Spasm Pre-Expression RAGE 9 Injection**, and **Spicy Manager VIper Bus Integration**:
+
+- **Paired 2-Person VaM Scene Playback (`vam_parser.rs`, `rage_anim.rs`, `lib.rs`, `.ui.html`):**
+  - Multi-`Person` `.var`/`.json` parser (`VAMA_VERSION = 5`) supporting Partner B's own `VamTimeline`, cross-atom Timeline curves, and static scene poses, with exact 2-level `AtomRoot * TimelineControlLocal * Body` world composition across all multi-segment scenes (`012 Cyber Striptease` Segments 1–3 aligned to `< 1.5 cm`).
+  - Synchronized 2-slot render-FPS (`60–120 FPS`) pipeline with Partner Finder (`Auto (Companion / Follower / Nearest)` / `Nearest NPC`), live **Swap Roles (`A <-> B`)**, live **Partner Spacing (`-0.20 m .. +0.20 m`)**, live **Partner Height (`-0.16 m .. +0.16 m`)**, continuous 5 cm paired anchor re-pinning, and `INPUT_PHONE` suppression during active playback.
+  - Automatic standing high-heel lift compensation (`compute_clip_heel_lift_m`), seated flat-foot rest pitch detection, and unified 1:1 paired vertical scaling (`compute_paired_scale_z`).
+- **Zero-Spasm Pre-Expression `crFrame` Cache & Mid-Animation Wardrobe Safety (`rage_anim.rs`, `lib.rs`):**
+  - Keyed `MultiDescCache` (`2 × 128` banks) by immutable `(entries_ptr, dof_count)` with a wait-free inline `O(log N)` `crFrame::FindDof` fallback (`0.00%` skipped expression frames across wrapper-pool rotations), complete full-body `SKEL_ROOT` + `inter_bones` pre-expression writes (fixing clothed partner `phClothSim` explosion), and `SKEL_Pelvis` `BoneTranslation` idle-drift neutralization.
+  - Safe mid-animation wardrobe/outfit stripping & body-pack swaps via live `SkelFingerprint` guards plus `am:wardrobe_changed` / `mr:body_pack_changed` debounced pause & atomic `150 ms` fade-in rebinding.
+- **Live `Model Replacement` Mesh-Fitted 10-Capsule Hand, Palm & Forearm Clearance (`ik_solver.rs`, `rage_anim.rs`, `lib.rs`, `.ui.html`):**
+  - Queries `viper-model-replacement::mr_get_body_surface(ped_addr)` once on Play/rebind to fit exact live breast, belly/abdomen, glute/butt, ribcage, pelvis/hip, and thigh surface colliders from the ped's active VaM/CBBE body mesh, with zero-trap per-capsule outward normals and a live **Hand Clearance Margin (`+0.0 cm .. +5.0 cm`)** control (`0` snaps `>40°` across all 40,536 real mocap frames).
+- **Direct `viper_spicy_manager` VIper Bus Bridge (`vam:scene_state`) & Oral Face Yield (`lib.rs`, `ik_solver.rs`, `rage_anim.rs`):**
+  - Dynamically classifies live paired geometry (`~4 Hz` with hysteresis) between Foreplay (`mode=1`), Vaginal (`mode=3`), and Oral (`mode=2, oral=1`), automatically yielding VaM jaw/lip `FaceEngine` DOFs to Spicy Manager's wide-open oral wraparound while keeping eyelids/brows/cheeks active.
+
 ## v0.2.0-beta.8
 
 - **Automatic Standing High-Heel Lift Compensation (`ik_solver.rs`, `lib.rs`):**
