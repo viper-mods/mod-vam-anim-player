@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.1-beta.4
+
+- **VAMMoan Vocal vs Shared SFX Isolation (`hazmhox.vammoan.25.var`)**:
+  - Sorts vocal bundles (`voices.voicebundle`) strictly ahead of shared SFX bundles (`voices-shared.voicebundle`), and keeps slapping/spanking/smacking/wet SFX strictly in the dedicated `Squish` channel so shared SFX can NEVER flood or replace vocal moans, breathing, kissing, or climax clips!
+  - Fixed unaligned Unity `CAB-*` `AudioClip.m_Name` recovery (1-byte step, exact 32-byte Unity 2018.1 scalar header) and added `AssetBundle.m_Container` full Unity asset path recovery (`assets/.../breathing|kissing|intensity0..4|orgasm/...`) so clips recover their exact category folders.
+  - Upgraded `extract_voicebundle_clips_filtered` to a streaming pre-filter scanning up to 8,192 FSB5 clips per bundle (removing the 384-clip cap that previously cut off `voices.voicebundle` mid-pack, with zero wasted RAM for full buckets!).
+  - Replaced line-based `voice.jsondb` parser with a full token/brace-aware JSON parser supporting minified 1-line JSON, `voices.json`, `intensity`, `minArousal`, and keyed category arrays; added per-bucket sample clip logging and nearest-neighbor vocal fallback (never falling back to slaps!).
+- **VAMMoan 2 (`hazmhox.vammoan2teaser.7.var`) & Generic Voice Pack Support**:
+  - Added magic-byte `.var` audio/bundle scanner detecting `UnityFS\0`, standalone `FSB5`, `OggS`, `RIFF..WAVE`, and `ID3` across `.audiobundle`, `.vmaudio`, `.unity3d`, `.bundle`, `.fsb`, `.bank`, and arbitrary extensions, plus diagnostic extension/sample logging whenever a scanned voice `.var` yields 0 clips.
+- **VISF / Foreplay Cadence Polish**:
+  - Tightened `mode=1` (Foreplay / Kissing) arousal cadence across `Kissing -> Breathing -> Intensity0 -> Intensity1` so low-to-mid arousal scenes play lively kisses, breaths, and soft moans smoothly.
+
 ## v0.2.1-beta.3
 
 - **Native `.voicebundle` (UnityFS + LZ4/LZMA + FMOD `FSB5` Vorbis/PCM/MPEG) Extractor for `hazmhox.vammoan.*.var` (`unity_voice.rs`, `vam_audio.rs`, `vam_parser.rs`, `fs_scan.rs`):**

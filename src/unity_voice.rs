@@ -343,10 +343,73 @@ pub fn unpack_unityfs(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
 // 3. `CAB-*` AudioClip Resource Name Indexer & `voice.jsondb` Hint Parser
 // =================================================================================================
 
+/// Scans a Unity `CAB-*` SerializedFile for `AssetBundle.m_Container` full Unity asset paths
+/// (e.g. `assets/vammoan/voices/alice/orgasm/01.ogg` or `assets/vammoan/shared/slap/01.wav`)!
+/// Returns `(stem_lower, full_path, optional_path_id)` so even bare numeric `AudioClip.m_Name`
+/// values like `"01"` recover their exact category folder!
+fn index_cab_container_paths(cab: &[u8]) -> Vec<(String, String, Option<i64>)> {
+    let mut out = Vec::new();
+    let needle = b"assets/";
+    let mut i = 4usize;
+    while i + needle.len() + 4 < cab.len() {
+        if (cab[i] == b'a' || cab[i] == b'A')
+            && cab[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            let slen = u32::from_le_bytes([cab[i - 4], cab[i - 3], cab[i - 2], cab[i - 1]]) as usize;
+            if slen >= 12 && slen <= 320 && i + slen <= cab.len() {
+                if let Ok(path_str) = core::str::from_utf8(&cab[i..i + slen]) {
+                    let lo = path_str.to_ascii_lowercase();
+                    let is_audio_ext = lo.ends_with(".ogg")
+                        || lo.ends_with(".wav")
+                        || lo.ends_with(".mp3")
+                        || lo.ends_with(".aif")
+                        || lo.ends_with(".aiff")
+                        || lo.ends_with(".flac")
+                        || lo.ends_with(".m4a");
+                    if is_audio_ext && path_str.bytes().all(|b| b >= 0x20 && b < 0x7F) {
+                        // In Unity `AssetBundle.m_Container`, immediately after the 4-byte-aligned
+                        // path string come: `preloadIndex: i32`, `preloadSize: i32`,
+                        // `asset.fileID: i32 (== 0)`, `asset.pathID: i64`.
+                        let aligned = i + ((slen + 3) & !3);
+                        let path_id = if aligned + 20 <= cab.len() {
+                            let file_id = i32::from_le_bytes([
+                                cab[aligned + 8],
+                                cab[aligned + 9],
+                                cab[aligned + 10],
+                                cab[aligned + 11],
+                            ]);
+                            let pid = i64::from_le_bytes([
+                                cab[aligned + 12],
+                                cab[aligned + 13],
+                                cab[aligned + 14],
+                                cab[aligned + 15],
+                                cab[aligned + 16],
+                                cab[aligned + 17],
+                                cab[aligned + 18],
+                                cab[aligned + 19],
+                            ]);
+                            if file_id == 0 && pid != 0 { Some(pid) } else { None }
+                        } else {
+                            None
+                        };
+                        out.push((stem_lower(path_str), String::from(path_str), path_id));
+                        i += slen;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Scans a Unity `CAB-*` SerializedFile for `AudioClip` `m_Resource` descriptors
-/// (`archive:/CAB-.../CAB-....resS` + 4-byte-aligned `(m_Offset: u64 LE, m_Size: u64 LE)`) and
-/// recovers each clip's `m_Name` string right before it!
+/// (`archive:/CAB-.../CAB-....resS` + 4-byte-aligned `(m_Offset: u64 LE, m_Size: u64 LE)`),
+/// recovers each clip's `m_Name` (at ANY byte alignment, fixing `m_DataOffset % 4 != 0`!), and
+/// enriches bare clip names with their full `AssetBundle.m_Container` asset path!
 fn index_cab_audioclips(cab: &[u8]) -> Vec<(u64, u64, String)> {
+    let container_paths = index_cab_container_paths(cab);
     let mut out = Vec::new();
     let needle = b"archive:/";
     let mut i = 0usize;
@@ -383,11 +446,18 @@ fn index_cab_audioclips(cab: &[u8]) -> Vec<(u64, u64, String)> {
                                     cab[aligned + 15],
                                 ]);
                                 if res_sz >= 60 && res_sz <= 64 * 1024 * 1024 {
-                                    // Walk backward 28..160 bytes for the `AudioClip` `m_Name`
-                                    // (`u32 len` + ASCII/UTF-8 clip name right before AudioClip fields).
-                                    let name = find_preceding_unity_name(cab, i - 4)
+                                    let raw_name = find_preceding_unity_name(cab, i - 4)
                                         .unwrap_or_else(|| format!("clip_{res_off}"));
-                                    out.push((res_off, res_sz, name));
+                                    // Enrich bare `m_Name` with full Unity `m_Container` path when
+                                    // unique stem matches (recovers folder names like `/orgasm/`,
+                                    // `/breathing/`, `/intensity3/`, `/slap/`!).
+                                    let raw_stem = stem_lower(&raw_name);
+                                    let enriched = container_paths
+                                        .iter()
+                                        .find(|(s, _, _)| *s == raw_stem)
+                                        .map(|(_, full, _)| full.clone())
+                                        .unwrap_or(raw_name);
+                                    out.push((res_off, res_sz, enriched));
                                 }
                             }
                         }
@@ -403,37 +473,50 @@ fn index_cab_audioclips(cab: &[u8]) -> Vec<(u64, u64, String)> {
 }
 
 fn find_preceding_unity_name(cab: &[u8], resource_len_pos: usize) -> Option<String> {
-    // In Unity 2018 AudioClip layout: `m_Name` (4-byte aligned string) is followed by ~32..48 bytes
-    // of scalar fields (`m_LoadType`, `m_Channels`, `m_Frequency`, `m_BitsPerSample`, `m_Length`,
-    // flags, `m_CompressionFormat`) immediately before `m_Resource.m_Source`!
-    let min_pos = resource_len_pos.saturating_sub(180);
-    let max_pos = resource_len_pos.saturating_sub(24);
-    let mut p = max_pos & !3;
-    while p >= min_pos + 4 {
-        let len = u32::from_le_bytes([cab[p], cab[p + 1], cab[p + 2], cab[p + 3]]) as usize;
-        if len >= 2 && len <= 96 && p + 4 + len <= resource_len_pos {
-            let sbytes = &cab[p + 4..p + 4 + len];
-            if sbytes
-                .iter()
-                .all(|&b| b.is_ascii_graphic() || b == b' ')
-            {
-                let aligned_end = p + 4 + ((len + 3) & !3);
-                let gap = resource_len_pos.saturating_sub(aligned_end);
-                if gap >= 20 && gap <= 64 {
-                    if let Ok(s) = core::str::from_utf8(sbytes) {
-                        if s.bytes().any(|b| b.is_ascii_alphabetic()) {
-                            return Some(String::from(s));
+    // In Unity 2017–2022 AudioClip layout: `m_Name` (4-byte padded relative to object start) is
+    // followed by 32 bytes (2018.1 exact) or 16..68 bytes of scalar AudioClip fields right before
+    // `m_Resource.m_Source`. Step backward 1 byte at a time so non-4-byte-aligned `m_DataOffset`
+    // objects still match 100%!
+    let min_pos = resource_len_pos.saturating_sub(220);
+    let max_pos = resource_len_pos.saturating_sub(20);
+    let mut best_fallback: Option<String> = None;
+
+    let mut p = max_pos;
+    loop {
+        if p + 4 <= resource_len_pos {
+            let len = u32::from_le_bytes([cab[p], cab[p + 1], cab[p + 2], cab[p + 3]]) as usize;
+            if len >= 2 && len <= 120 && p + 4 + len <= resource_len_pos {
+                let sbytes = &cab[p + 4..p + 4 + len];
+                let padded = (len + 3) & !3;
+                let aligned_end = p + 4 + padded;
+                if aligned_end <= resource_len_pos
+                    && sbytes.iter().all(|&b| b >= 0x20 && b < 0x7F)
+                    && !sbytes.starts_with(b"archive:/")
+                {
+                    let gap = resource_len_pos - aligned_end;
+                    // Inside a Unity object, fields are 4-byte aligned relative to object start!
+                    if (gap & 3) == 0 && gap >= 16 && gap <= 68 {
+                        if let Ok(s) = core::str::from_utf8(sbytes) {
+                            if s.bytes().any(|b| b.is_ascii_alphanumeric()) {
+                                // Exact Unity 2018.1 `AudioClip` scalar gap is 32 bytes!
+                                if gap == 32 {
+                                    return Some(String::from(s));
+                                }
+                                if best_fallback.is_none() {
+                                    best_fallback = Some(String::from(s));
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        if p < 4 {
+        if p <= min_pos {
             break;
         }
-        p -= 4;
+        p -= 1;
     }
-    None
+    best_fallback
 }
 
 // =================================================================================================
@@ -632,13 +715,14 @@ struct Fsb5StreamMeta {
     name: String,
 }
 
-/// Parses one `FSB5` container at `blob[0..]` and returns `(total_fsb5_bytes, extracted_clips)`
-/// where each clip is `(name_with_ext, playable_ogg_wav_or_mp3_bytes)`.
-pub fn parse_fsb5_bank(
+/// Parses one `FSB5` container at `blob[0..]` with a pre-filter `accept_name` returning `Option<T>`
+/// so skipped clips NEVER allocate Ogg/WAV buffers and accepted clips carry their exact tag `T`!
+pub fn parse_fsb5_bank_filtered<T>(
     blob: &[u8],
     fallback_name: &str,
     vorbis_table: &FmodVorbisTable,
-) -> Option<(usize, Vec<(String, Vec<u8>)>)> {
+    mut accept_name: impl FnMut(&str) -> Option<T>,
+) -> Option<(usize, usize, Vec<(String, Vec<u8>, T)>)> {
     if blob.len() < 60 || &blob[0..4] != b"FSB5" {
         return None;
     }
@@ -786,19 +870,46 @@ pub fn parse_fsb5_bank(
     }
 
     let mut out = Vec::new();
+    let mut seen = 0usize;
     for (idx, m) in metas.into_iter().enumerate() {
         let s0 = data_start.saturating_add(m.data_offset);
         let s1 = s0.saturating_add(m.data_size);
         if s1 > total_size || m.data_size == 0 {
             continue;
         }
+        seen += 1;
         let sample_slice = &blob[s0..s1];
         let base_name = if !m.name.is_empty() {
-            m.name
+            // If `fallback_name` has a richer Unity `m_Container` path (contains '/'), preserve its
+            // folder prefix alongside `m.name` so category directories are never lost!
+            if fallback_name.contains('/') && !m.name.contains('/') {
+                if let Some((dir, _)) = fallback_name.rsplit_once('/') {
+                    format!("{dir}/{}", m.name)
+                } else {
+                    m.name
+                }
+            } else {
+                m.name
+            }
         } else if num_streams == 1 {
             String::from(fallback_name)
         } else {
             format!("{fallback_name}_{idx}")
+        };
+
+        let ext = match format {
+            15 => "ogg",
+            1..=5 => "wav",
+            11 => "mp3",
+            _ => continue,
+        };
+        let full_name = if base_name.to_ascii_lowercase().ends_with(&format!(".{ext}")) {
+            base_name
+        } else {
+            format!("{base_name}.{ext}")
+        };
+        let Some(tag) = accept_name(&full_name) else {
+            continue;
         };
 
         match format {
@@ -812,37 +923,60 @@ pub fn parse_fsb5_bank(
                         crc,
                         vorbis_table,
                     ) {
-                        out.push((format!("{base_name}.ogg"), ogg));
+                        out.push((full_name, ogg, tag));
                     }
                 }
             }
             1..=5 => {
                 if let Some(wav) = wrap_pcm_to_wav(sample_slice, m.sample_rate, m.channels, format) {
-                    out.push((format!("{base_name}.wav"), wav));
+                    out.push((full_name, wav, tag));
                 }
             }
             11 => {
-                out.push((format!("{base_name}.mp3"), sample_slice.to_vec()));
+                out.push((full_name, sample_slice.to_vec(), tag));
             }
             _ => {}
         }
     }
 
-    Some((total_size, out))
+    Some((total_size, seen, out))
 }
 
-/// Extracts playable `(clip_name, audio_bytes)` clips from a UnityFS `.voicebundle` / `.assetbundle`!
-pub fn extract_voicebundle_clips(
+#[allow(dead_code)]
+pub fn parse_fsb5_bank(
+    blob: &[u8],
+    fallback_name: &str,
+    vorbis_table: &FmodVorbisTable,
+) -> Option<(usize, Vec<(String, Vec<u8>)>)> {
+    let (used, _, clips) = parse_fsb5_bank_filtered(blob, fallback_name, vorbis_table, |_| Some(()))?;
+    Some((used, clips.into_iter().map(|(n, b, _)| (n, b)).collect()))
+}
+
+/// Streaming UnityFS / raw-FSB5 extractor with pre-allocation `accept_name` filter: inspects
+/// **ALL** `FSB5` streams (up to `max_scan_clips`, never truncating at 384!) and ONLY rebuilds
+/// Ogg/WAV/MP3 bytes when `accept_name(clip_name)` returns `Some(tag)` (zero wasted RAM!).
+pub fn extract_voicebundle_clips_filtered<T>(
     bundle_bytes: &[u8],
     bundle_hint: &str,
     vorbis_table: &FmodVorbisTable,
-    max_clips: usize,
-) -> Vec<(String, Vec<u8>)> {
+    max_scan_clips: usize,
+    mut accept_name: impl FnMut(&str) -> Option<T>,
+) -> (usize, Vec<(String, Vec<u8>, T)>) {
+    // 0. Direct standalone `FSB5` bank (e.g. `.fsb` / `.bank` in VAMMoan 2 packs)
+    if bundle_bytes.len() >= 60 && &bundle_bytes[..4] == b"FSB5" {
+        if let Some((_, seen, clips)) =
+            parse_fsb5_bank_filtered(bundle_bytes, bundle_hint, vorbis_table, |n| accept_name(n))
+        {
+            return (seen, clips);
+        }
+        return (0, Vec::new());
+    }
+
     let Some(nodes) = unpack_unityfs(bundle_bytes) else {
-        return Vec::new();
+        return (0, Vec::new());
     };
 
-    // 1. Collect AudioClip `(resS_offset, resS_size) -> m_Name` index from all `CAB-*` nodes.
+    // 1. Collect AudioClip `(resS_offset, resS_size) -> full_path_or_m_Name` index from all `CAB-*`.
     let mut name_index: Vec<(u64, u64, String)> = Vec::new();
     for (path, bytes) in &nodes {
         let lo = path.to_ascii_lowercase();
@@ -851,35 +985,38 @@ pub fn extract_voicebundle_clips(
         }
     }
 
-    // 2. Scan every `.resS` / `.resource` stream (and CAB fallback) for `FSB5` banks!
+    // 2. Scan every `.resS` / `.resource` stream (or CAB fallback) for `FSB5` banks!
     let mut out = Vec::new();
+    let mut total_seen = 0usize;
+    let has_ress = nodes.iter().any(|(p2, _)| {
+        let l = p2.to_ascii_lowercase();
+        l.ends_with(".ress") || l.ends_with(".resource")
+    });
     for (path, bytes) in &nodes {
-        if out.len() >= max_clips {
+        if total_seen >= max_scan_clips {
             break;
         }
         let lo = path.to_ascii_lowercase();
         let is_res = lo.ends_with(".ress") || lo.ends_with(".resource");
-        if !is_res && !nodes.iter().any(|(p2, _)| p2.to_ascii_lowercase().ends_with(".ress")) {
-            // Fallback: scan CAB itself if audio wasn't streamed to `.resS`.
-        } else if !is_res {
+        if has_ress && !is_res {
             continue;
         }
 
         let mut i = 0usize;
-        while i + 60 <= bytes.len() && out.len() < max_clips {
+        while i + 60 <= bytes.len() && total_seen < max_scan_clips {
             if bytes[i] == b'F' && &bytes[i..i + 4] == b"FSB5" {
                 let fallback = name_index
                     .iter()
                     .find(|&&(off, _, _)| off == i as u64)
                     .map(|(_, _, n)| n.as_str())
                     .unwrap_or(bundle_hint);
-                if let Some((used, clips)) = parse_fsb5_bank(&bytes[i..], fallback, vorbis_table) {
-                    for (cn, cb) in clips {
-                        if out.len() >= max_clips {
-                            break;
-                        }
-                        out.push((cn, cb));
-                    }
+                if let Some((used, seen, clips)) =
+                    parse_fsb5_bank_filtered(&bytes[i..], fallback, vorbis_table, |n| {
+                        accept_name(n)
+                    })
+                {
+                    total_seen += seen;
+                    out.extend(clips);
                     i += used.max(4);
                     continue;
                 }
@@ -887,117 +1024,281 @@ pub fn extract_voicebundle_clips(
             i += 1;
         }
     }
-    out
+    (total_seen, out)
 }
 
-/// Parses lightweight `(clip_stem_lower, category_hint)` hints from VAMMoan's `voice.jsondb`!
-/// Handles both JSON-array `{"path": ".../clip.ogg", "category": "blowjob"}` and keyed category
-/// maps `{"breathing": ["clip1", ...], "intensity1": [...], "orgasm": [...]}`.
+/// Extracts playable `(clip_name, audio_bytes)` clips from a UnityFS `.voicebundle` / `.assetbundle`!
+#[allow(dead_code)]
+pub fn extract_voicebundle_clips(
+    bundle_bytes: &[u8],
+    bundle_hint: &str,
+    vorbis_table: &FmodVorbisTable,
+    max_clips: usize,
+) -> Vec<(String, Vec<u8>)> {
+    let mut count = 0usize;
+    let (_, clips) = extract_voicebundle_clips_filtered(
+        bundle_bytes,
+        bundle_hint,
+        vorbis_table,
+        max_clips,
+        |_| {
+            if count < max_clips {
+                count += 1;
+                Some(())
+            } else {
+                None
+            }
+        },
+    );
+    clips.into_iter().map(|(n, b, _)| (n, b)).collect()
+}
+
+/// Token-based JSON hint parser for VAMMoan `voice.jsondb`, `voices.json`, and VAMMoan 2 audio
+/// pool manifests! Works on BOTH minified 1-line JSON and pretty-printed multi-line JSON:
+/// - Keyed category arrays: `"breathing": ["a", "b"]`, `"intensity3": ["c"]`, `"orgasm": [...]`
+/// - Clip objects: `{"path"/"name"/"clip"/"audio"/"file": "...", "category"/"type"/"state"/"group"/"intensity"/"minArousal": ...}`
 pub fn parse_voice_jsondb_hints(json_bytes: &[u8]) -> Vec<(String, String)> {
     let Ok(txt) = core::str::from_utf8(json_bytes) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    let mut cur_cat = String::new();
-    let mut last_path = String::new();
+    let b = txt.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    let mut out: Vec<(String, String)> = Vec::new();
 
-    for line in txt.lines() {
-        let t = line.trim();
-        let lo = t.to_ascii_lowercase();
+    // Maintain a lightweight stack of nested context keys (e.g. `"breathing"` -> `[ ... ]`)
+    // plus current object's `(clip_ref, cat_label, intensity_opt, arousal_opt)`.
+    let mut key_stack: Vec<String> = Vec::new();
+    let mut pending_key: Option<String> = None;
+    let mut expect_value = false;
 
-        // 1. Object fields (`"path"` and/or `"category"`, possibly on the SAME line!).
-        let has_cat = lo.find("\"category\"");
-        let has_path = lo.find("\"path\"");
-        if has_cat.is_some() || has_path.is_some() {
-            if let Some(pos) = has_cat {
-                if let Some(val) = extract_json_str_after(&t[pos + 10..]) {
-                    cur_cat = val;
-                    if !last_path.is_empty() {
-                        out.push((stem_lower(&last_path), cur_cat.clone()));
-                        last_path.clear();
-                    }
+    let mut obj_clip: Option<String> = None;
+    let mut obj_cat: Option<String> = None;
+    let mut obj_int: Option<i32> = None;
+    let mut obj_arousal: Option<f32> = None;
+
+    let is_cat_key = |k: &str| -> bool {
+        let klo = k.to_ascii_lowercase();
+        klo.contains("breath")
+            || klo.contains("kiss")
+            || klo.contains("bj")
+            || klo.contains("blow")
+            || klo.contains("oral")
+            || klo.contains("squish")
+            || klo.contains("slap")
+            || klo.contains("spank")
+            || klo.contains("smack")
+            || klo.contains("orgasm")
+            || klo.contains("climax")
+            || klo.contains("intens")
+            || klo.contains("moan")
+            || klo.contains("sigh")
+            || klo.contains("pant")
+            || klo.contains("sfx")
+    };
+
+    let flush_obj = |out: &mut Vec<(String, String)>,
+                     key_stack: &[String],
+                     obj_clip: &mut Option<String>,
+                     obj_cat: &mut Option<String>,
+                     obj_int: &mut Option<i32>,
+                     obj_arousal: &mut Option<f32>| {
+        if let Some(clip) = obj_clip.take() {
+            let cat = obj_cat
+                .take()
+                .or_else(|| {
+                    obj_int.take().map(|lv| {
+                        let c = lv.clamp(0, 4);
+                        format!("intensity{c}")
+                    })
+                })
+                .or_else(|| {
+                    obj_arousal.take().map(|a| {
+                        if a >= 0.92 {
+                            String::from("orgasm")
+                        } else if a >= 0.78 {
+                            String::from("intensity4")
+                        } else if a >= 0.58 {
+                            String::from("intensity3")
+                        } else if a >= 0.38 {
+                            String::from("intensity2")
+                        } else if a >= 0.18 {
+                            String::from("intensity1")
+                        } else {
+                            String::from("intensity0")
+                        }
+                    })
+                })
+                .or_else(|| {
+                    key_stack
+                        .iter()
+                        .rev()
+                        .find(|k| is_cat_key(k))
+                        .cloned()
+                });
+            if let Some(c) = cat {
+                let st = stem_lower(&clip);
+                if !st.is_empty() {
+                    out.push((st, c));
                 }
             }
-            if let Some(pos) = has_path {
-                if let Some(val) = extract_json_str_after(&t[pos + 6..]) {
-                    if !cur_cat.is_empty() {
-                        out.push((stem_lower(&val), cur_cat.clone()));
-                    } else {
-                        last_path = val;
-                    }
-                }
-            }
-            continue;
         }
+        *obj_cat = None;
+        *obj_int = None;
+        *obj_arousal = None;
+    };
 
-        // 2. Category array header (`"breathing": [` or inline `"breathing": ["a", "b"]`).
-        if let Some(br_open) = t.find('[') {
-            if t.starts_with('"') {
-                if let Some(endq) = t[1..].find('"') {
-                    let key = &t[1..1 + endq];
-                    let klo = key.to_ascii_lowercase();
-                    if klo.contains("breath")
-                        || klo.contains("kiss")
-                        || klo.contains("bj")
-                        || klo.contains("blow")
-                        || klo.contains("oral")
-                        || klo.contains("squish")
-                        || klo.contains("slap")
-                        || klo.contains("orgasm")
-                        || klo.contains("climax")
-                        || klo.contains("intens")
-                        || klo.contains("moan")
-                    {
-                        cur_cat = String::from(key);
-                        // Also extract any inline quoted elements on the same line inside `[...]`.
-                        let after = &t[br_open + 1..];
-                        let slice = after.split(']').next().unwrap_or(after);
-                        let mut rest = slice;
-                        while let Some(q1) = rest.find('"') {
-                            let r2 = &rest[q1 + 1..];
-                            let Some(q2) = r2.find('"') else { break };
-                            let item = &r2[..q2];
-                            if !item.is_empty() {
-                                out.push((stem_lower(item), cur_cat.clone()));
+    while i < n {
+        match b[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                i += 1;
+            }
+            b'{' => {
+                let ctx = pending_key.take().unwrap_or_default();
+                key_stack.push(ctx);
+                expect_value = false;
+                obj_clip = None;
+                obj_cat = None;
+                obj_int = None;
+                obj_arousal = None;
+                i += 1;
+            }
+            b'}' => {
+                flush_obj(
+                    &mut out,
+                    &key_stack,
+                    &mut obj_clip,
+                    &mut obj_cat,
+                    &mut obj_int,
+                    &mut obj_arousal,
+                );
+                let _ = key_stack.pop();
+                pending_key = None;
+                expect_value = false;
+                i += 1;
+            }
+            b'[' => {
+                let ctx = pending_key.take().unwrap_or_default();
+                key_stack.push(ctx);
+                expect_value = false;
+                i += 1;
+            }
+            b']' => {
+                let _ = key_stack.pop();
+                pending_key = None;
+                expect_value = false;
+                i += 1;
+            }
+            b':' => {
+                expect_value = true;
+                i += 1;
+            }
+            b',' => {
+                pending_key = None;
+                expect_value = false;
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                let start = i;
+                while i < n {
+                    if b[i] == b'\\' && i + 1 < n {
+                        i += 2;
+                        continue;
+                    }
+                    if b[i] == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                let raw = &txt[start..i.min(n)];
+                if i < n && b[i] == b'"' {
+                    i += 1;
+                }
+                // Peek ahead past whitespace to see if this string is a JSON object key (`:`)
+                let mut j = i;
+                while j < n && matches!(b[j], b' ' | b'\t' | b'\r' | b'\n') {
+                    j += 1;
+                }
+                if j < n && b[j] == b':' {
+                    pending_key = Some(String::from(raw));
+                    expect_value = false;
+                } else if expect_value {
+                    if let Some(pk) = pending_key.take() {
+                        let klo = pk.to_ascii_lowercase();
+                        if matches!(
+                            klo.as_str(),
+                            "path" | "clip" | "clipname" | "audio" | "audioclip" | "file" | "filename" | "asset" | "name" | "id"
+                        ) {
+                            // Prefer explicit audio path/clip over generic voice-profile `"name"`
+                            let looks_like_clip = klo != "name" && klo != "id"
+                                || raw.contains('/')
+                                || raw.contains('\\')
+                                || raw.contains('_')
+                                || raw.contains('.')
+                                || raw.bytes().any(|c| c.is_ascii_digit());
+                            if looks_like_clip && !raw.is_empty() {
+                                obj_clip = Some(String::from(raw));
                             }
-                            rest = &r2[q2 + 1..];
+                        } else if matches!(
+                            klo.as_str(),
+                            "category" | "type" | "state" | "group" | "pool" | "tag" | "emotion" | "trigger"
+                        ) && !raw.is_empty()
+                        {
+                            obj_cat = Some(String::from(raw));
+                        } else if klo == "intensity" || klo == "level" {
+                            if let Ok(v) = raw.parse::<i32>() {
+                                obj_int = Some(v);
+                            } else if !raw.is_empty() {
+                                obj_cat = Some(String::from(raw));
+                            }
+                        } else if klo == "minarousal" || klo == "arousal" {
+                            if let Ok(f) = raw.parse::<f32>() {
+                                obj_arousal = Some(if f > 1.5 { f / 100.0 } else { f });
+                            }
                         }
-                        if after.contains(']') {
-                            cur_cat.clear();
+                    }
+                    expect_value = false;
+                } else {
+                    // Bare string element inside an array (e.g. `"breathing": ["skye_br_01", ...]`)!
+                    if let Some(cat) = key_stack.iter().rev().find(|k| is_cat_key(k)) {
+                        let st = stem_lower(raw);
+                        if !st.is_empty() {
+                            out.push((st, cat.clone()));
                         }
-                    } else {
-                        cur_cat.clear();
                     }
                 }
             }
-            continue;
-        }
-
-        if t.contains(']') {
-            cur_cat.clear();
-            continue;
-        }
-
-        // 3. Multi-line array element `"skye_br_01",`.
-        if !cur_cat.is_empty() && t.starts_with('"') && !t.contains(':') {
-            if let Some(endq) = t[1..].find('"') {
-                let item = &t[1..1 + endq];
-                if !item.is_empty() {
-                    out.push((stem_lower(item), cur_cat.clone()));
+            b'0'..=b'9' | b'-' => {
+                let start = i;
+                while i < n
+                    && matches!(b[i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                {
+                    i += 1;
                 }
+                if expect_value {
+                    if let Some(pk) = pending_key.take() {
+                        let num_s = &txt[start..i];
+                        let klo = pk.to_ascii_lowercase();
+                        if klo == "intensity" || klo == "level" {
+                            if let Ok(v) = num_s.parse::<i32>() {
+                                obj_int = Some(v);
+                            }
+                        } else if klo == "minarousal" || klo == "arousal" {
+                            if let Ok(f) = num_s.parse::<f32>() {
+                                obj_arousal = Some(if f > 1.5 { f / 100.0 } else { f });
+                            }
+                        }
+                    }
+                    expect_value = false;
+                }
+            }
+            _ => {
+                i += 1;
             }
         }
     }
     out
-}
-
-fn extract_json_str_after(s: &str) -> Option<String> {
-    let colon = s.find(':')?;
-    let rest = s[colon + 1..].trim_start();
-    let q1 = rest.find('"')?;
-    let rest2 = &rest[q1 + 1..];
-    let q2 = rest2.find('"')?;
-    Some(String::from(&rest2[..q2]))
 }
 
 fn stem_lower(path: &str) -> String {
@@ -1175,5 +1476,146 @@ mod tests {
         assert!(hints.iter().any(|(s, c)| s == "skye_br_01" && c == "breathing"));
         assert!(hints.iter().any(|(s, c)| s == "skye_bj_01" && c == "blowjob"));
         assert!(hints.iter().any(|(s, c)| s == "clip_99" && c == "orgasm"));
+
+        // Minified 1-line JSON with `intensity` & `minArousal` fields (VAMMoan v1/v2 schemas!)
+        let min_j = br#"{"voices":[{"name":"Alice","clips":[{"clip":"a_01","intensity":3},{"audio":"a_02.ogg","minArousal":0.95},{"name":"a_03","type":"kissing"}],"breathing":["a_br_01"]}]}"#;
+        let mh = parse_voice_jsondb_hints(min_j);
+        assert!(mh.iter().any(|(s, c)| s == "a_01" && c == "intensity3"), "got {mh:?}");
+        assert!(mh.iter().any(|(s, c)| s == "a_02" && c == "orgasm"), "got {mh:?}");
+        assert!(mh.iter().any(|(s, c)| s == "a_03" && c == "kissing"), "got {mh:?}");
+        assert!(mh.iter().any(|(s, c)| s == "a_br_01" && c == "breathing"), "got {mh:?}");
+    }
+
+    #[test]
+    fn cab_unaligned_m_name_and_m_container_recover_full_category_paths() {
+        // Build a synthetic CAB blob with:
+        // 1) An `AssetBundle.m_Container` entry `"assets/vammoan/voices/alice/orgasm/v1_07.ogg"`
+        // 2) An `AudioClip` placed at an UNALIGNED offset (`+1` byte!) with `m_Name = "v1_07"` and
+        //    32-byte Unity 2018.1 scalar header before `archive:/CAB-test/CAB-test.resS` @ offset 0.
+        let mut cab = Vec::new();
+        let cpath = b"assets/vammoan/voices/alice/orgasm/v1_07.ogg";
+        cab.extend_from_slice(&(cpath.len() as u32).to_le_bytes());
+        cab.extend_from_slice(cpath);
+        while cab.len() % 4 != 0 {
+            cab.push(0);
+        }
+        cab.extend_from_slice(&0i32.to_le_bytes()); // preloadIndex
+        cab.extend_from_slice(&1i32.to_le_bytes()); // preloadSize
+        cab.extend_from_slice(&0i32.to_le_bytes()); // fileID = 0
+        cab.extend_from_slice(&42i64.to_le_bytes()); // pathID
+
+        // Deliberately misalign by 1 byte (`m_DataOffset % 4 != 0`!)
+        cab.push(0xAA);
+        let mname = b"v1_07";
+        cab.extend_from_slice(&(mname.len() as u32).to_le_bytes());
+        cab.extend_from_slice(mname);
+        cab.extend_from_slice(&[0u8; 3]); // pad 5 -> 8 bytes relative to object start
+        cab.extend_from_slice(&[0u8; 32]); // 32 bytes of Unity 2018.1 AudioClip scalar fields
+        let rsrc = b"archive:/CAB-test/CAB-test.resS";
+        cab.extend_from_slice(&(rsrc.len() as u32).to_le_bytes());
+        cab.extend_from_slice(rsrc);
+        cab.push(0); // pad 31 -> 32
+        cab.extend_from_slice(&0u64.to_le_bytes()); // m_Offset = 0
+        cab.extend_from_slice(&2048u64.to_le_bytes()); // m_Size = 2048
+
+        let idx = index_cab_audioclips(&cab);
+        assert_eq!(idx.len(), 1);
+        assert_eq!(idx[0].0, 0);
+        assert_eq!(idx[0].2, "assets/vammoan/voices/alice/orgasm/v1_07.ogg");
+    }
+
+    #[test]
+    fn filtered_voicebundle_and_standalone_fsb5_and_vammoan2_var_magic_detection() {
+        let tbl = FmodVorbisTable::load().expect("table");
+        let pcm: Vec<i16> = (0..512).map(|i| (i * 17) as i16).collect();
+        let fsb_slap = build_synthetic_fsb5_pcm16("slap_01", 44_100, &pcm);
+        let fsb_org = build_synthetic_fsb5_pcm16("orgasm_01", 44_100, &pcm);
+
+        // 1. Direct standalone FSB5 (e.g. `.fsb` / `.bank` in VAMMoan 2) works with zero UnityFS wrapper!
+        let (seen_raw, raw_clips) =
+            extract_voicebundle_clips_filtered(&fsb_org, "orgasm", &tbl, 32, |_| Some(1u8));
+        assert_eq!(seen_raw, 1);
+        assert_eq!(raw_clips.len(), 1);
+        assert_eq!(raw_clips[0].0, "orgasm_01.wav");
+
+        // 2. Pre-filter skips `slap_01.wav` without dropping `orgasm_01.wav`!
+        let mut ress = Vec::new();
+        ress.extend_from_slice(&fsb_slap);
+        ress.extend_from_slice(&fsb_org);
+        let bundle = build_synthetic_unityfs_bundle(
+            &[("CAB-v2", b"dummy"), ("CAB-v2.resS", &ress)],
+            false,
+        );
+        let (seen, kept) = extract_voicebundle_clips_filtered(&bundle, "v2", &tbl, 32, |name| {
+            (!name.contains("slap")).then_some(2u8)
+        });
+        assert_eq!(seen, 2);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0, "orgasm_01.wav");
+
+        // 3. Magic-byte `.var` scanner detects non-`.voicebundle` VAMMoan 2 `.audiobundle` /
+        //    `.vmaudio` entries AND sorts vocal bundles BEFORE `voices-shared`!
+        let shared_bundle = build_synthetic_unityfs_bundle(
+            &[("CAB-sh", b"dummy"), ("CAB-sh.resS", &fsb_slap)],
+            false,
+        );
+        let files: [(&[u8], &[u8]); 3] = [
+            (b"Custom/Scripts/VAMMoan/audio/voices-shared.audiobundle", &shared_bundle),
+            (b"Custom/Scripts/VAMMoan2/data/alice.vmaudio", &bundle),
+            (b"Custom/Scripts/VAMMoan2/voices.json", br#"{"orgasm":["orgasm_01"]}"#),
+        ];
+        let mut zip = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in files {
+            let off = zip.len() as u32;
+            zip.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(name);
+            zip.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&off.to_le_bytes());
+            cd.extend_from_slice(name);
+        }
+        let cd_off = zip.len() as u32;
+        let cd_len = cd.len() as u32;
+        zip.extend_from_slice(&cd);
+        zip.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&cd_len.to_le_bytes());
+        zip.extend_from_slice(&cd_off.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+
+        let assets = crate::vam_parser::extract_var_voice_assets(&zip, 16 * 1024 * 1024);
+        assert_eq!(assets.bundles.len(), 2);
+        // Vocal bundle MUST sort BEFORE `voices-shared`!
+        assert!(assets.bundles[0].0.contains("alice.vmaudio"));
+        assert!(assets.bundles[1].0.contains("voices-shared"));
+        assert_eq!(assets.hint_files.len(), 1);
     }
 }

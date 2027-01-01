@@ -339,7 +339,10 @@ pub fn scan_voicebundle_files_recursive(dir: &str, max_depth: usize, out: &mut V
             continue;
         }
         let (stem, ext) = split_stem_ext(&e.name);
-        if matches!(ext.as_str(), "voicebundle" | "assetbundle") {
+        if matches!(
+            ext.as_str(),
+            "voicebundle" | "audiobundle" | "assetbundle" | "unity3d" | "bundle" | "vmaudio" | "fsb" | "bank"
+        ) {
             out.push(ScannedFile {
                 path: full,
                 file_name: e.name.clone(),

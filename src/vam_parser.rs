@@ -3056,12 +3056,171 @@ pub fn extract_var_audio_entry(
 }
 
 /// Extracts all `.ogg` / `.mp3` / `.wav` entries from a `.var` archive (up to `max_entries`).
+#[allow(dead_code)]
 pub fn extract_var_all_audio(var_bytes: &[u8], max_entries: usize) -> Vec<(String, Vec<u8>)> {
     extract_var_entries_by_ext(var_bytes, &[".ogg", ".mp3", ".wav"], max_entries, MAX_AUDIO_EXTRACT_BYTES)
 }
 
+/// Extracted voice/audio resources from a VAMMoan / voice `.var` ZIP archive (supporting both
+/// VAMMoan v1 `.voicebundle` + `voice.jsondb` AND VAMMoan v2 `.audiobundle` / `.assetbundle` /
+/// `.unity3d` / raw `UnityFS` / `FSB5` / loose `.ogg`/`.wav`/`.mp3`!).
+pub struct VarVoiceAssets {
+    /// Non-scene JSON / `.jsondb` / `.txt` metadata & voice category hint files.
+    pub hint_files: Vec<(String, Vec<u8>)>,
+    /// UnityFS AssetBundles or standalone `FSB5` banks, sorted with vocal bundles FIRST and
+    /// `shared`/`sfx`/`slap` bundles LAST.
+    pub bundles: Vec<(String, Vec<u8>)>,
+    /// Direct `.ogg` / `.mp3` / `.wav` entries found in the `.var`.
+    pub direct_audio: Vec<(String, Vec<u8>)>,
+    /// Compact diagnostic summary of extensions & sample paths inside the `.var`.
+    pub entry_summary: String,
+}
+
+fn is_shared_sfx_name(lower_path: &str) -> bool {
+    lower_path.contains("shared")
+        || lower_path.contains("sfx")
+        || lower_path.contains("slap")
+        || lower_path.contains("fap")
+        || lower_path.contains("impact")
+}
+
+/// Scans a `.var` ZIP archive once and extracts all VAMMoan hint files, UnityFS / FSB5 audio
+/// bundles (detected by extension OR magic bytes `UnityFS\0` / `FSB5`!), and direct audio clips.
+pub fn extract_var_voice_assets(var_bytes: &[u8], max_bundle_bytes: usize) -> VarVoiceAssets {
+    let mut out = VarVoiceAssets {
+        hint_files: Vec::new(),
+        bundles: Vec::new(),
+        direct_audio: Vec::new(),
+        entry_summary: String::new(),
+    };
+    let Ok(entries) = list_zip_entries(var_bytes) else {
+        out.entry_summary = String::from("invalid-zip");
+        return out;
+    };
+
+    let mut ext_counts: Vec<(String, usize)> = Vec::new();
+    let mut sample_names: Vec<String> = Vec::new();
+
+    for e in entries {
+        let l = e.name.to_ascii_lowercase();
+        if l.ends_with('/') {
+            continue;
+        }
+        let base = l.rsplit(['/', '\\']).next().unwrap_or(&l);
+        let ext = base
+            .rsplit_once('.')
+            .map(|(_, x)| format!(".{x}"))
+            .unwrap_or_else(|| String::from("(none)"));
+        if let Some((_, c)) = ext_counts.iter_mut().find(|(k, _)| *k == ext) {
+            *c += 1;
+        } else if ext_counts.len() < 16 {
+            ext_counts.push((ext.clone(), 1));
+        }
+        if sample_names.len() < 5 && base != "meta.json" {
+            sample_names.push(String::from(e.name));
+        }
+
+        // 1. Metadata / voice database hint files (`voice.jsondb`, `voices.json`, etc.)
+        if (l.ends_with(".jsondb") || l.ends_with(".json") || l.ends_with(".txt"))
+            && base != "meta.json"
+            && !l.starts_with("saves/scene/")
+            && out.hint_files.len() < 24
+        {
+            if let Ok(bytes) = extract_zip_entry(var_bytes, &e, 4 * 1024 * 1024) {
+                out.hint_files.push((String::from(e.name), bytes));
+            }
+            continue;
+        }
+
+        // 2. Direct standard audio files (`.ogg`, `.mp3`, `.wav`)
+        if (l.ends_with(".ogg") || l.ends_with(".mp3") || l.ends_with(".wav"))
+            && out.direct_audio.len() < 256
+        {
+            if let Ok(bytes) = extract_zip_entry(var_bytes, &e, 16 * 1024 * 1024) {
+                out.direct_audio.push((String::from(e.name), bytes));
+            }
+            continue;
+        }
+
+        // 3. Known UnityFS / FMOD bundle extensions (VAMMoan v1 `.voicebundle`, VAMMoan v2
+        //    `.audiobundle` / `.assetbundle` / `.unity3d` / `.bundle` / `.vmaudio` / `.fsb` / `.bank`)
+        let known_bundle_ext = l.ends_with(".voicebundle")
+            || l.ends_with(".audiobundle")
+            || l.ends_with(".assetbundle")
+            || l.ends_with(".unity3d")
+            || l.ends_with(".bundle")
+            || l.ends_with(".vmaudio")
+            || l.ends_with(".vmbundle")
+            || l.ends_with(".fsb")
+            || l.ends_with(".bank")
+            || l.ends_with(".ress")
+            || l.ends_with(".resource");
+
+        let skip_non_audio = l.ends_with(".png")
+            || l.ends_with(".jpg")
+            || l.ends_with(".jpeg")
+            || l.ends_with(".dds")
+            || l.ends_with(".tif")
+            || l.ends_with(".tga")
+            || l.ends_with(".bmp")
+            || l.ends_with(".gif")
+            || l.ends_with(".vmi")
+            || l.ends_with(".vmb")
+            || l.ends_with(".vap")
+            || l.ends_with(".vam")
+            || l.ends_with(".meta")
+            || l.ends_with(".cs")
+            || l.ends_with(".cslist")
+            || l.ends_with(".dll")
+            || l.ends_with(".exe")
+            || l.ends_with(".md")
+            || l.ends_with(".pdf")
+            || l.ends_with(".mp4")
+            || l.ends_with(".webm");
+
+        if (known_bundle_ext || (!skip_non_audio && e.uncomp_size >= 4096))
+            && out.bundles.len() < 32
+        {
+            if let Ok(bytes) = extract_zip_entry(var_bytes, &e, max_bundle_bytes) {
+                if bytes.len() >= 8
+                    && (&bytes[..8] == b"UnityFS\0" || &bytes[..4] == b"FSB5")
+                {
+                    out.bundles.push((String::from(e.name), bytes));
+                } else if bytes.len() >= 28
+                    && (&bytes[..4] == b"OggS"
+                        || (&bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE")
+                        || &bytes[..3] == b"ID3")
+                    && out.direct_audio.len() < 256
+                {
+                    out.direct_audio.push((String::from(e.name), bytes));
+                } else if known_bundle_ext && bytes.len() >= 64 {
+                    // Keep known bundle extensions even if header is wrapped/unusual so extractor can inspect.
+                    out.bundles.push((String::from(e.name), bytes));
+                }
+            }
+        }
+    }
+
+    // Sort bundles so vocal bundles (`voices.voicebundle`, etc.) are ALWAYS processed BEFORE
+    // `voices-shared` / `sfx` / `slap` bundles!
+    out.bundles.sort_by_key(|(name, _)| {
+        let lo = name.to_ascii_lowercase();
+        if is_shared_sfx_name(&lo) { 1u8 } else { 0u8 }
+    });
+
+    ext_counts.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut parts: Vec<String> = Vec::new();
+    for (ext, cnt) in ext_counts.iter().take(6) {
+        parts.push(format!("{ext}({cnt})"));
+    }
+    let samples = sample_names.join(", ");
+    out.entry_summary = format!("exts=[{}] samples=[{}]", parts.join(","), samples);
+    out
+}
+
 /// Extracts entries matching any case-insensitive suffix in `exts` from a `.var` ZIP archive
 /// (used for `.voicebundle`, `.assetbundle`, `.jsondb`, and standalone `.ogg`/`.mp3`/`.wav`).
+#[allow(dead_code)]
 pub fn extract_var_entries_by_ext(
     var_bytes: &[u8],
     exts: &[&str],
