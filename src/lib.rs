@@ -109,7 +109,10 @@ const K_HAND_MARGIN_IDX: &str = "vam_anim.hand_margin_idx";
 const K_MUSIC_ENABLED: &str = "vam_anim.music_enabled";
 const K_MUSIC_VOL_IDX: &str = "vam_anim.music_vol_idx";
 const K_VM_ENGINE: &str = "vam_anim.vm_engine";
+const K_SCENE_DRIVEN_VAMMOAN: &str = "vam_anim.scene_driven_vammoan";
 const K_VISF_VAMMOAN: &str = "vam_anim.visf_vammoan";
+const K_LIPSYNC: &str = "vam_anim.lipsync";
+const K_AUDIO_HUD: &str = "vam_anim.audio_hud";
 const K_CANCEL_MOVE: &str = "vam_anim.cancel_move";
 
 // Menu page IDs
@@ -138,12 +141,15 @@ const ROW_HAND_MARGIN: usize = 14;
 const ROW_MUSIC_ENABLED: usize = 15;
 const ROW_MUSIC_VOL: usize = 16;
 const ROW_VM_ENGINE: usize = 17;
-const ROW_VISF_VAMMOAN: usize = 18;
-const ROW_VM1_SETTINGS: usize = 19;
-const ROW_VM2_SETTINGS: usize = 20;
-const ROW_CANCEL_MOVE: usize = 21;
-const ROW_RESCAN: usize = 22;
-const ROW_DIAGNOSTICS: usize = 23;
+const ROW_SCENE_DRIVEN_VAMMOAN: usize = 18;
+const ROW_VISF_VAMMOAN: usize = 19;
+const ROW_LIPSYNC: usize = 20;
+const ROW_AUDIO_HUD: usize = 21;
+const ROW_VM1_SETTINGS: usize = 22;
+const ROW_VM2_SETTINGS: usize = 23;
+const ROW_CANCEL_MOVE: usize = 24;
+const ROW_RESCAN: usize = 25;
+const ROW_DIAGNOSTICS: usize = 26;
 
 // VAMMoan 1 / VAMMoan 2 Settings submenu row indices
 #[cfg(not(test))]
@@ -1034,7 +1040,14 @@ struct ModState {
     music_enabled: bool,
     music_vol_idx: usize,
     vm_engine: VamMoanEngineMode,
+    scene_driven_vammoan: bool,
     visf_vammoan: bool,
+    lipsync_enabled: bool,
+    audio_hud_enabled: bool,
+    #[cfg(not(test))]
+    hud_visible_now: bool,
+    #[cfg(not(test))]
+    last_hud_ms: u64,
     vm_packs: [VamMoanPackSettings; 2],
     cancel_on_move: bool,
     blend_ms: u32,
@@ -1075,7 +1088,14 @@ impl Default for ModState {
             music_enabled: true,
             music_vol_idx: DEFAULT_MUSIC_VOL_IDX,
             vm_engine: VamMoanEngineMode::AutoPreferV2,
+            scene_driven_vammoan: true,
             visf_vammoan: true,
+            lipsync_enabled: true,
+            audio_hud_enabled: false,
+            #[cfg(not(test))]
+            hud_visible_now: false,
+            #[cfg(not(test))]
+            last_hud_ms: 0,
             vm_packs: [VamMoanPackSettings::default(), VamMoanPackSettings::default()],
             cancel_on_move: true,
             blend_ms: DEFAULT_BLEND_MS,
@@ -1407,8 +1427,17 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
     } else if cfg.get_bool("default_voice_enabled") == Some(false) {
         st.vm_engine = VamMoanEngineMode::Off;
     }
+    if let Some(b) = cfg.get_bool("default_scene_driven_vammoan") {
+        st.scene_driven_vammoan = b;
+    }
     if let Some(b) = cfg.get_bool("default_visf_vammoan") {
         st.visf_vammoan = b;
+    }
+    if let Some(b) = cfg.get_bool("default_lipsync") {
+        st.lipsync_enabled = b;
+    }
+    if let Some(b) = cfg.get_bool("default_audio_hud") {
+        st.audio_hud_enabled = b;
     }
     // Legacy `default_voice_volume` seeds both packs before per-pack overrides apply.
     if let Some(vv) = cfg.get_i64("default_voice_volume") {
@@ -1529,8 +1558,17 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
     if let Some(eng) = store.get(K_VM_ENGINE) {
         st.vm_engine = VamMoanEngineMode::parse(&eng);
     }
+    if let Some(b) = store.get_bool(K_SCENE_DRIVEN_VAMMOAN) {
+        st.scene_driven_vammoan = b;
+    }
     if let Some(b) = store.get_bool(K_VISF_VAMMOAN) {
         st.visf_vammoan = b;
+    }
+    if let Some(b) = store.get_bool(K_LIPSYNC) {
+        st.lipsync_enabled = b;
+    }
+    if let Some(b) = store.get_bool(K_AUDIO_HUD) {
+        st.audio_hud_enabled = b;
     }
     for (pi, pref) in [(0usize, "vm1"), (1usize, "vm2")] {
         let p = &mut st.vm_packs[pi];
@@ -1582,8 +1620,113 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
     rage_anim::set_hand_margin_mm(st.hand_margin_mm());
     vam_audio::set_music_enabled(st.music_enabled);
     vam_audio::set_music_volume_pct(st.music_vol_pct());
+    vam_audio::set_scene_driven_vammoan(st.scene_driven_vammoan);
     vam_audio::set_visf_vammoan_enabled(st.visf_vammoan);
+    vam_audio::set_lipsync_enabled(st.lipsync_enabled);
     vam_audio::apply_vammoan_config(st.vm_engine, &st.vm_packs[0], &st.vm_packs[1], &st.roots);
+}
+
+/// Formats the compact 3-line Live Arousal & Audio HUD string from an [`AudioHudSnapshot`].
+pub fn format_audio_hud(snap: &vam_audio::AudioHudSnapshot) -> String {
+    let ch_v = if snap.vocal_busy { "VOC" } else { "voc" };
+    let ch_s = if snap.squish_busy { "SLP" } else { "slp" };
+    let ch_o = if snap.oral_busy { "ORL" } else { "orl" };
+    let clx = if snap.climax { " CLIMAX!" } else { "" };
+    let line1 = format!(
+        "VAMMoan [{} {}] | {}",
+        snap.engine, snap.persona, snap.driver
+    );
+    let line2 = if !snap.stage.is_empty() {
+        format!(
+            "{} ({}) | Arousal {}% T{} | Thr {}% Dep {}%{clx}",
+            snap.activity,
+            snap.stage,
+            snap.arousal_pct,
+            snap.intensity_tier,
+            snap.thrust_pct,
+            snap.depth_pct
+        )
+    } else if !snap.last_trigger.is_empty() {
+        format!(
+            "{} | Arousal {}% T{} | Trig: {}{clx}",
+            snap.activity, snap.arousal_pct, snap.intensity_tier, snap.last_trigger
+        )
+    } else {
+        format!(
+            "{} | Arousal {}% T{}{clx}",
+            snap.activity, snap.arousal_pct, snap.intensity_tier
+        )
+    };
+    let voc_tag = if snap.last_vocal.is_empty() {
+        "-"
+    } else {
+        snap.last_vocal.as_str()
+    };
+    let line3 = format!(
+        "Mix: [{ch_v}:{voc_tag}] [{ch_s}] [{ch_o}] | LipSync {}%",
+        snap.lipsync_pct
+    );
+    format!("{line1}\n{line2}\n{line3}")
+}
+
+#[cfg(not(test))]
+fn update_live_audio_hud(g: &Game<'_>, st: &mut ModState, now_ms: u64) {
+    if !st.audio_hud_enabled {
+        if st.hud_visible_now {
+            let _ = g.clear_help_text();
+            st.hud_visible_now = false;
+        }
+        return;
+    }
+    let snap = vam_audio::live_hud_snapshot();
+    if !snap.active {
+        if st.hud_visible_now {
+            let _ = g.clear_help_text();
+            st.hud_visible_now = false;
+        }
+        return;
+    }
+    if !st.hud_visible_now || now_ms.saturating_sub(st.last_hud_ms) >= 240 {
+        st.last_hud_ms = now_ms;
+        let text = format_audio_hud(&snap);
+        let _ = g.help_text(&text, 480);
+        st.hud_visible_now = true;
+    }
+}
+
+#[cfg(not(test))]
+fn find_visf_lipsync_skel(g: &Game<'_>) -> usize {
+    // Prefer female player ped (Lucia), otherwise nearest living female companion ped within 12m!
+    if let Ok(me) = g.player() {
+        if me.is_alive() {
+            let is_f = me
+                .model()
+                .map(|m| is_female_model_hash(m.hash()))
+                .unwrap_or(false);
+            if is_f {
+                if let Some(sk) = rage_anim::ped_skel_ptr(&me) {
+                    return sk;
+                }
+            }
+        }
+    }
+    if let Ok(peds) = g.nearby_peds(12.0) {
+        for ped in &peds {
+            if !ped.is_alive() {
+                continue;
+            }
+            let is_f = ped
+                .model()
+                .map(|m| is_female_model_hash(m.hash()))
+                .unwrap_or(false);
+            if is_f {
+                if let Some(sk) = rage_anim::ped_skel_ptr(ped) {
+                    return sk;
+                }
+            }
+        }
+    }
+    0
 }
 
 #[cfg(not(test))]
@@ -1757,7 +1900,12 @@ fn stop_playback_now(g: &Game<'_>, st: &mut ModState) {
     vam_audio::stop_all();
     rage_anim::set_paused(false, monotonic_now_us(g));
     rage_anim::set_oral_face_suppression(false);
+    rage_anim::set_visf_lipsync_target(0, false);
     rage_anim::clear_pose();
+    if st.hud_visible_now {
+        let _ = g.clear_help_text();
+        st.hud_visible_now = false;
+    }
     st.playback = None;
     emit_vam_scene_inactive(g, st, false);
 }
@@ -2160,6 +2308,7 @@ fn start_clip_playback(
             );
         }
         vam_audio::set_paused(false);
+        rage_anim::set_visf_lipsync_target(0, false);
         vam_audio::start_clip_audio(
             &source_path,
             &roots_clone,
@@ -2711,6 +2860,10 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                 .map(|p| (p.bus_contact_mode, p.bus_oral_role))
                 .unwrap_or((0, 0));
             vam_audio::tick_sync(clip_time, now_ms, paired_active, cm, or);
+            update_live_audio_hud(g, &mut st, now_ms);
+        } else if st.hud_visible_now {
+            let _ = g.clear_help_text();
+            st.hud_visible_now = false;
         }
 
         // End-of-clip: either auto-advance seamlessly to the next clip in this `.var` archive
@@ -2854,8 +3007,14 @@ impl VamAnimMenu {
             Row::action("VAMMoan Engine")
                 .detail(st.vm_engine.label())
                 .description("Choose active voice engine: Auto (Prefer V2), VAMMoan 1, VAMMoan 2, or Off. Keeps V1 and V2 voices completely separate!"),
+            Row::toggle("Scene-Driven VAMMoan (.var)", st.scene_driven_vammoan)
+                .description("ON = VaM scenes automatically use the author's exact V1/V2 engine, voice persona, pitch, volume & Timeline triggers from the .var! OFF = force your manual settings."),
             Row::toggle("VAMMoan for VISF / Intimacy", st.visf_vammoan)
-                .description("Drives VAMMoan voices & squishes from Spicy Manager's live VISF/BBC/Hot-CofVIe arousal, thrust, depth & oral signals when no VaM animation is playing."),
+                .description("Drives 3-channel unison VAMMoan (vocals + slaps/squishes + oral/cunnilingus SFX) from Spicy Manager's live VISF/Hot-CofVIe arousal, thrust & depth signals."),
+            Row::toggle("VAMMoan Lip-Sync", st.lipsync_enabled)
+                .description("Real-time PCM vocal lip-sync driving GTA VI's native FaceEngine jaw & lips on both VaM and VISF scenes (automatically yields during oral wraparound!)."),
+            Row::toggle("Live Arousal & Audio HUD", st.audio_hud_enabled)
+                .description("Shows live VAMMoan engine/persona, activity/stage, arousal %, tier, thrust/depth, active [VOC/SLP/ORL] channels, lip-sync % & last .var trigger. Also bindable as toggle_hud."),
             Row::submenu("VAMMoan 1 Settings")
                 .detail(Self::format_pack_summary(0, &st.vm_packs[0]))
                 .description("Configure VAMMoan 1 (hazmhox.vammoan.*.var & loose voices): isolated Voice Persona picker, Volume, Pitch, Breathing, Blowjob, Intensity Min/Max, Cadence, Orgasm & Squish SFX."),
@@ -3289,12 +3448,40 @@ impl MenuHandler for VamAnimMenu {
                                 .set(K_MUSIC_ENABLED, if on { "true" } else { "false" });
                             vam_audio::set_music_enabled(on);
                         }
+                        ROW_SCENE_DRIVEN_VAMMOAN => {
+                            st.scene_driven_vammoan = on;
+                            let _ = g.store().set(
+                                K_SCENE_DRIVEN_VAMMOAN,
+                                if on { "true" } else { "false" },
+                            );
+                            vam_audio::set_scene_driven_vammoan(on);
+                        }
                         ROW_VISF_VAMMOAN => {
                             st.visf_vammoan = on;
                             let _ = g
                                 .store()
                                 .set(K_VISF_VAMMOAN, if on { "true" } else { "false" });
                             vam_audio::set_visf_vammoan_enabled(on);
+                        }
+                        ROW_LIPSYNC => {
+                            st.lipsync_enabled = on;
+                            let _ = g
+                                .store()
+                                .set(K_LIPSYNC, if on { "true" } else { "false" });
+                            vam_audio::set_lipsync_enabled(on);
+                            if !on {
+                                rage_anim::set_visf_lipsync_target(0, false);
+                            }
+                        }
+                        ROW_AUDIO_HUD => {
+                            st.audio_hud_enabled = on;
+                            let _ = g
+                                .store()
+                                .set(K_AUDIO_HUD, if on { "true" } else { "false" });
+                            if !on && st.hud_visible_now {
+                                let _ = g.clear_help_text();
+                                st.hud_visible_now = false;
+                            }
                         }
                         ROW_CANCEL_MOVE => {
                             st.cancel_on_move = on;
@@ -3640,6 +3827,30 @@ fn register(m: &mut Mod) {
         });
     }
 
+    // Optional unbound hotkey action to toggle the Live Arousal & Audio HUD overlay on the fly!
+    {
+        let st = Rc::clone(&state);
+        m.action("toggle_hud", Key::None, move |g| {
+            let new_on = {
+                let mut s = st.borrow_mut();
+                s.audio_hud_enabled = !s.audio_hud_enabled;
+                let on = s.audio_hud_enabled;
+                let _ = g.store().set(K_AUDIO_HUD, if on { "true" } else { "false" });
+                if !on && s.hud_visible_now {
+                    let _ = g.clear_help_text();
+                    s.hud_visible_now = false;
+                }
+                on
+            };
+            let _ = g.notify(if new_on {
+                "Live Arousal & Audio HUD: ON"
+            } else {
+                "Live Arousal & Audio HUD: OFF"
+            });
+            Ok(())
+        });
+    }
+
     // Initialize defaults and scan `mods\vam_anims\` (zero game hooks installed until first Play!).
     {
         let st = Rc::clone(&state);
@@ -3692,7 +3903,8 @@ fn register(m: &mut Mod) {
     }
 
     // Subscribe to Spicy Manager's live VISF / BBC / Hot-CofVIe audio telemetry (`spicy:audio_state`)
-    // to drive VAMMoan voices & squishes when no VaM animation is active (with 2.5 s stale auto-stop!).
+    // to drive 3-channel unison VAMMoan + optional facial-only Lip-Sync & Live Arousal HUD when
+    // no VaM animation is active (with 2.5 s stale auto-stop!).
     {
         let st = Rc::clone(&state);
         m.on("spicy:audio_state", move |g, ev| {
@@ -3703,11 +3915,28 @@ fn register(m: &mut Mod) {
                 return Ok(());
             };
             let now_ms = g.now_ms();
-            let need_task = if let Ok(s) = st.try_borrow() {
-                vam_audio::on_spicy_audio_state(parsed, &s.roots, now_ms, s.playback.is_some())
+            let suppress_oral = parsed.oral_role == 1
+                || parsed.oral_role == 3
+                || (parsed.oral && parsed.oral_role != 2);
+            let (need_task, want_lipsync) = if let Ok(s) = st.try_borrow() {
+                let active = vam_audio::on_spicy_audio_state(
+                    parsed,
+                    &s.roots,
+                    now_ms,
+                    s.playback.is_some(),
+                );
+                (active, active && s.lipsync_enabled && s.playback.is_none())
             } else {
-                false
+                (false, false)
             };
+            if want_lipsync {
+                let sk = find_visf_lipsync_skel(g);
+                if sk != 0 && rage_anim::ensure_expr_hook_installed() {
+                    rage_anim::set_visf_lipsync_target(sk, suppress_oral);
+                }
+            } else {
+                rage_anim::set_visf_lipsync_target(0, false);
+            }
             if need_task {
                 let spawn_now = st
                     .try_borrow()
@@ -3716,16 +3945,27 @@ fn register(m: &mut Mod) {
                 if spawn_now {
                     let st_tick = Rc::clone(&st);
                     let id = g.every(200, move |g| {
+                        let now = g.now_ms();
                         let vam_playing = st_tick
                             .try_borrow()
                             .map(|s| s.playback.is_some())
                             .unwrap_or(false);
-                        let keep = vam_audio::tick_spicy_audio(g.now_ms(), vam_playing);
+                        let keep = vam_audio::tick_spicy_audio(now, vam_playing);
                         if !keep {
+                            rage_anim::set_visf_lipsync_target(0, false);
                             if let Ok(mut s) = st_tick.try_borrow_mut() {
+                                if s.hud_visible_now && s.playback.is_none() {
+                                    let _ = g.clear_help_text();
+                                    s.hud_visible_now = false;
+                                }
                                 s.spicy_audio_task = None;
                             }
                             return Ok(Flow::Stop);
+                        }
+                        if let Ok(mut s) = st_tick.try_borrow_mut() {
+                            if !vam_playing {
+                                update_live_audio_hud(g, &mut s, now);
+                            }
                         }
                         Ok(Flow::Continue)
                     });
@@ -3749,6 +3989,11 @@ fn register(m: &mut Mod) {
             if let Some(id) = s.spicy_audio_task.take() {
                 let _ = g.cancel(id);
             }
+            if s.hud_visible_now {
+                let _ = g.clear_help_text();
+                s.hud_visible_now = false;
+            }
+            rage_anim::set_visf_lipsync_target(0, false);
             stop_playback_now(g, &mut s);
             vam_audio::shutdown();
             emit_vam_scene_inactive(g, &mut s, true);

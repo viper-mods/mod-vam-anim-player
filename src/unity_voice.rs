@@ -401,13 +401,30 @@ fn contains_ascii_word(haystack_lo: &str, word: &str) -> bool {
     false
 }
 
-/// Returns `true` when a clip stem or path denotes non-vocal SFX (pussy slap `psl*`, squish
-/// `sq*`/`sqp*`, slap/spank/fap/wet/impact).
+/// Returns `true` when a clip stem or path denotes non-vocal slap/spank/squish SFX
+/// (`psl*`, `spk*`, `sq*`/`sqp*`, slap/spank/fap/wet/impact — carefully excluding shared
+/// blowjob/kissing clips inside `assets/vammoan2/_sfx/` like `f_bj_0_36.ogg` or `f-k0-05.ogg`!).
 pub fn is_sfx_clip_path(path_or_name: &str) -> bool {
     let l = path_or_name.replace('\\', "/").to_ascii_lowercase();
     let stem = stem_lower(&l);
     let sb = stem.as_bytes();
+    // Shared oral / kissing clips inside `/_sfx/` are NOT slap/squish!
+    let is_oral_or_kiss_stem = stem.starts_with("f_bj")
+        || stem.starts_with("f-bj")
+        || stem.starts_with("m_bj")
+        || stem.starts_with("m-bj")
+        || stem.starts_with("bj")
+        || stem.starts_with("f_k")
+        || stem.starts_with("f-k")
+        || stem.starts_with("m_k")
+        || stem.starts_with("m-k")
+        || l.contains("blowjob")
+        || l.contains("kiss");
+    if is_oral_or_kiss_stem {
+        return false;
+    }
     let stem_is_sfx = stem.starts_with("psl")
+        || stem.starts_with("spk")
         || stem.starts_with("asl")
         || stem.starts_with("bsl")
         || stem.starts_with("slp")
@@ -429,6 +446,7 @@ pub fn is_sfx_clip_path(path_or_name: &str) -> bool {
         || l.contains("plap")
         || l.contains("fap")
         || l.contains("/sfx/")
+        || l.contains("/_sfx/")
         || l.contains("/fx/")
         || l.contains("soundfx")
 }
@@ -472,10 +490,12 @@ pub fn classify_persona_kind(persona_name: &str, full_path: &str) -> PersonaKind
         return PersonaKind::SharedSfx;
     }
 
-    // Robot / Synthetic / Non-human FX voices MUST never be picked as default Female!
+    // Robot / Synthetic / Fantasy FX voices MUST never be picked as default natural Female!
     for kw in [
         "robot",
         "robo",
+        "android",
+        "ghost",
         "synth",
         "cyber",
         "droid",
@@ -490,6 +510,7 @@ pub fn classify_persona_kind(persona_name: &str, full_path: &str) -> PersonaKind
         "beast",
         "zombie",
         "orc",
+        "goblin",
         "tentacle",
         "tts",
     ] {
@@ -505,9 +526,11 @@ pub fn classify_persona_kind(persona_name: &str, full_path: &str) -> PersonaKind
         return PersonaKind::Robot;
     }
 
-    // Male voices: filename prefixes `m-bj*`, `m-m*`, `male_*`, or word-bounded male indicators
-    // (carefully never matching `"female"`!).
+    // Male voices: filename prefixes `m-bj*`, `m_bj*`, `m-k*`, `male_*`, word-bounded male
+    // indicators, and known VAMMoan male voice personas (e.g. `Seth` in `hazmhox.vammoan.25.var`)!
     if stem.starts_with("m-")
+        || stem.starts_with("m_bj")
+        || stem.starts_with("m_k")
         || stem.starts_with("male_")
         || stem.starts_with("male-")
         || p_lo.starts_with("m ")
@@ -515,10 +538,13 @@ pub fn classify_persona_kind(persona_name: &str, full_path: &str) -> PersonaKind
     {
         return PersonaKind::Male;
     }
-    for kw in ["male", "man", "men", "guy", "dude", "boy", "masc", "baritone", "bass"] {
+    for kw in [
+        "male", "man", "men", "guy", "dude", "boy", "masc", "baritone", "bass",
+        "seth", "adam", "brad", "chris", "david", "eric", "jack", "jake", "james",
+        "jason", "john", "josh", "kevin", "luke", "mark", "matt", "mike", "nick",
+        "paul", "ryan", "tom", "tyler",
+    ] {
         if contains_ascii_word(&p_lo, kw) || contains_ascii_word(&path_lo, kw) {
-            // Double-check `female` isn't what matched (word-bounded already prevents `female`
-            // matching `male`, and checking explicitly makes intent crystal clear).
             return PersonaKind::Male;
         }
     }
@@ -630,6 +656,21 @@ fn is_non_persona_segment(seg_lo: &str) -> bool {
             | "vocal"
             | "mouth"
             | "nose"
+            | "_sfx"
+            | "all"
+            | "spanks"
+            | "oneliner"
+            | "oneliners"
+            | "reaction"
+            | "reactions"
+            | "moaning"
+            | "orgasms_perpetual"
+            | "moaning_breathing_nose"
+            | "moaning_breathing_mouth"
+            | "breathing_idle_nose"
+            | "breathing_idle_mouth"
+            | "post_orgasm"
+            | "postorgasm"
     )
 }
 
@@ -641,13 +682,27 @@ pub fn extract_persona_from_path_or_name(
     is_shared_bundle: bool,
 ) -> (String, PersonaKind) {
     let norm = full_path.replace('\\', "/");
+    let norm_lo = norm.to_ascii_lowercase();
     let stem = stem_lower(&norm);
 
     if is_sfx_clip_path(&norm) {
         return (String::from("Shared SFX"), PersonaKind::SharedSfx);
     }
 
-    // 1. Explicit `voice.jsondb` persona hint takes priority for non-shared vocal clips!
+    // 1. VAMMoan 2 `/_sfx/` shared subtree (e.g. `assets/vammoan2/_sfx/.../f_bj_0_36.ogg`):
+    //    keep shared female/male oral & kissing clips tagged as Shared Female/Male!
+    let in_shared_tree = is_shared_bundle || norm_lo.contains("/_sfx/") || norm_lo.contains("/shared/");
+    if in_shared_tree {
+        if stem.starts_with("m-") || stem.starts_with("m_") || stem.starts_with("male_") || stem.starts_with("male-") {
+            return (String::from("Shared Male"), PersonaKind::Male);
+        }
+        if stem.starts_with("f-") || stem.starts_with("f_") || stem.starts_with("female_") || stem.starts_with("female-") {
+            return (String::from("Shared Female"), PersonaKind::Female);
+        }
+        return (String::from("Shared SFX"), PersonaKind::SharedSfx);
+    }
+
+    // 2. Explicit `voice.jsondb` persona hint takes priority for non-shared vocal clips!
     if let Some(hp) = hint_persona {
         let hp_t = hp.trim();
         if !hp_t.is_empty() && !is_non_persona_segment(&hp_t.to_ascii_lowercase()) {
@@ -657,21 +712,11 @@ pub fn extract_persona_from_path_or_name(
         }
     }
 
-    // 2. Shared SFX bundle (e.g. `voices-shared.voicebundle`): keep `m-*` male and `f-*` female
-    //    shared blowjob/kiss clips properly tagged, everything else -> `SharedSfx`.
-    if is_shared_bundle {
-        if stem.starts_with("m-") || stem.starts_with("male_") || stem.starts_with("male-") {
-            return (String::from("Shared Male"), PersonaKind::Male);
-        }
-        if stem.starts_with("f-") || stem.starts_with("female_") || stem.starts_with("female-") {
-            return (String::from("Shared Female"), PersonaKind::Female);
-        }
-        return (String::from("Shared SFX"), PersonaKind::SharedSfx);
-    }
-
-    // 3. Parse Unity `m_Container` directory hierarchy (e.g. `assets/vammoan/voices/skye/orgasm/01.ogg`
-    //    or `assets/vamm2/female/emma/m2-18.ogg`), preferring a specific named persona over a bare
-    //    gender folder `"female"` / `"male"`.
+    // 3. Parse Unity `m_Container` directory hierarchy:
+    //    - VAMMoan 1: `assets/vammoan/<persona>/<clip>.ogg`
+    //    - VAMMoan 2: `assets/vammoan2/<persona>/<category>/<tier>/<clip>.ogg`
+    //    Take the FIRST non-structural/non-category directory segment so `<category>` subfolders
+    //    like `oneliners` / `moaning_breathing_nose` NEVER overwrite `<persona>` (`amy`, `rebecca`)!
     let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
     let dir_segs = if segs.len() >= 2 { &segs[..segs.len() - 1] } else { &[] };
     let mut gender_seg: Option<&str> = None;
@@ -689,9 +734,12 @@ pub fn extract_persona_from_path_or_name(
             continue;
         }
         if matches!(slo.as_str(), "female" | "male" | "woman" | "man" | "girl" | "guy") {
-            gender_seg = Some(seg);
-        } else {
+            if gender_seg.is_none() {
+                gender_seg = Some(seg);
+            }
+        } else if specific_seg.is_none() {
             specific_seg = Some(seg);
+            break;
         }
     }
     if let Some(sp) = specific_seg {
@@ -2322,6 +2370,39 @@ mod tests {
         assert_eq!(
             extract_persona_from_path_or_name("sqp0-18.ogg", None, false),
             (String::from("Shared SFX"), PersonaKind::SharedSfx)
+        );
+        // Real VAMMoan 1 & VAMMoan 2 `m_Container` paths observed live in `beta.6`:
+        assert_eq!(
+            extract_persona_from_path_or_name("assets/vammoan/seth/m0-01.ogg", None, false),
+            (String::from("Seth"), PersonaKind::Male)
+        );
+        assert_eq!(
+            extract_persona_from_path_or_name("assets/vammoan/claire/m2-18.ogg", None, false),
+            (String::from("Claire"), PersonaKind::Female)
+        );
+        assert_eq!(
+            extract_persona_from_path_or_name("assets/vammoan2/amy/oneliners/ol_4_5_01.ogg", None, false),
+            (String::from("Amy"), PersonaKind::Female)
+        );
+        assert_eq!(
+            extract_persona_from_path_or_name("assets/vammoan2/amy/moaning_breathing_nose/mbn_0_10.ogg", None, false),
+            (String::from("Amy"), PersonaKind::Female)
+        );
+        assert_eq!(
+            extract_persona_from_path_or_name("assets/vammoan2/amy_ghost/orgasms/o_1_03.ogg", None, false),
+            (String::from("Amy Ghost"), PersonaKind::Robot)
+        );
+        assert_eq!(
+            extract_persona_from_path_or_name("assets/vammoan2/rebecca_android/moaning/m_3_07.ogg", None, false),
+            (String::from("Rebecca Android"), PersonaKind::Robot)
+        );
+        assert_eq!(
+            extract_persona_from_path_or_name("assets/vammoan2/_sfx/all/spank/0/spk_0_01.ogg", None, false),
+            (String::from("Shared SFX"), PersonaKind::SharedSfx)
+        );
+        assert_eq!(
+            extract_persona_from_path_or_name("assets/vammoan2/_sfx/all/bj/f_bj_0_36.ogg", None, false),
+            (String::from("Shared Female"), PersonaKind::Female)
         );
     }
 

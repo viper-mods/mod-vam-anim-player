@@ -1023,6 +1023,18 @@ static GROOM_SIM_RESTORE: SyncCell<ChainRestore> = SyncCell(UnsafeCell::new(Chai
 static PLAYING_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FACIAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static GROOM_RESET_PENDING: AtomicBool = AtomicBool::new(false);
+/// Optional facial-only VISF/Hot-CofVIe VAMMoan lip-sync target (`crSkeleton*`, `0` = off).
+/// Never touches a single body bone — strictly writes facial `FacialTranslation` DOFs on the
+/// matched skeleton when `!PLAYING_ACTIVE` and `!VISF_LIPSYNC_SUPPRESS_ORAL`!
+static VISF_LIPSYNC_SKEL: AtomicUsize = AtomicUsize::new(0);
+static VISF_LIPSYNC_SUPPRESS_ORAL: AtomicBool = AtomicBool::new(false);
+
+/// Arms or clears VISF/Hot-CofVIe facial-only lip-sync (`skel_ptr = 0` disables immediately!).
+#[allow(dead_code)]
+pub fn set_visf_lipsync_target(skel_ptr: usize, suppress_oral: bool) {
+    VISF_LIPSYNC_SUPPRESS_ORAL.store(suppress_oral, Ordering::Release);
+    VISF_LIPSYNC_SKEL.store(skel_ptr, Ordering::Release);
+}
 
 static IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
 
@@ -1330,7 +1342,7 @@ pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(Sol
     };
 
     let sampled = slot.clip.sample(clip_time, Some(loop_anim));
-    let solved = if st
+    let mut solved = if st
         .temporal_busy
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_ok()
@@ -1368,6 +1380,21 @@ pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(Sol
             suppress_oral_face,
         )
     };
+
+    // Real-time VAMMoan PCM RMS Lip-Sync on primary vocal actor (`slot_idx == 0`): smoothly opens
+    // jaw & lips in sync with live vocal audio, cleanly yielding jaw/lips during oral wraparound!
+    if slot_idx == 0 {
+        let (ls_env, ls_style) = crate::vam_audio::live_lipsync_state();
+        if ls_env > 0.005 {
+            solved.face_active = crate::ik_solver::merge_lipsync_into_face_writes(
+                &mut solved.face_writes,
+                solved.face_active,
+                ls_env,
+                ls_style,
+                suppress_oral_face,
+            );
+        }
+    }
 
     if solved.has_self_colliders {
         st.store_colliders(solved.self_colliders);
@@ -2500,6 +2527,55 @@ pub(crate) unsafe fn apply_body_and_facial_to_crframe(
     }
 
     (body_mask, body_written, face_written, inter_written)
+}
+
+/// Facial-only `crFrame` writer used for VISF / Hot-CofVIe real-time VAMMoan lip-sync:
+/// NEVER reads or writes a single body bone DOF, strictly touching `FacialTranslation` channels!
+#[allow(dead_code)]
+pub(crate) unsafe fn apply_facial_only_to_crframe(
+    values: *mut f32,
+    vd: &ValidatedDesc,
+    face_writes: &[crate::ik_solver::RageFaceWrite; crate::ik_solver::NUM_RAGE_FACE_OUTPUTS],
+    weight: f32,
+) -> u64 {
+    if values.is_null() || vd.face_dofs == 0 || weight <= 1e-3 {
+        return 0;
+    }
+    let w = weight.clamp(0.0, 1.0);
+    for sw in vd.switch_off {
+        if sw != INVALID_OFF && (sw as usize) < vd.max_float_idx {
+            core::ptr::write_unaligned(values.add(sw as usize), 1.0f32);
+        }
+    }
+    let mut face_written = 0u64;
+    for fi in 0..NUM_RAGE_FACE_OUTPUTS {
+        let off = vd.face_off[fi];
+        if off == INVALID_OFF {
+            continue;
+        }
+        let fw = face_writes[fi];
+        if fw.id == 0 {
+            continue;
+        }
+        if vd.face_is_pair[fi] && fw.is_pair {
+            if (off as usize) + 2 <= vd.max_float_idx {
+                let p = values.add(off as usize);
+                let cx = core::ptr::read_unaligned(p);
+                let cy = core::ptr::read_unaligned(p.add(1));
+                core::ptr::write_unaligned(p, blend_frame_scalar(cx, fw.x, w));
+                core::ptr::write_unaligned(p.add(1), blend_frame_scalar(cy, fw.y, w));
+                face_written += 1;
+            }
+        } else if !vd.face_is_pair[fi] && !fw.is_pair {
+            if (off as usize) < vd.max_float_idx {
+                let p = values.add(off as usize);
+                let cx = core::ptr::read_unaligned(p);
+                core::ptr::write_unaligned(p, blend_frame_scalar(cx, fw.x, w));
+                face_written += 1;
+            }
+        }
+    }
+    face_written
 }
 
 #[inline]
@@ -3977,7 +4053,88 @@ mod runtime {
         let orig: extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> u64 =
             unsafe { core::mem::transmute(orig_addr) };
 
-        if !PLAYING_ACTIVE.load(Ordering::Relaxed) || !valid_ptr(frame_proxy) {
+        if !PLAYING_ACTIVE.load(Ordering::Relaxed) {
+            // Zero-overhead fast path when idle; optional facial-only VISF VAMMoan lip-sync
+            // ONLY when armed on a matching skeleton AND live vocal RMS > 0 (never touches body DOFs!).
+            let ls_skel = VISF_LIPSYNC_SKEL.load(Ordering::Relaxed);
+            if ls_skel != 0 && valid_ptr(frame_proxy) {
+                let skel = unsafe {
+                    core::ptr::read_unaligned((frame_proxy + PROXY_OFF_SKEL) as *const usize)
+                };
+                if skel == ls_skel {
+                    let (ls_env, ls_style) = crate::vam_audio::live_lipsync_state();
+                    if ls_env > 0.005 {
+                        IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+                        unsafe {
+                            let frame = core::ptr::read_unaligned(
+                                (frame_proxy + PROXY_OFF_FRAME) as *const usize,
+                            );
+                            if valid_ptr(frame) {
+                                let values = core::ptr::read_unaligned(
+                                    (frame + FRAME_OFF_VALUES) as *const usize,
+                                );
+                                let desc = core::ptr::read_unaligned(
+                                    (frame + FRAME_OFF_DESC) as *const usize,
+                                );
+                                if valid_ptr(values) && valid_ptr(desc) {
+                                    let live_entries =
+                                        fast_rd::<usize>(desc + DESC_OFF_ENTRIES).unwrap_or(0);
+                                    let live_count =
+                                        fast_rd::<u32>(desc + DESC_OFF_COUNT).unwrap_or(0);
+                                    if valid_ptr(live_entries)
+                                        && live_count > 0
+                                        && (live_count as usize) <= MAX_DOF_ENTRIES
+                                    {
+                                        let inline_vd;
+                                        let vd_opt: Option<&ValidatedDesc> =
+                                            if let Some(cached) =
+                                                DESC_CACHE.lookup_entries(live_entries, live_count)
+                                            {
+                                                Some(cached)
+                                            } else {
+                                                queue_pending_entries(live_entries, live_count);
+                                                let entries_slice = core::slice::from_raw_parts(
+                                                    live_entries as *const CrFrameDofEntry,
+                                                    live_count as usize,
+                                                );
+                                                inline_vd = build_validated_desc_inline(
+                                                    entries_slice,
+                                                    live_entries,
+                                                    &[],
+                                                );
+                                                inline_vd.as_ref()
+                                            };
+                                        if let Some(vd) = vd_opt {
+                                            if vd.face_dofs > 0 {
+                                                let suppress_oral = VISF_LIPSYNC_SUPPRESS_ORAL
+                                                    .load(Ordering::Relaxed);
+                                                let fw = crate::ik_solver::build_lipsync_face_writes(
+                                                    ls_env,
+                                                    ls_style,
+                                                    suppress_oral,
+                                                );
+                                                let written = apply_facial_only_to_crframe(
+                                                    values as *mut f32,
+                                                    vd,
+                                                    &fw,
+                                                    1.0,
+                                                );
+                                                if written > 0 {
+                                                    DOFS_WRITTEN.fetch_add(written, Ordering::Relaxed);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            }
+            return orig(a1, frame_proxy, a3, a4, a5, a6, a7, a8);
+        }
+        if !valid_ptr(frame_proxy) {
             return orig(a1, frame_proxy, a3, a4, a5, a6, a7, a8);
         }
         let skel = unsafe { core::ptr::read_unaligned((frame_proxy + PROXY_OFF_SKEL) as *const usize) };
@@ -4460,6 +4617,43 @@ mod runtime {
         HAIR_HOOKED.store(groom_ok == 2, Ordering::Release);
 
         // 4. Facial-only FaceEngine driver: crExpressions::ProcessAll (0x0011_B580)
+        if !FACE_HOOKED.load(Ordering::Acquire) {
+            match unsafe {
+                detour_or_chain_rva(
+                    RVA_CR_EXPR_PROCESS_ALL,
+                    &PROLOGUE_CR_EXPR_PROCESS_ALL,
+                    &TAIL_CR_EXPR_PROCESS_ALL,
+                    expr_process_all_detour as *const c_void as usize,
+                    &EXPR_ORIG,
+                    &EXPR_RESTORE,
+                )
+            } {
+                Ok(mode) => {
+                    FACE_HOOKED.store(true, Ordering::Release);
+                    if mode != "fresh" {
+                        any_chained = true;
+                    }
+                    viper::log!(
+                        "vam-anim: crExpressions::ProcessAll @ {RVA_CR_EXPR_PROCESS_ALL:#x} hooked pre-expr body+face ({mode}, orig={:#x})",
+                        EXPR_ORIG.load(Ordering::Acquire)
+                    );
+                }
+                Err(e) => {
+                    viper::log!("vam-anim: crExpressions::ProcessAll facial hook skipped: {e}");
+                }
+            }
+        }
+
+        HOOK_STATE_CODE.store(if any_chained { 2 } else { 1 }, Ordering::Release);
+        hook_state()
+    }
+
+    /// Lazily installs ONLY the facial `crExpressions::ProcessAll` detour (leaving all body/hair
+    /// hooks untouched!) so VISF/Hot-CofVIe real-time VAMMoan lip-sync works out of the box.
+    pub fn ensure_expr_hook_installed() -> bool {
+        if FACE_HOOKED.load(Ordering::Acquire) {
+            return true;
+        }
         match unsafe {
             detour_or_chain_rva(
                 RVA_CR_EXPR_PROCESS_ALL,
@@ -4472,26 +4666,23 @@ mod runtime {
         } {
             Ok(mode) => {
                 FACE_HOOKED.store(true, Ordering::Release);
-                if mode != "fresh" {
-                    any_chained = true;
-                }
                 viper::log!(
-                    "vam-anim: crExpressions::ProcessAll @ {RVA_CR_EXPR_PROCESS_ALL:#x} hooked pre-expr body+face ({mode}, orig={:#x})",
+                    "vam-anim: crExpressions::ProcessAll @ {RVA_CR_EXPR_PROCESS_ALL:#x} hooked facial-only ({mode}, orig={:#x})",
                     EXPR_ORIG.load(Ordering::Acquire)
                 );
+                true
             }
             Err(e) => {
-                viper::log!("vam-anim: crExpressions::ProcessAll facial hook skipped: {e}");
+                viper::log!("vam-anim: crExpressions::ProcessAll facial-only hook skipped: {e}");
+                false
             }
         }
-
-        HOOK_STATE_CODE.store(if any_chained { 2 } else { 1 }, Ordering::Release);
-        hook_state()
     }
 
     /// Cleanly disables playback, drains in-flight worker threads, and restores any chained
     /// `E9`/`FF 25` pointers where we are still at the head of the chain.
     pub fn uninstall_hooks() {
+        VISF_LIPSYNC_SKEL.store(0, Ordering::Release);
         clear_pose();
         GROOM_RESET_PENDING.store(false, Ordering::Release);
         for _ in 0..100_000 {
@@ -4547,15 +4738,19 @@ mod runtime {
     pub fn install_hooks() -> HookState {
         HookState::NotInstalled
     }
+    pub fn ensure_expr_hook_installed() -> bool {
+        false
+    }
     pub fn uninstall_hooks() {
+        VISF_LIPSYNC_SKEL.store(0, Ordering::Release);
         clear_pose();
     }
 }
 
 #[cfg(not(test))]
 pub use runtime::{
-    attach_live_body_surface, install_hooks, ped_skel_ptr, read_live_skel_fingerprint,
-    try_read_ped_bind_rig, uninstall_hooks, validate_pending_desc,
+    attach_live_body_surface, ensure_expr_hook_installed, install_hooks, ped_skel_ptr,
+    read_live_skel_fingerprint, try_read_ped_bind_rig, uninstall_hooks, validate_pending_desc,
 };
 
 #[cfg(test)]

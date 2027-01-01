@@ -19,7 +19,7 @@ use crate::math3d::{
 
 /// Binary `.vama` magic and format version.
 pub const VAMA_MAGIC: [u8; 4] = *b"VAMA";
-pub const VAMA_VERSION: u32 = 6;
+pub const VAMA_VERSION: u32 = 7;
 
 /// Default uniform bake sample rate (Hz) for `.vama` clips.
 pub const BAKE_FPS: f32 = 30.0;
@@ -170,22 +170,37 @@ pub struct UrlAudioClip {
     pub url: String,
 }
 
-/// Parsed scene-level `VAMMoan` plugin configuration (`plugin#*_VAMMoan*`).
+/// Parsed scene-level `VAMMoan` (V1 or V2) plugin configuration (`plugin#*_VAMMoan*` + `meta.json`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct VamMoanConfig {
     pub present: bool,
+    /// `0` = Auto/Unknown, `1` = VAMMoan 1 (`hazmhox.vammoan.*`), `2` = VAMMoan 2 (`hazmhox.vammoan2*`).
+    pub version: u8,
     pub voice: String,
     pub pitch: f32,
+    pub volume: f32,
     pub squishes_enabled: bool,
+    pub slaps_enabled: bool,
+    pub slap_volume: f32,
+    pub blowjob_enabled: bool,
+    pub breathing_enabled: bool,
+    pub max_intensity: u8,
 }
 
 impl Default for VamMoanConfig {
     fn default() -> Self {
         Self {
             present: false,
+            version: 0,
             voice: String::new(),
             pitch: 1.0,
+            volume: 1.0,
             squishes_enabled: false,
+            slaps_enabled: false,
+            slap_volume: 0.60,
+            blowjob_enabled: true,
+            breathing_enabled: true,
+            max_intensity: 4,
         }
     }
 }
@@ -233,6 +248,7 @@ pub enum MoanState {
     Intensity3 = 7,
     Intensity4 = 8,
     Orgasm = 9,
+    OneLiner = 10,
 }
 
 impl MoanState {
@@ -248,7 +264,24 @@ impl MoanState {
             7 => Some(Self::Intensity3),
             8 => Some(Self::Intensity4),
             9 => Some(Self::Orgasm),
+            10 => Some(Self::OneLiner),
             _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "Disabled",
+            Self::Breathing => "Breathing",
+            Self::Kissing => "Kissing",
+            Self::Blowjob => "Blowjob",
+            Self::Intensity0 => "Intensity 0",
+            Self::Intensity1 => "Intensity 1",
+            Self::Intensity2 => "Intensity 2",
+            Self::Intensity3 => "Intensity 3",
+            Self::Intensity4 => "Intensity 4",
+            Self::Orgasm => "Orgasm",
+            Self::OneLiner => "One-Liner",
         }
     }
 
@@ -256,6 +289,8 @@ impl MoanState {
         let l = target.trim().to_ascii_lowercase();
         if l.contains("disabled") || l.contains("disable") || l == "off" || l == "stop" {
             Some(Self::Disabled)
+        } else if l.contains("oneliner") || l.contains("one-liner") || l.contains("one liner") {
+            Some(Self::OneLiner)
         } else if l.contains("orgasm") || l.contains("climax") {
             Some(Self::Orgasm)
         } else if l.contains("blowjob") || l.contains("oral") || l.contains("bj") {
@@ -710,7 +745,7 @@ impl VamaArchive {
             write_clip_v3(&mut buf, c, true);
         }
 
-        // VAMA v6 trailer: scene URLAudioClipManager + VAMMoan defaults
+        // VAMA v7 trailer: scene URLAudioClipManager + full author-intended VAMMoan config
         let u_len = self.url_audio_clips.len().min(256) as u16;
         buf.extend_from_slice(&u_len.to_le_bytes());
         for uc in self.url_audio_clips.iter().take(u_len as usize) {
@@ -718,9 +753,16 @@ impl VamaArchive {
             push_str(&mut buf, &uc.url);
         }
         buf.push(if self.vammoan.present { 1 } else { 0 });
+        buf.push(self.vammoan.version);
         push_str(&mut buf, &self.vammoan.voice);
         buf.extend_from_slice(&self.vammoan.pitch.to_le_bytes());
+        buf.extend_from_slice(&self.vammoan.volume.to_le_bytes());
         buf.push(if self.vammoan.squishes_enabled { 1 } else { 0 });
+        buf.push(if self.vammoan.slaps_enabled { 1 } else { 0 });
+        buf.extend_from_slice(&self.vammoan.slap_volume.to_le_bytes());
+        buf.push(if self.vammoan.blowjob_enabled { 1 } else { 0 });
+        buf.push(if self.vammoan.breathing_enabled { 1 } else { 0 });
+        buf.push(self.vammoan.max_intensity);
         buf
     }
 
@@ -758,14 +800,28 @@ impl VamaArchive {
             url_audio_clips.push(UrlAudioClip { display_name, url });
         }
         let vm_present = r.u8().ok_or_else(|| String::from("truncated vammoan present"))? != 0;
+        let vm_version = r.u8().ok_or_else(|| String::from("truncated vammoan version"))?.min(2);
         let vm_voice = r.string().ok_or_else(|| String::from("truncated vammoan voice"))?;
         let vm_pitch = r.f32().ok_or_else(|| String::from("truncated vammoan pitch"))?;
+        let vm_vol = r.f32().ok_or_else(|| String::from("truncated vammoan volume"))?;
         let vm_squishes = r.u8().ok_or_else(|| String::from("truncated vammoan squishes"))? != 0;
+        let vm_slaps = r.u8().ok_or_else(|| String::from("truncated vammoan slaps"))? != 0;
+        let vm_slap_vol = r.f32().ok_or_else(|| String::from("truncated vammoan slap_vol"))?;
+        let vm_bj = r.u8().ok_or_else(|| String::from("truncated vammoan bj"))? != 0;
+        let vm_br = r.u8().ok_or_else(|| String::from("truncated vammoan br"))? != 0;
+        let vm_max_int = r.u8().ok_or_else(|| String::from("truncated vammoan max_int"))?.min(4);
         let vammoan = VamMoanConfig {
             present: vm_present,
+            version: vm_version,
             voice: vm_voice,
             pitch: if vm_pitch.is_finite() && vm_pitch > 0.2 { vm_pitch } else { 1.0 },
+            volume: if vm_vol.is_finite() { vm_vol.clamp(0.0, 1.5) } else { 1.0 },
             squishes_enabled: vm_squishes,
+            slaps_enabled: vm_slaps,
+            slap_volume: if vm_slap_vol.is_finite() { vm_slap_vol.clamp(0.0, 1.0) } else { 0.60 },
+            blowjob_enabled: vm_bj,
+            breathing_enabled: vm_br,
+            max_intensity: vm_max_int,
         };
         Ok(Self {
             scene_title,
@@ -1703,6 +1759,7 @@ impl<'a> JsonScanner<'a> {
         let mut target_name = String::new();
         let mut audio_clip = String::new();
         let mut bool_val: Option<bool> = None;
+        let mut float_val: Option<f32> = None;
 
         loop {
             match self.peek() {
@@ -1716,6 +1773,7 @@ impl<'a> JsonScanner<'a> {
                         b"receiverTargetName" => target_name = self.read_string().unwrap_or_default(),
                         b"audioClip" => audio_clip = self.read_string().unwrap_or_default(),
                         b"boolValue" => bool_val = self.read_scalar_bool(),
+                        b"floatValue" | b"endValue" => float_val = self.read_scalar_f32(),
                         _ => { let _ = self.skip_value(); }
                     }
                     let _ = self.eat(b',');
@@ -1760,9 +1818,9 @@ impl<'a> JsonScanner<'a> {
             }
         }
 
-        // 2. VAMMoan v1 / v2 voice intensity & squish triggers
-        if r_lo.contains("vammoan") && moan_out.len() < 1024 {
-            if t_lo.contains("squish") {
+        // 2. VAMMoan v1 / v2 voice intensity, orgasm, one-liner & squish/slap triggers
+        if (r_lo.contains("vammoan") || r_lo.contains("vamm2")) && moan_out.len() < 1024 {
+            if t_lo.contains("squish") || t_lo.contains("slap") {
                 if let Some(b) = bool_val {
                     moan_out.push(MoanTriggerEvent {
                         time_sec: start_t.max(0.0),
@@ -1776,6 +1834,41 @@ impl<'a> JsonScanner<'a> {
                     state: Some(st),
                     set_squishes: None,
                 });
+            } else if (t_lo.contains("intensity") || t_lo.contains("arousal")) && float_val.is_some() {
+                let fv = float_val.unwrap();
+                if fv.is_finite() {
+                    let st = if fv <= 0.01 {
+                        MoanState::Breathing
+                    } else if fv <= 1.0 {
+                        // Normalized 0..1 arousal/intensity float (VAMMoan 2)
+                        if fv >= 0.92 {
+                            MoanState::Orgasm
+                        } else if fv >= 0.78 {
+                            MoanState::Intensity4
+                        } else if fv >= 0.58 {
+                            MoanState::Intensity3
+                        } else if fv >= 0.38 {
+                            MoanState::Intensity2
+                        } else if fv >= 0.18 {
+                            MoanState::Intensity1
+                        } else {
+                            MoanState::Intensity0
+                        }
+                    } else {
+                        match (fv + 0.5) as i32 {
+                            0 => MoanState::Intensity0,
+                            1 => MoanState::Intensity1,
+                            2 => MoanState::Intensity2,
+                            3 => MoanState::Intensity3,
+                            _ => MoanState::Intensity4,
+                        }
+                    };
+                    moan_out.push(MoanTriggerEvent {
+                        time_sec: start_t.max(0.0),
+                        state: Some(st),
+                        set_squishes: None,
+                    });
+                }
             }
         }
     }
@@ -1979,9 +2072,15 @@ impl<'a> JsonScanner<'a> {
                             if let Some(id) = self.read_string() {
                                 is_timeline = is_person && id.contains("VamTimeline");
                                 is_url_audio_mgr = id == "URLAudioClipManager";
-                                is_vammoan = id.to_ascii_lowercase().contains("vammoan");
+                                let id_lo = id.to_ascii_lowercase();
+                                is_vammoan = id_lo.contains("vammoan") || id_lo.contains("vamm2");
                                 if is_vammoan {
                                     vammoan.present = true;
+                                    if id_lo.contains("vammoan2") || id_lo.contains("vamm2") {
+                                        vammoan.version = 2;
+                                    } else if vammoan.version == 0 {
+                                        vammoan.version = 1;
+                                    }
                                 }
                                 if is_person {
                                     static_ctrl = VamCtrl::from_name(&id);
@@ -1991,23 +2090,63 @@ impl<'a> JsonScanner<'a> {
                         b"Animation" if is_timeline => self.parse_animation_obj(person_id, out),
                         b"Clips" if is_timeline => self.parse_clips_array(person_id, out),
                         b"clips" if is_url_audio_mgr => self.parse_url_audio_clips_array(url_clips),
-                        b"voice" if is_vammoan => {
+                        b"voice" | b"Voice" | b"voiceName" | b"VoiceName" if is_vammoan => {
                             if let Some(v) = self.read_string() {
                                 if !v.is_empty() {
                                     vammoan.voice = v;
                                 }
                             }
                         }
-                        b"Voice pitch" if is_vammoan => {
+                        b"Voice pitch" | b"voicePitch" | b"pitch" | b"Pitch" if is_vammoan => {
                             if let Some(p) = self.read_scalar_f32() {
                                 if p.is_finite() && p > 0.4 && p < 2.0 {
                                     vammoan.pitch = p;
                                 }
                             }
                         }
-                        b"Enable squishes sounds" if is_vammoan => {
+                        b"Voice volume" | b"voiceVolume" | b"volume" | b"Volume" | b"MasterVolume" if is_vammoan => {
+                            if let Some(v) = self.read_scalar_f32() {
+                                if v.is_finite() && v >= 0.0 {
+                                    vammoan.volume = v.clamp(0.0, 1.5);
+                                }
+                            }
+                        }
+                        b"Enable squishes sounds" | b"enableSquishes" | b"squishes" if is_vammoan => {
                             if let Some(b) = self.read_scalar_bool() {
                                 vammoan.squishes_enabled = b;
+                            }
+                        }
+                        b"Enable pelvic slap" | b"enableSlap" | b"pelvicSlap" if is_vammoan => {
+                            if let Some(b) = self.read_scalar_bool() {
+                                vammoan.slaps_enabled = b;
+                            }
+                        }
+                        b"Slap sound volume" | b"slapVolume" if is_vammoan => {
+                            if let Some(v) = self.read_scalar_f32() {
+                                if v.is_finite() {
+                                    vammoan.slap_volume = v.clamp(0.0, 1.0);
+                                }
+                            }
+                        }
+                        b"Enable blowjob sounds" | b"enableBlowjob" if is_vammoan => {
+                            if let Some(b) = self.read_scalar_bool() {
+                                vammoan.blowjob_enabled = b;
+                            }
+                        }
+                        b"Enable breathing" | b"Enable breathing sounds" | b"enableBreathing" if is_vammoan => {
+                            if let Some(b) = self.read_scalar_bool() {
+                                vammoan.breathing_enabled = b;
+                            }
+                        }
+                        b"Sound max intensity" | b"maxIntensity" if is_vammoan => {
+                            if let Some(v) = self.read_scalar_f32() {
+                                if v.is_finite() && v >= 0.0 {
+                                    vammoan.max_intensity = if v <= 1.0 {
+                                        ((v * 4.0) + 0.5) as u8
+                                    } else {
+                                        ((v + 0.5) as u8).min(4)
+                                    };
+                                }
                             }
                         }
                         b"position" if static_ctrl.is_some() => pos_world = self.read_vec3_obj(),
@@ -2942,11 +3081,20 @@ pub fn parse_vam_var_bytes(
 ) -> Result<VamaArchive, String> {
     let entries = list_zip_entries(var_bytes)?;
     let mut title = fallback_title.to_string();
+    let mut meta_vammoan_ver: u8 = 0;
     for e in &entries {
         if e.name.eq_ignore_ascii_case("meta.json") {
             if let Ok(mb) = extract_zip_entry(var_bytes, e, 2 * 1024 * 1024) {
                 if let Some(t) = parse_meta_title(&mb) {
                     title = t;
+                }
+                if let Ok(txt) = core::str::from_utf8(&mb) {
+                    let lo = txt.to_ascii_lowercase();
+                    if lo.contains("vammoan2") || lo.contains("vamm2") {
+                        meta_vammoan_ver = 2;
+                    } else if lo.contains("vammoan") {
+                        meta_vammoan_ver = 1;
+                    }
                 }
             }
             break;
@@ -2993,6 +3141,9 @@ pub fn parse_vam_var_bytes(
                 vammoan = arch.vammoan;
             }
         }
+    }
+    if meta_vammoan_ver != 0 && vammoan.version == 0 {
+        vammoan.version = meta_vammoan_ver;
     }
     if all_clips.is_empty() {
         return Err(String::from("no AcidBubbles.Timeline clips found inside .var"));

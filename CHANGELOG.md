@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.2.1-beta.7
+
+- **Scene-Driven `.var` VAMMoan (`VAMA v7`)**:
+  - Auto-detects author-intended VAMMoan V1 (`hazmhox.vammoan.*`) vs VAMMoan V2 (`hazmhox.vammoan2*`) from `meta.json` dependencies + scene plugin storables, loads the author's exact voice persona, pitch, volume, slap/squish, blowjob, breathing & max-intensity settings, and executes all Timeline VAMMoan triggers (`Voice disabled/breathing/intensity 0..4/orgasm/perpetual orgasm/kissing/oneliner` + V2 numeric floats) at exact clip timestamps — cleanly restoring your user persona when playback stops! (Toggleable via **`Scene-Driven VAMMoan (.var)`**, default ON.)
+- **VAMMoan 1 & VAMMoan 2 Persona Discovery Fixes**:
+  - Fixed VAMMoan 2 subfolder persona extraction (`assets/vammoan2/<persona>/<category>/<tier>/<clip>.ogg`) so true voice personas (`Amy(F)`, `Rebecca(F)`, `Amy Ghost(FX)`, `Rebecca Android(FX)`, `Rebecca Orc(FX)`) are listed instead of category folders (`Oneliners`, `Moaning`, `Reactions`), and kept `/_sfx/` shared oral/kiss clips cleanly separated from `Squish` slaps (`spk*`).
+  - Fixed VAMMoan 1 male persona classification (`Seth` + common male names) so `Auto` strictly selects a natural Female voice.
+- **7-Slot Polyphonic 3-Channel Unison Audio + Cunnilingus & `spicy:audio_state` v2**:
+  - Upgraded the pure-Rust `winmm.dll` mixer to 7 channels (`CH_VOICE=4`, `CH_SQUISH=5`, `CH_ORAL=6`) so Vocals, Skin Slaps/Squishes, and Wet Oral/Licking/Kissing SFX play **simultaneously in unison** instead of one at a time!
+  - Parses Spicy Manager beta.82's extended `spicy:audio_state` (`oral_role`, `activity`, with stage-name fallback) so **Cunnilingus** (`oral_role=2`) drives concurrent Lucia arousal-ramped pleasure moans/orgasm + wet oral/licking SFX + soft squishes in unison!
+- **Real-Time PCM RMS Lip-Sync (`VAMMoan Lip-Sync`)**:
+  - Computes a smooth vocal-channel RMS envelope inside the audio mixer (`CH_VOICE` only — music never moves lips!) and drives GTA VI's native `FaceEngine` jaw & lip `FacialTranslation` channels during both VaM and VISF scenes, automatically yielding jaw & lips whenever oral wraparound is active.
+- **Toggleable Live Arousal & Audio HUD (`Live Arousal & Audio HUD` / `toggle_hud`)**:
+  - Compact live overlay displaying active V1/V2 engine & persona, driver mode, activity/stage, arousal %, intensity tier, thrust/depth %, active `[VOC/SLP/ORL]` channels, lip-sync %, and last fired `.var` trigger.
+- **Video-Driven VaM Arm & Supine Wrist IK Fixes**:
+  - Added downward-forward outward elbow bowing (preventing elbows from pinching inward across breasts when leaning forward over partner), ribcage medial-jam & shoulder-height chicken-wing elbow guards, and supine ground-resting wrist relaxation (`<= 17°` swing so supine hands lie flat instead of curled 90° upward!).
+
 ## v0.2.1-beta.6
 
 - **Strict VAMMoan 1 & VAMMoan 2 Voice Persona Isolation + Exact Clip Taxonomy**:

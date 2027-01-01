@@ -1177,6 +1177,126 @@ fn build_face_writes(face: &[f32; 16]) -> [RageFaceWrite; NUM_RAGE_FACE_OUTPUTS]
     ]
 }
 
+/// Builds real-time VAMMoan PCM RMS lip-sync `FacialTranslation` channel writes (`env` in `0..=1`,
+/// `style`: `0=moan, 1=breath, 2=orgasm, 3=kiss, 4=oneliner`).
+/// Cleanly skips jaw (`0`) and lip channels (`9..21`) whenever `suppress_oral == true` so Spicy
+/// Manager's wide-open oral wraparound ALWAYS wins!
+pub fn build_lipsync_face_writes(
+    env: f32,
+    style: u8,
+    suppress_oral: bool,
+) -> [RageFaceWrite; NUM_RAGE_FACE_OUTPUTS] {
+    let e = if env.is_finite() { env.clamp(0.0, 1.0) } else { 0.0 };
+    let mut face = [0.0f32; 16];
+    if e > 0.005 {
+        match style {
+            // Breathing: gentle parted lips & soft jaw drop
+            1 => {
+                face[FACE_JAW_OPEN] = (e * 0.36).clamp(0.0, 0.45);
+                face[FACE_FUNNEL] = (e * 0.30).clamp(0.0, 0.40);
+                face[FACE_LIP_UP] = (e * 0.14).clamp(0.0, 0.25);
+                face[FACE_LIP_DOWN] = (e * 0.18).clamp(0.0, 0.30);
+            }
+            // Orgasm: expressive open mouth + eyes slightly squint/shut + brow lift
+            2 => {
+                face[FACE_JAW_OPEN] = (e * 0.84).clamp(0.0, 0.92);
+                face[FACE_FUNNEL] = (e * 0.58).clamp(0.0, 0.72);
+                face[FACE_LIP_UP] = (e * 0.46).clamp(0.0, 0.62);
+                face[FACE_LIP_DOWN] = (e * 0.54).clamp(0.0, 0.68);
+                face[FACE_LID_L] = (e * 0.55).clamp(0.0, 0.68);
+                face[FACE_LID_R] = (e * 0.55).clamp(0.0, 0.68);
+                face[FACE_SQUINT_L] = (e * 0.48).clamp(0.0, 0.60);
+                face[FACE_SQUINT_R] = (e * 0.48).clamp(0.0, 0.60);
+                face[FACE_BROW_L] = (e * 0.35).clamp(0.0, 0.45);
+                face[FACE_BROW_R] = (e * 0.35).clamp(0.0, 0.45);
+            }
+            // Kissing: pursed/puckered lips, minimal jaw drop
+            3 => {
+                face[FACE_JAW_OPEN] = (e * 0.18).clamp(0.0, 0.24);
+                face[FACE_PUCKER] = (e * 0.72).clamp(0.0, 0.82);
+                face[FACE_FUNNEL] = (e * 0.24).clamp(0.0, 0.35);
+                face[FACE_LID_L] = (e * 0.40).clamp(0.0, 0.52);
+                face[FACE_LID_R] = (e * 0.40).clamp(0.0, 0.52);
+            }
+            // One-liners / speech: dynamic jaw + lip separation
+            4 => {
+                face[FACE_JAW_OPEN] = (e * 0.60).clamp(0.0, 0.72);
+                face[FACE_FUNNEL] = (e * 0.42).clamp(0.0, 0.55);
+                face[FACE_LIP_UP] = (e * 0.36).clamp(0.0, 0.50);
+                face[FACE_LIP_DOWN] = (e * 0.44).clamp(0.0, 0.56);
+                face[FACE_BROW_L] = (e * 0.22).clamp(0.0, 0.32);
+                face[FACE_BROW_R] = (e * 0.22).clamp(0.0, 0.32);
+            }
+            // Default: vocal pleasure moans (`Intensity0..4`)
+            _ => {
+                face[FACE_JAW_OPEN] = (e * 0.66).clamp(0.0, 0.78);
+                face[FACE_FUNNEL] = (e * 0.50).clamp(0.0, 0.64);
+                face[FACE_PUCKER] = (e * 0.22).clamp(0.0, 0.32);
+                face[FACE_LIP_UP] = (e * 0.32).clamp(0.0, 0.48);
+                face[FACE_LIP_DOWN] = (e * 0.38).clamp(0.0, 0.52);
+                face[FACE_SQUINT_L] = (e * 0.24).clamp(0.0, 0.35);
+                face[FACE_SQUINT_R] = (e * 0.24).clamp(0.0, 0.35);
+                face[FACE_BROW_L] = (e * 0.20).clamp(0.0, 0.30);
+                face[FACE_BROW_R] = (e * 0.20).clamp(0.0, 0.30);
+            }
+        }
+    }
+    let mut fw = build_face_writes(&face);
+    if suppress_oral {
+        fw[0].id = 0;
+        for item in &mut fw[9..NUM_RAGE_FACE_OUTPUTS] {
+            item.id = 0;
+        }
+    }
+    fw
+}
+
+/// Blends live VAMMoan vocal RMS lip-sync cleanly into an existing `SolvedPose::face_writes`
+/// array (either replacing an inactive VaM face layer or taking the stronger expression magnitude
+/// per DOF so VaM's own Face layer and real-time audio lip-sync harmonize smoothly!).
+/// Returns `true` if `face_writes` now contains active DOFs.
+pub fn merge_lipsync_into_face_writes(
+    face_writes: &mut [RageFaceWrite; NUM_RAGE_FACE_OUTPUTS],
+    has_face: bool,
+    env: f32,
+    style: u8,
+    suppress_oral: bool,
+) -> bool {
+    if !env.is_finite() || env <= 0.005 {
+        return has_face;
+    }
+    let ls = build_lipsync_face_writes(env, style, suppress_oral);
+    if !has_face {
+        *face_writes = ls;
+        return true;
+    }
+    for i in 0..NUM_RAGE_FACE_OUTPUTS {
+        let lw = ls[i];
+        if lw.id == 0 {
+            continue;
+        }
+        let cur = &mut face_writes[i];
+        if cur.id == 0 {
+            *cur = lw;
+        } else if cur.is_pair && lw.is_pair {
+            // Jaw.y is negative when opening: keep the wider mouth opening!
+            if lw.y < cur.y {
+                cur.y = lw.y;
+            }
+        } else {
+            // Positive lip/brow/squint weights or negative lid weights: keep stronger magnitude!
+            if lw.x < 0.0 && cur.x <= 0.0 {
+                if lw.x < cur.x {
+                    cur.x = lw.x;
+                }
+            } else if lw.x > cur.x {
+                cur.x = lw.x;
+            }
+        }
+    }
+    true
+}
+
 /// Computes the unified vertical scale factor shared by BOTH actors during Paired 2-Person
 /// playback. Anchors to the taller ped's natural standing leg span against `0.96 m` (standard
 /// standing hip-above-ankle — giving `1.000x` exact 1:1 VaM meters for Lucia 0.89m + Jason 0.96m
@@ -2259,9 +2379,14 @@ pub fn solve_vam_frame_opts(
             let arm_dir_chest = delta_chest.conj().rotate(arm_dir);
             let fwd_reach = smoothstep01((hand_rel_sh_chest[1] - 0.04) / 0.14);
             let up_reach = smoothstep01((arm_dir_chest[2] + 0.15) / 0.65);
-            let ref_x = side_sign * (0.58 * (1.0 - fwd_reach) + 0.90 * fwd_reach);
-            let ref_y = -0.52 * (1.0 - fwd_reach) + 0.35 * fwd_reach;
-            let ref_z = (-0.42 * (1.0 - fwd_reach) - 0.08 * fwd_reach) * (1.0 - up_reach)
+            // When leaning forward & reaching DOWNWARD toward partner (`arm_dir_chest[2] < -0.15`,
+            // e.g. hands on Jason's chest/hips), keep `ref_y` slightly posterior (`-0.14`) and
+            // strongly lateral (`0.92`) so elbows bow naturally OUTWARD around breasts instead of
+            // pinching inward across the chest!
+            let down_fwd = fwd_reach * smoothstep01((-arm_dir_chest[2] - 0.10) / 0.45);
+            let ref_x = side_sign * (0.62 * (1.0 - fwd_reach) + 0.92 * fwd_reach);
+            let ref_y = -0.50 * (1.0 - fwd_reach) + 0.28 * (fwd_reach - down_fwd) - 0.14 * down_fwd;
+            let ref_z = (-0.44 * (1.0 - fwd_reach) - 0.16 * fwd_reach) * (1.0 - up_reach)
                 - 0.55 * up_reach;
             let mut elbow_ref = delta_chest.rotate([ref_x, ref_y, ref_z]);
             if lying_w > 0.15 {
@@ -2274,19 +2399,38 @@ pub fn solve_vam_frame_opts(
                 if lying_w > 0.15 {
                     p[2] = p[2].max(rig.ankle_z + 0.055);
                 }
-                if fwd_reach > 0.01 {
-                    let loc = delta_chest.conj().rotate(v_sub(p, shoulder_pos));
-                    let perp = v_sub(loc, v_scale(arm_dir_chest, v_dot(loc, arm_dir_chest)));
-                    if let Some(mut pu) = v_norm(perp) {
+                let loc = delta_chest.conj().rotate(v_sub(p, shoulder_pos));
+                let perp = v_sub(loc, v_scale(arm_dir_chest, v_dot(loc, arm_dir_chest)));
+                if let Some(mut pu) = v_norm(perp) {
+                    let mut modified = false;
+                    // 1. Posterior-fold prevention on forward reaches
+                    if fwd_reach > 0.01 {
                         let min_py = -0.45 * (1.0 - fwd_reach) - 0.04 * fwd_reach;
                         if pu[1] < min_py {
                             let deficit = min_py - pu[1];
                             pu[1] = min_py;
                             pu[0] += side_sign * deficit;
-                            let re_perp = v_sub(pu, v_scale(arm_dir_chest, v_dot(pu, arm_dir_chest)));
-                            if let Some(u2) = v_norm(re_perp) {
-                                return v_add(shoulder_pos, delta_chest.rotate(v_scale(u2, 0.35)));
-                            }
+                            modified = true;
+                        }
+                    }
+                    // 2. Ribcage/back medial-jam guard: prevent the elbow from tucking medially
+                    //    across the spine/ribs when the hand reaches near the torso/hip!
+                    let near_torso = 1.0 - smoothstep01((hand_rel_sh_chest[0] * side_sign - 0.04) / 0.18);
+                    let min_lat = 0.18 * near_torso * (1.0 - 0.5 * up_reach);
+                    if pu[0] * side_sign < min_lat {
+                        pu[0] = side_sign * min_lat;
+                        modified = true;
+                    }
+                    // 3. Chicken-wing elbow-height cap: when the hand is below shoulder height,
+                    //    prevent the elbow pole from flying straight up/sideways above shoulder!
+                    if hand_rel_sh_chest[2] < 0.12 && pu[2] > 0.35 {
+                        pu[2] = 0.35;
+                        modified = true;
+                    }
+                    if modified {
+                        let re_perp = v_sub(pu, v_scale(arm_dir_chest, v_dot(pu, arm_dir_chest)));
+                        if let Some(u2) = v_norm(re_perp) {
+                            return v_add(shoulder_pos, delta_chest.rotate(v_scale(u2, 0.35)));
                         }
                     }
                 }
@@ -2391,7 +2535,14 @@ pub fn solve_vam_frame_opts(
             let raw_hand_delta = hand_rot_raw.mul(q_hand_rest);
             let wrist_rel = delta_farm.conj().mul(raw_hand_delta);
             let (w_swing, w_twist) = wrist_rel.swing_twist(bind_farm_dir);
-            let clamped_wrist = w_swing.clamp_angle(0.92).mul(w_twist.clamp_angle(1.25));
+            // Supine ground-resting hand relaxation: when lying on the back with arms resting on
+            // the asphalt (`hand_solved.z` within 6 cm of ground), tighten wrist extension clamp
+            // smoothly (`0.92 -> 0.30` rad) so hands relax flat instead of curling 90° upward!
+            let supine_ground_w = lying_w
+                * (1.0 - smoothstep01((hand_solved[2] - (hand_floor_z + 0.02)) / 0.06));
+            let max_w_swing = 0.92 * (1.0 - supine_ground_w) + 0.30 * supine_ground_w;
+            let max_w_twist = 1.25 * (1.0 - supine_ground_w) + 0.55 * supine_ground_w;
+            let clamped_wrist = w_swing.clamp_angle(max_w_swing).mul(w_twist.clamp_angle(max_w_twist));
             set_bone!(b_hand, delta_farm.mul(clamped_wrist));
         } else {
             set_bone!(b_clav, delta_chest);
@@ -3729,5 +3880,82 @@ mod tests {
             "supine right hand sank into asphalt! z={:.3} ankle_z={:.3}",
             fk[B_R_HAND][2], rig_m.ankle_z
         );
+    }
+
+    #[test]
+    fn lipsync_facial_blend_drives_jaw_and_yields_cleanly_during_oral() {
+        // 1. Active moan RMS drives jaw opening (negative jaw.y in FaceEngine!) & funnel
+        let mut fw = [RageFaceWrite::default(); NUM_RAGE_FACE_OUTPUTS];
+        assert!(merge_lipsync_into_face_writes(&mut fw, false, 0.75, 0, false));
+        assert_eq!(fw[0].id, 0xFFA7_2C3E);
+        assert!(fw[0].y < -0.25, "jaw must open negatively in FaceEngine: y={}", fw[0].y);
+        assert!(fw[11].x > 0.25, "funnel.1 must open with vocal RMS: x={}", fw[11].x);
+
+        // 2. Oral suppression yields jaw (`0`) + lips (`9..21`) cleanly while keeping eyes/brows!
+        let mut fw_oral = [RageFaceWrite::default(); NUM_RAGE_FACE_OUTPUTS];
+        assert!(merge_lipsync_into_face_writes(&mut fw_oral, false, 0.85, 2, true));
+        assert_eq!(fw_oral[0].id, 0, "jaw must yield to Spicy Manager oral wraparound");
+        for i in 9..NUM_RAGE_FACE_OUTPUTS {
+            assert_eq!(fw_oral[i].id, 0, "lip channel {i} must yield during oral");
+        }
+        assert!(fw_oral[1].id != 0 && fw_oral[1].x < -0.2, "eyelid expression still active during orgasm");
+    }
+
+    #[test]
+    fn real_017_her_sex_playlist_has_zero_limb_snaps_across_all_5_clips() {
+        let path = format!(
+            "{}/../inbox/bobinson-20270101-1041/CuddleMocap.017-Her-Sex-Playlist.4.var",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        if !std::path::Path::new(&path).exists() {
+            return;
+        }
+        let raw = std::fs::read(&path).expect("read 017.var");
+        let arch = crate::vam_parser::parse_vam_var_bytes(&raw, "017", 1, 2).expect("parse 017.var");
+        let rig_f = gta6_waist_origin_rig();
+        let mut total_frames = 0usize;
+        let mut max_jump_deg = 0.0f32;
+        let mut snaps = 0usize;
+        const LIMBS: [usize; 8] = [
+            B_L_UPPER_ARM, B_L_FOREARM, B_R_UPPER_ARM, B_R_FOREARM,
+            B_L_THIGH, B_L_CALF, B_R_THIGH, B_R_CALF,
+        ];
+
+        for clip in &arch.clips {
+            let mut temporal = LimbIkTemporalState::EMPTY;
+            let mut prev_wd = [Quat::IDENTITY; 8];
+            let mut have_prev = false;
+            let dt = 1.0 / 30.0;
+            let steps = ((clip.duration_sec / dt).ceil() as usize).clamp(1, 3600);
+            for s in 0..steps {
+                let t = (s as f32) * dt;
+                let sf = clip.sample(t, Some(false));
+                let pose = solve_vam_frame_opts(
+                    clip, &sf, &rig_f, RootMotionMode::Full, false,
+                    Some(&mut temporal), t, Some(1.0), true, 0.015, None, false,
+                );
+                total_frames += 1;
+                if have_prev {
+                    for (li, &b) in LIMBS.iter().enumerate() {
+                        let d_deg = prev_wd[li].angle_between(pose.world_delta[b]) * (180.0 / core::f32::consts::PI);
+                        if d_deg > max_jump_deg {
+                            max_jump_deg = d_deg;
+                        }
+                        if d_deg > 38.0 {
+                            snaps += 1;
+                            if snaps <= 20 {
+                                std::eprintln!("017 SNAP clip='{}' t={t:.2}s bone={b} jump={d_deg:.1}deg", clip.name);
+                            }
+                        }
+                    }
+                }
+                for (li, &b) in LIMBS.iter().enumerate() {
+                    prev_wd[li] = pose.world_delta[b];
+                }
+                have_prev = true;
+            }
+        }
+        assert!(total_frames > 1000, "expected >1000 frames across 017.var, got {total_frames}");
+        assert_eq!(snaps, 0, "017-Her-Sex-Playlist had {snaps} limb snaps >38deg (max={max_jump_deg:.1}deg)");
     }
 }

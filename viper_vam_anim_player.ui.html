@@ -567,11 +567,41 @@
       </div>
       <div class="toggle-row">
         <div class="toggle-copy">
+          <strong>Scene-Driven VAMMoan (.var)</strong>
+          <span>ON = VaM scenes automatically use the author's exact V1/V2 engine, voice persona, pitch, volume &amp; Timeline triggers from the <code>.var</code>. OFF = use your manual settings.</span>
+        </div>
+        <label class="switch">
+          <input id="default_scene_driven_vammoan" type="checkbox" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
           <strong>VAMMoan for VISF / Intimacy</strong>
-          <span>Drives VAMMoan voices &amp; squishes automatically from Spicy Manager's live VISF/BBC/Hot-CofVIe arousal, thrust, depth &amp; oral signals when no VaM animation is playing.</span>
+          <span>Drives 3-channel unison VAMMoan (vocals + slaps/squishes + oral/cunnilingus SFX) from Spicy Manager's live VISF/BBC/Hot-CofVIe arousal, thrust, depth &amp; oral signals when no VaM animation is playing.</span>
         </div>
         <label class="switch">
           <input id="default_visf_vammoan" type="checkbox" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>VAMMoan Real-Time Lip-Sync</strong>
+          <span>Drives GTA VI native FaceEngine jaw &amp; lips from live vocal audio RMS on both VaM and VISF scenes (cleanly yields during oral wraparound).</span>
+        </div>
+        <label class="switch">
+          <input id="default_lipsync" type="checkbox" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Live Arousal &amp; Audio HUD</strong>
+          <span>Displays live VAMMoan engine/persona, activity/stage, arousal %, tier, thrust/depth, active <code>[VOC/SLP/ORL]</code> channels, lip-sync % &amp; last <code>.var</code> trigger.</span>
+        </div>
+        <label class="switch">
+          <input id="default_audio_hud" type="checkbox" />
           <span class="track"><span class="thumb"></span></span>
         </label>
       </div>
@@ -617,7 +647,10 @@ const DEFAULTS = {
   default_music_enabled: true,
   default_music_volume: "70",
   default_vm_engine: "auto",
+  default_scene_driven_vammoan: true,
   default_visf_vammoan: true,
+  default_lipsync: true,
+  default_audio_hud: false,
   vm1_persona: "auto",
   vm1_volume: "85",
   vm1_pitch: "100",
@@ -702,7 +735,10 @@ function applyForm(mod) {
   document.getElementById("default_music_volume").value = String(m.default_music_volume ?? DEFAULTS.default_music_volume);
   const legacyEngine = m.default_voice_enabled === false ? "off" : DEFAULTS.default_vm_engine;
   document.getElementById("default_vm_engine").value = m.default_vm_engine || legacyEngine;
+  document.getElementById("default_scene_driven_vammoan").checked = m.default_scene_driven_vammoan !== undefined ? Boolean(m.default_scene_driven_vammoan) : DEFAULTS.default_scene_driven_vammoan;
   document.getElementById("default_visf_vammoan").checked = m.default_visf_vammoan !== undefined ? Boolean(m.default_visf_vammoan) : DEFAULTS.default_visf_vammoan;
+  document.getElementById("default_lipsync").checked = m.default_lipsync !== undefined ? Boolean(m.default_lipsync) : DEFAULTS.default_lipsync;
+  document.getElementById("default_audio_hud").checked = m.default_audio_hud !== undefined ? Boolean(m.default_audio_hud) : DEFAULTS.default_audio_hud;
   applyPack(m, "vm1");
   applyPack(m, "vm2");
   document.getElementById("default_cancel_on_move").checked = m.default_cancel_on_move !== undefined ? Boolean(m.default_cancel_on_move) : DEFAULTS.default_cancel_on_move;
@@ -733,7 +769,10 @@ function collectMod() {
     default_music_volume: parseInt(document.getElementById("default_music_volume").value, 10) || 0,
     default_vm_engine: engine,
     default_voice_enabled: engine !== "off",
+    default_scene_driven_vammoan: document.getElementById("default_scene_driven_vammoan").checked,
     default_visf_vammoan: document.getElementById("default_visf_vammoan").checked,
+    default_lipsync: document.getElementById("default_lipsync").checked,
+    default_audio_hud: document.getElementById("default_audio_hud").checked,
     ...collectPack("vm1"),
     ...collectPack("vm2"),
     default_cancel_on_move: document.getElementById("default_cancel_on_move").checked,
