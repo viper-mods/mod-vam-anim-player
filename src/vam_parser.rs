@@ -3057,6 +3057,17 @@ pub fn extract_var_audio_entry(
 
 /// Extracts all `.ogg` / `.mp3` / `.wav` entries from a `.var` archive (up to `max_entries`).
 pub fn extract_var_all_audio(var_bytes: &[u8], max_entries: usize) -> Vec<(String, Vec<u8>)> {
+    extract_var_entries_by_ext(var_bytes, &[".ogg", ".mp3", ".wav"], max_entries, MAX_AUDIO_EXTRACT_BYTES)
+}
+
+/// Extracts entries matching any case-insensitive suffix in `exts` from a `.var` ZIP archive
+/// (used for `.voicebundle`, `.assetbundle`, `.jsondb`, and standalone `.ogg`/`.mp3`/`.wav`).
+pub fn extract_var_entries_by_ext(
+    var_bytes: &[u8],
+    exts: &[&str],
+    max_entries: usize,
+    max_entry_bytes: usize,
+) -> Vec<(String, Vec<u8>)> {
     let Ok(entries) = list_zip_entries(var_bytes) else {
         return Vec::new();
     };
@@ -3066,8 +3077,8 @@ pub fn extract_var_all_audio(var_bytes: &[u8], max_entries: usize) -> Vec<(Strin
             break;
         }
         let l = e.name.to_ascii_lowercase();
-        if l.ends_with(".ogg") || l.ends_with(".mp3") || l.ends_with(".wav") {
-            if let Ok(bytes) = extract_zip_entry(var_bytes, &e, MAX_AUDIO_EXTRACT_BYTES) {
+        if exts.iter().any(|ext| l.ends_with(ext)) {
+            if let Ok(bytes) = extract_zip_entry(var_bytes, &e, max_entry_bytes) {
                 out.push((e.name.to_string(), bytes));
             }
         }

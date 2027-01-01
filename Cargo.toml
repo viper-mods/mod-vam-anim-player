@@ -1,7 +1,7 @@
 [package]
 name = "viper-vam-anim-player"
 description = "Plays Virt-A-Mate (VaM) AcidBubbles.Timeline animations (.var / .json) directly on GTA VI peds (both vanilla peds and VaM body packs) via pre-expression RAGE9 crFrame injection, live analytical 2-bone limb IK, finger & facial expression retargeting, and compact .vama binary caching."
-version = "0.2.1-beta.2"
+version = "0.2.1-beta.3"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
@@ -18,6 +18,7 @@ viper-rt = { git = "https://github.com/viper-community/viper", rev = "854dfe799b
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 rustb-vorbis = { version = "0.3.0", default-features = false }
 nanomp3-core = "0.2.0"
+lzma-rust2 = { version = "0.27.0", default-features = false }
 
 [profile.dev]
 panic = "abort"

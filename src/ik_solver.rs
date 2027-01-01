@@ -1028,8 +1028,10 @@ pub fn resolve_smooth_pole(
                 // Knees: smoothly zero out any raw pole behind `d <= 0.05` so knee ALWAYS stays anterior!
                 smoothstep01((d - 0.05) / 0.55)
             } else {
-                // Elbows: smoothly zero out inward/forward hyperextension behind `d <= -0.25`!
-                smoothstep01((d + 0.25) / 0.65)
+                // Elbows: trust VaM's explicit elbow controller across the full physiological
+                // forward/down/outward arc (crucial for kneeling oral/handjob poses like Seg 3!)
+                // while still smoothly rejecting completely inverted poles (`d <= -0.75`).
+                smoothstep01((d + 0.75) / 0.85)
             };
             let w = (len_w * hemi_w).clamp(0.0, 1.0);
             v_norm(v_add(v_scale(ref_u, 1.0 - w), v_scale(raw_u, w))).unwrap_or(ref_u)
@@ -1922,21 +1924,42 @@ pub fn solve_vam_frame_opts(
             .unwrap_or(side_out);
             let wrist_margin = (0.028 + extra_margin).max(0.010);
             let mut cleared_hand = raw_hand_target;
-            if let Some(ref caps) = self_caps {
-                cleared_hand =
-                    push_point_outside_capsules(cleared_hand, caps, wrist_margin, chest_side_out, 0.22);
-            }
+            // Run PARTNER clearance FIRST (lateral-outward + slight upward bias, capped at 0.085 m)
+            // so hands resting on partner's pelvis/thighs/groin glide smoothly AROUND partner's
+            // silhouette instead of getting shoved backward into THIS actor's own breasts/shoulder!
             if let Some(pcaps) = partner_caps {
-                // Approach from this actor's chest outward toward the hand so hands resting on
-                // partner's skin push back toward THIS actor's exterior, never through partner!
                 let toward_self = v_norm(v_sub(chest_origin, cleared_hand)).unwrap_or(chest_side_out);
+                let partner_bias = v_norm(v_add(
+                    v_scale(side_out, 0.75),
+                    v_add(v_scale(toward_self, 0.35), [0.0, 0.0, 0.25]),
+                ))
+                .unwrap_or(chest_side_out);
                 cleared_hand = push_point_outside_capsules(
                     cleared_hand,
                     pcaps,
                     partner_margin,
-                    toward_self,
-                    0.18,
+                    partner_bias,
+                    0.085,
                 );
+            }
+            // Run SELF clearance LAST so this actor's own breasts, belly & ribcage ALWAYS win!
+            if let Some(ref caps) = self_caps {
+                cleared_hand =
+                    push_point_outside_capsules(cleared_hand, caps, wrist_margin, chest_side_out, 0.22);
+            }
+            // Shoulder-collapse guard: if the raw hand was >= 24 cm from the shoulder socket,
+            // never let combined clearance crush the wrist closer than 22 cm into the shoulder!
+            let approx_shoulder = posed_pos[b_uarm];
+            let raw_sh_dist = v_len(v_sub(raw_hand_target, approx_shoulder));
+            if raw_sh_dist >= 0.24 {
+                let cleared_sh_vec = v_sub(cleared_hand, approx_shoulder);
+                let cleared_sh_dist = v_len(cleared_sh_vec);
+                if cleared_sh_dist < 0.22 {
+                    let push_dir = v_norm(cleared_sh_vec)
+                        .or_else(|| v_norm(v_sub(raw_hand_target, approx_shoulder)))
+                        .unwrap_or(chest_side_out);
+                    cleared_hand = v_add(approx_shoulder, v_scale(push_dir, 0.22));
+                }
             }
             // Smooth temporal glide filter on the net wrist push-out (`tau ≈ 35 ms` in chest-local
             // space) so hands glide smoothly across curved breasts/glutes/partner skin with zero snag!
@@ -2029,10 +2052,44 @@ pub fn solve_vam_frame_opts(
                 hand_target
             };
 
+            // Forward-aware anatomical elbow reference & C¹ posterior-fold prevention:
+            // When the hand reaches in front of the shoulder (`hand_fwd > 0.04 m` in chest-local +Y,
+            // e.g. kneeling oral/handjob in Seg 3), projecting a strong `-Z` reference orthogonal to
+            // a downward-forward arm (`arm_dir_z < 0`) flips `-Z` into `-Y` (folding the upper arm
+            // behind the scapula!). Instead, shift `ref_z` neutral when reaching down (`up_reach=0`)
+            // and downward when reaching up (`up_reach=1`), keep strong outward `+side_x`, and
+            // clamp the *post-projection* `raw_elbow` bend direction `y >= -0.05` BEFORE
+            // `resolve_smooth_pole`'s temporal filter so every frame stays C¹-smooth (ZERO snaps!).
+            let hand_rel_sh_chest = delta_chest.conj().rotate(v_sub(safe_hand_target, shoulder_pos));
+            let arm_dir_chest = delta_chest.conj().rotate(arm_dir);
+            let fwd_reach = smoothstep01((hand_rel_sh_chest[1] - 0.04) / 0.14);
+            let up_reach = smoothstep01((arm_dir_chest[2] + 0.15) / 0.65);
+            let ref_x = side_sign * (0.58 * (1.0 - fwd_reach) + 0.90 * fwd_reach);
+            let ref_y = -0.52 * (1.0 - fwd_reach) + 0.35 * fwd_reach;
+            let ref_z = (-0.42 * (1.0 - fwd_reach) - 0.08 * fwd_reach) * (1.0 - up_reach)
+                - 0.55 * up_reach;
+            let elbow_ref = delta_chest.rotate([ref_x, ref_y, ref_z]);
+
             let raw_elbow_pos = ctrl_r(c_elbow).map(|(ep, _)| {
-                v_add(chest_origin, v_scale(v_sub(adj(ep), vam_chest_pos), arm_scale))
+                let p = v_add(chest_origin, v_scale(v_sub(adj(ep), vam_chest_pos), arm_scale));
+                if fwd_reach > 0.01 {
+                    let loc = delta_chest.conj().rotate(v_sub(p, shoulder_pos));
+                    let perp = v_sub(loc, v_scale(arm_dir_chest, v_dot(loc, arm_dir_chest)));
+                    if let Some(mut pu) = v_norm(perp) {
+                        let min_py = -0.45 * (1.0 - fwd_reach) - 0.04 * fwd_reach;
+                        if pu[1] < min_py {
+                            let deficit = min_py - pu[1];
+                            pu[1] = min_py;
+                            pu[0] += side_sign * deficit;
+                            let re_perp = v_sub(pu, v_scale(arm_dir_chest, v_dot(pu, arm_dir_chest)));
+                            if let Some(u2) = v_norm(re_perp) {
+                                return v_add(shoulder_pos, delta_chest.rotate(v_scale(u2, 0.35)));
+                            }
+                        }
+                    }
+                }
+                p
             });
-            let elbow_ref = delta_chest.rotate([side_sign * 0.50, -0.78, -0.35]);
             let elbow_pole_dir = resolve_smooth_pole(
                 shoulder_pos,
                 arm_dir,
@@ -2049,9 +2106,9 @@ pub fn solve_vam_frame_opts(
                 solve_two_bone_ik(shoulder_pos, safe_hand_target, pole_hint, l1, l2);
 
             // 4-Point Full-Arm (Elbow + Mid-Forearm + Palm/Fingertip) Self + Partner Clearance:
-            // keeps elbows, forearms, palms & fingertips clear of self AND partner's breasts,
-            // belly, glutes/butt, hips, and thighs! Guarded by `dot(pn2, plane_n) >= 0.96` so
-            // clearance re-solves NEVER snap the elbow plane!
+            // runs Partner clearance first (lateral+upward bias, gentle cap) and Self clearance
+            // last so hands/elbows never get pushed backward into self breasts/shoulder. Guarded
+            // by `dot(pn2, plane_n) >= 0.96` so clearance re-solves NEVER snap the elbow plane!
             if self_caps.is_some() || partner_caps.is_some() {
                 let mut elbow_disp = [0.0f32; 3];
                 let mut mid_disp = [0.0f32; 3];
@@ -2060,6 +2117,20 @@ pub fn solve_vam_frame_opts(
                 let mid_forearm = v_scale(v_add(elbow_pos, hand_solved), 0.5);
                 let palm_tip = v_add(hand_solved, v_scale(farm_dir, 0.085));
 
+                if let Some(pcaps) = partner_caps {
+                    let toward_self = v_norm(v_sub(chest_origin, hand_solved)).unwrap_or(chest_side_out);
+                    let p_bias = v_norm(v_add(
+                        v_scale(side_out, 0.75),
+                        v_add(v_scale(toward_self, 0.35), [0.0, 0.0, 0.25]),
+                    ))
+                    .unwrap_or(chest_side_out);
+                    let pe = push_point_outside_capsules(elbow_pos, pcaps, partner_margin, p_bias, 0.065);
+                    elbow_disp = v_add(elbow_disp, v_sub(pe, elbow_pos));
+                    let pm = push_point_outside_capsules(mid_forearm, pcaps, partner_margin, p_bias, 0.075);
+                    mid_disp = v_add(mid_disp, v_sub(pm, mid_forearm));
+                    let pp = push_point_outside_capsules(palm_tip, pcaps, partner_margin, p_bias, 0.085);
+                    palm_disp = v_add(palm_disp, v_sub(pp, palm_tip));
+                }
                 if let Some(ref caps) = self_caps {
                     let farm_margin = (0.026 + extra_margin).max(0.010);
                     let palm_margin = (0.026 + extra_margin).max(0.010);
@@ -2070,21 +2141,12 @@ pub fn solve_vam_frame_opts(
                     let pp = push_point_outside_capsules(palm_tip, caps, palm_margin, chest_side_out, 0.15);
                     palm_disp = v_add(palm_disp, v_sub(pp, palm_tip));
                 }
-                if let Some(pcaps) = partner_caps {
-                    let toward_self = v_norm(v_sub(chest_origin, hand_solved)).unwrap_or(chest_side_out);
-                    let pe = push_point_outside_capsules(elbow_pos, pcaps, partner_margin, toward_self, 0.09);
-                    elbow_disp = v_add(elbow_disp, v_sub(pe, elbow_pos));
-                    let pm = push_point_outside_capsules(mid_forearm, pcaps, partner_margin, toward_self, 0.12);
-                    mid_disp = v_add(mid_disp, v_sub(pm, mid_forearm));
-                    let pp = push_point_outside_capsules(palm_tip, pcaps, partner_margin, toward_self, 0.14);
-                    palm_disp = v_add(palm_disp, v_sub(pp, palm_tip));
-                }
 
                 let hand_adj = v_add(v_scale(mid_disp, 0.55), v_scale(palm_disp, 0.72));
                 let pole_adj = v_add(pole_hint, v_scale(elbow_disp, 0.75));
                 if v_len(hand_adj) > 1e-4 || v_len(elbow_disp) > 1e-4 {
                     let cand_target = v_add(safe_hand_target, hand_adj);
-                    if v_len(v_sub(cand_target, shoulder_pos)) >= 0.14 {
+                    if v_len(v_sub(cand_target, shoulder_pos)) >= 0.18 {
                         let (ep2, hs2, pn2) =
                             solve_two_bone_ik(shoulder_pos, cand_target, pole_adj, l1, l2);
                         if v_dot(pn2, plane_n) >= 0.96 {
@@ -2719,7 +2781,7 @@ mod tests {
                         }
                     }
 
-                    // 2. Check elbows stay in anatomical posterior-outward hemisphere!
+                    // 2. Check elbows stay in forward-aware anatomical outward/downward hemisphere!
                     for (is_left, (bu, bf, bh)) in [
                         (true, (B_L_UPPER_ARM, B_L_FOREARM, B_L_HAND)),
                         (false, (B_R_UPPER_ARM, B_R_FOREARM, B_R_HAND)),
@@ -2729,13 +2791,21 @@ mod tests {
                         let ev = v_sub(fk[bf], fk[bu]);
                         let ep = v_sub(ev, v_scale(arm, v_dot(ev, arm)));
                         if let Some(eu) = v_norm(ep) {
-                            let eref = pose.world_delta[B_SPINE5].rotate([side_sign * 0.50, -0.78, -0.35]);
+                            let ch_inv = pose.world_delta[B_SPINE5].conj();
+                            let hand_ch = ch_inv.rotate(v_sub(fk[bh], fk[bu]));
+                            let arm_ch = ch_inv.rotate(arm);
+                            let fr = smoothstep01((hand_ch[1] - 0.04) / 0.14);
+                            let ur = smoothstep01((arm_ch[2] + 0.15) / 0.65);
+                            let rx = side_sign * (0.58 * (1.0 - fr) + 0.90 * fr);
+                            let ry = -0.52 * (1.0 - fr) + 0.35 * fr;
+                            let rz = (-0.42 * (1.0 - fr) - 0.08 * fr) * (1.0 - ur) - 0.55 * ur;
+                            let eref = pose.world_delta[B_SPINE5].rotate([rx, ry, rz]);
                             let eref_p = v_norm(v_sub(eref, v_scale(arm, v_dot(eref, arm)))).unwrap_or(eref);
                             let ed = v_dot(eu, eref_p);
                             min_elbow_dot = min_elbow_dot.min(ed);
                             assert!(
-                                ed >= -0.05,
-                                "{label}/{} s={s} left={is_left}: elbow bent backward/inward! dot={ed:+.3}",
+                                ed >= -0.35,
+                                "{label}/{} s={s} left={is_left}: elbow inverted! dot={ed:+.3}",
                                 clip.name
                             );
                         }
@@ -3104,6 +3174,128 @@ mod tests {
         assert!(
             r_knee_yes > r_knee_no + 0.015,
             "riding thigh clearance must abduct right knee outward around partner hips: no={r_knee_no:.3} yes={r_knee_yes:.3}"
+        );
+    }
+
+    #[test]
+    fn segment3_oral_right_arm_never_folds_backward_behind_shoulder() {
+        let p = fixture_path("cyber-striptease/Saves/scene/CuddleMocap/012 Cyber Striptease.json.gz");
+        let Some(json_bytes) = gunzip_file(&p) else {
+            eprintln!("[skip] fixture not present: {p}");
+            return;
+        };
+        let arch = parse_vam_scene_json(&json_bytes, "012-Cyber", json_bytes.len() as u64, 1)
+            .expect("parse scene");
+        let clip_c = arch
+            .clips
+            .iter()
+            .find(|c| c.name.contains("Anim C1"))
+            .expect("Anim C1 clip");
+        let partner = clip_c.partner.as_ref().expect("Anim C1 partner");
+
+        let rig_a = gta6_waist_origin_rig();
+        let rig_b = gta6_waist_origin_rig();
+        let mut st_a = LimbIkTemporalState::EMPTY;
+        let mut st_b = LimbIkTemporalState::EMPTY;
+
+        let mut worst_r_fwd = f32::INFINITY;
+        let mut worst_r_t = 0.0f32;
+        let mut worst_r_info = ([0.0f32; 3], [0.0f32; 3]);
+        let mut worst_l_fwd = f32::INFINITY;
+        let mut worst_l_t = 0.0f32;
+        let mut worst_l_info = ([0.0f32; 3], [0.0f32; 3]);
+        let mut checked_r = 0usize;
+        let mut checked_l = 0usize;
+
+        // Sweep the entire second half of Segment 3 (`t = 90..240 s`, 30 Hz = 4,500 paired frames!)
+        // with live `TheDUDE` PartnerBodyColliders enabled — this is the exact kneeling oral /
+        // handjob window where Lucia's right arm previously folded backward behind her shoulder.
+        let dt = 1.0f32 / 30.0;
+        let mut t = 90.0f32;
+        while t <= clip_c.duration_sec.min(240.0) {
+            let sf_b = partner.clip.sample(t, Some(true));
+            let pose_b = solve_vam_frame_opts(
+                &partner.clip,
+                &sf_b,
+                &rig_b,
+                RootMotionMode::Full,
+                false,
+                Some(&mut st_b),
+                t,
+                Some(1.0),
+                true,
+                0.015,
+                None,
+                false,
+            );
+            let partner_caps = transform_colliders_to_self(
+                &pose_b.self_colliders,
+                partner.rel_yaw_rad,
+                [partner.rel_pos_r[0], partner.rel_pos_r[1], 0.0],
+            );
+
+            let sf_a = clip_c.sample(t, Some(true));
+            let pose_a = solve_vam_frame_opts(
+                clip_c,
+                &sf_a,
+                &rig_a,
+                RootMotionMode::Full,
+                true,
+                Some(&mut st_a),
+                t,
+                Some(1.0),
+                true,
+                0.015,
+                Some(&partner_caps),
+                true,
+            );
+            let fk = fk_body_positions(&rig_a, &pose_a);
+            let chest_inv = pose_a.world_delta[B_SPINE5].conj();
+
+            for (is_right, bu, bf, bh) in [
+                (true, B_R_UPPER_ARM, B_R_FOREARM, B_R_HAND),
+                (false, B_L_UPPER_ARM, B_L_FOREARM, B_L_HAND),
+            ] {
+                let hand_ch = chest_inv.rotate(v_sub(fk[bh], fk[bu]));
+                let uarm_ch = chest_inv.rotate(
+                    v_norm(v_sub(fk[bf], fk[bu])).unwrap_or([0.0, 0.0, -1.0]),
+                );
+                if hand_ch[1] > 0.12 {
+                    if is_right {
+                        checked_r += 1;
+                        if uarm_ch[1] < worst_r_fwd {
+                            worst_r_fwd = uarm_ch[1];
+                            worst_r_t = t;
+                            worst_r_info = (hand_ch, uarm_ch);
+                        }
+                    } else {
+                        checked_l += 1;
+                        if uarm_ch[1] < worst_l_fwd {
+                            worst_l_fwd = uarm_ch[1];
+                            worst_l_t = t;
+                            worst_l_info = (hand_ch, uarm_ch);
+                        }
+                    }
+                }
+            }
+            t += dt;
+        }
+
+        eprintln!(
+            "[SEG3 ORAL ARM CHECK] R={checked_r} worst_r_fwd={worst_r_fwd:+.3} @ t={worst_r_t:.1}s hand={:?} uarm={:?} | L={checked_l} worst_l_fwd={worst_l_fwd:+.3} @ t={worst_l_t:.1}s hand={:?} uarm={:?}",
+            worst_r_info.0, worst_r_info.1, worst_l_info.0, worst_l_info.1
+        );
+        assert!(checked_r > 100, "expected >100 forward-reaching right-arm frames in Seg 3");
+        // Natural relaxed elbow with hand close to front chest can dip slightly behind the frontal
+        // plane (`-20..-28 deg`, `uarm_y >= -0.50`), whereas the old posterior-fold stump bug
+        // folded the upper arm `-55..-80 deg` straight behind the scapula (`uarm_y < -0.70`)!
+        assert!(
+            worst_r_fwd >= -0.52,
+            "Seg 3 right upper arm folded sharply behind shoulder! worst_r_fwd={worst_r_fwd:+.3} @ t={worst_r_t:.1}s"
+        );
+        assert!(
+            worst_l_fwd >= -0.52,
+            "Seg 3 left upper arm folded sharply behind shoulder! worst_l_fwd={worst_l_fwd:+.3} @ t={worst_l_t:.1}s"
         );
     }
 }

@@ -606,44 +606,145 @@ impl VoiceBucket {
 }
 
 /// Classifies a voice clip filename / relative path (from `mods\vam_anims\voices\`, `vammoan\`,
-/// or a voice `.var` archive) into a [`VoiceBucket`] (`Breathing`, `Kissing`, `Blowjob`,
-/// `Intensity0..4`, `Orgasm`, or `Squish`).
+/// `voice.jsondb`, or a VAMMoan `.var`/`.voicebundle` archive) into a [`VoiceBucket`]
+/// (`Breathing`, `Kissing`, `Blowjob`, `Intensity0..4`, `Orgasm`, or `Squish`).
 pub fn classify_voice_clip(path_or_name: &str) -> Option<VoiceBucket> {
     let l = path_or_name.replace('\\', "/").to_ascii_lowercase();
-    if l.contains("squish") || l.contains("wet") || l.contains("slap") || l.contains("plap") {
+    if l.contains("squish")
+        || l.contains("wet")
+        || l.contains("slap")
+        || l.contains("plap")
+        || l.contains("fap")
+        || l.contains("skin")
+    {
         return Some(VoiceBucket::Squish);
     }
-    if l.contains("orgasm") || l.contains("climax") || l.contains("cum") {
+    if l.contains("orgasm")
+        || l.contains("climax")
+        || l.contains("cum")
+        || l.contains("finish")
+        || l.contains("peak")
+    {
         return Some(VoiceBucket::Orgasm);
     }
-    if l.contains("blowjob") || l.contains("oral") || l.contains("gag") || l.contains("suck") || l.contains("/bj") || l.contains("_bj") || l.starts_with("bj") {
+    if l.contains("blowjob")
+        || l.contains("oral")
+        || l.contains("gag")
+        || l.contains("suck")
+        || l.contains("throat")
+        || l.contains("slurp")
+        || l.contains("lick")
+        || l.contains("/bj")
+        || l.contains("_bj")
+        || l.contains("-bj")
+        || l.starts_with("bj")
+    {
         return Some(VoiceBucket::Blowjob);
     }
-    if l.contains("kiss") {
+    if l.contains("kiss") || l.contains("smooch") {
         return Some(VoiceBucket::Kissing);
     }
-    if l.contains("breath") || l.contains("pant") || l.contains("inhale") || l.contains("exhale") {
+    if l.contains("breath")
+        || l.contains("pant")
+        || l.contains("inhale")
+        || l.contains("exhale")
+        || l.contains("gasp")
+    {
         return Some(VoiceBucket::Breathing);
     }
-    if l.contains("intensity4") || l.contains("intensity_4") || l.contains("int4") || l.contains("heavy") || l.contains("intense") || l.contains("loud") {
+    if l.contains("intensity4")
+        || l.contains("intensity_4")
+        || l.contains("intensity-4")
+        || l.contains("int4")
+        || l.contains("lvl4")
+        || l.contains("level4")
+        || l.contains("heavy")
+        || l.contains("intense")
+        || l.contains("loud")
+        || l.contains("fast")
+        || l.contains("extreme")
+    {
         return Some(VoiceBucket::Intensity4);
     }
-    if l.contains("intensity3") || l.contains("intensity_3") || l.contains("int3") || l.contains("hard") || l.contains("strong") {
+    if l.contains("intensity3")
+        || l.contains("intensity_3")
+        || l.contains("intensity-3")
+        || l.contains("int3")
+        || l.contains("lvl3")
+        || l.contains("level3")
+        || l.contains("hard")
+        || l.contains("strong")
+        || l.contains("high")
+    {
         return Some(VoiceBucket::Intensity3);
     }
-    if l.contains("intensity2") || l.contains("intensity_2") || l.contains("int2") || l.contains("med") || l.contains("mid") {
+    if l.contains("intensity2")
+        || l.contains("intensity_2")
+        || l.contains("intensity-2")
+        || l.contains("int2")
+        || l.contains("lvl2")
+        || l.contains("level2")
+        || l.contains("med")
+        || l.contains("mid")
+        || l.contains("normal")
+    {
         return Some(VoiceBucket::Intensity2);
     }
-    if l.contains("intensity1") || l.contains("intensity_1") || l.contains("int1") || l.contains("soft") || l.contains("light") {
+    if l.contains("intensity1")
+        || l.contains("intensity_1")
+        || l.contains("intensity-1")
+        || l.contains("int1")
+        || l.contains("lvl1")
+        || l.contains("level1")
+        || l.contains("soft")
+        || l.contains("light")
+        || l.contains("low")
+        || l.contains("slow")
+        || l.contains("mild")
+    {
         return Some(VoiceBucket::Intensity1);
     }
-    if l.contains("intensity0") || l.contains("intensity_0") || l.contains("int0") || l.contains("subtle") || l.contains("sigh") {
+    if l.contains("intensity0")
+        || l.contains("intensity_0")
+        || l.contains("intensity-0")
+        || l.contains("int0")
+        || l.contains("lvl0")
+        || l.contains("level0")
+        || l.contains("subtle")
+        || l.contains("sigh")
+        || l.contains("gentle")
+    {
         return Some(VoiceBucket::Intensity0);
     }
-    if l.contains("moan") || l.contains("voice") {
+    if l.contains("moan") || l.contains("voice") || l.contains("pleasure") || l.contains("ah") {
         return Some(VoiceBucket::Intensity2);
     }
     None
+}
+
+/// Classifies a clip extracted from a known VAMMoan bundle/archive, using optional `voice.jsondb`
+/// category hints first and falling back to `Intensity1`/`Intensity2` instead of silently dropping!
+pub fn classify_vammoan_clip_with_hints(
+    name: &str,
+    jsondb_hints: &[(String, String)],
+    fallback_idx: usize,
+) -> VoiceBucket {
+    let base = name.rsplit(['/', '\\', ':']).next().unwrap_or(name);
+    let stem = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base).to_ascii_lowercase();
+    if let Some((_, cat)) = jsondb_hints.iter().find(|(s, _)| *s == stem) {
+        if let Some(b) = classify_voice_clip(cat) {
+            return b;
+        }
+    }
+    if let Some(b) = classify_voice_clip(name) {
+        return b;
+    }
+    // Distribute generically-named VAMMoan voice clips across Intensity1/2 instead of dropping them!
+    if (fallback_idx & 1) == 0 {
+        VoiceBucket::Intensity1
+    } else {
+        VoiceBucket::Intensity2
+    }
 }
 
 /// Maps live paired contact mode (`1=Foreplay, 2=Oral, 3=Vaginal, 4=Anal`) to a fallback
@@ -1001,7 +1102,15 @@ mod runtime {
     use viper_rt::win32;
 
     use crate::fs_scan;
-    use crate::vam_parser::{extract_var_all_audio, extract_var_audio_entry};
+    use crate::unity_voice::{extract_voicebundle_clips, parse_voice_jsondb_hints, FmodVorbisTable};
+    use crate::vam_parser::{
+        extract_var_all_audio, extract_var_audio_entry, extract_var_entries_by_ext,
+    };
+
+    const MAX_CLIPS_PER_BUCKET: usize = 24;
+    const MAX_VOICE_VAR_BYTES: usize = 384 * 1024 * 1024;
+    const MAX_VOICEBUNDLE_BYTES: usize = 256 * 1024 * 1024;
+    static LOGGED_SPICY_NO_VOICES: AtomicBool = AtomicBool::new(false);
 
     const NUM_WAVE_BUFS: usize = 4;
     const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
@@ -1403,26 +1512,68 @@ mod runtime {
             x as usize
         }
 
+        fn push_memory_clip(&mut self, bucket: VoiceBucket, name: String, bytes: Vec<u8>) -> bool {
+            let bi = bucket as usize;
+            if self.buckets[bi].len() >= MAX_CLIPS_PER_BUCKET {
+                return false;
+            }
+            self.buckets[bi].push(VoiceSource::Memory(name, bytes));
+            true
+        }
+
         fn ensure_scanned(&mut self, roots: &[String]) {
             if self.scanned {
                 return;
             }
             self.scanned = true;
             let mut total = 0usize;
+            let mut vorbis_tbl: Option<FmodVorbisTable> = None;
+
             for r in roots {
                 let base = r.trim_end_matches(['\\', '/']);
-                for sub in ["voices", "vammoan", "VAMMoan"] {
+                // 1. Loose audio clips in `voices/`, `vammoan/`, `VAMMoan/`, `Custom/Scripts/VAMMoan/`
+                for sub in ["voices", "vammoan", "VAMMoan", "Custom\\Scripts\\VAMMoan"] {
                     let dir = format!("{base}\\{sub}");
                     let mut files = Vec::new();
-                    fs_scan::scan_audio_files_recursive(&dir, 3, &mut files);
+                    fs_scan::scan_audio_files_recursive(&dir, 4, &mut files);
                     for f in files {
                         if let Some(b) = classify_voice_clip(&f.path) {
-                            self.buckets[b as usize].push(VoiceSource::FilePath(f.path));
-                            total += 1;
+                            if self.buckets[b as usize].len() < MAX_CLIPS_PER_BUCKET {
+                                self.buckets[b as usize].push(VoiceSource::FilePath(f.path));
+                                total += 1;
+                            }
                         }
                     }
                 }
-                // Also inspect any dropped `*vammoan*.var` or `*voice*.var` archive!
+
+                // 2. Loose UnityFS `.voicebundle` / `.assetbundle` files anywhere under `<root>`
+                let mut loose_bundles = Vec::new();
+                fs_scan::scan_voicebundle_files_recursive(base, 4, &mut loose_bundles);
+                for bf in loose_bundles {
+                    if let Some(bb) = fs_scan::read_file_bytes(&bf.path, MAX_VOICEBUNDLE_BYTES) {
+                        if vorbis_tbl.is_none() {
+                            vorbis_tbl = FmodVorbisTable::load();
+                        }
+                        if let Some(ref tbl) = vorbis_tbl {
+                            let clips = extract_voicebundle_clips(&bb, &bf.stem, tbl, 256);
+                            let mut loaded = 0usize;
+                            for (idx, (cname, cbytes)) in clips.into_iter().enumerate() {
+                                let b = classify_vammoan_clip_with_hints(&cname, &[], idx);
+                                if self.push_memory_clip(b, cname, cbytes) {
+                                    total += 1;
+                                    loaded += 1;
+                                }
+                            }
+                            viper::log!(
+                                "vam-anim: unpacked loose voicebundle '{}' -> loaded {loaded} clip(s)",
+                                bf.file_name
+                            );
+                        }
+                    }
+                }
+
+                // 3. Dropped `*vammoan*.var` / `*voice*.var` / `*moan*.var` packages (including
+                //    `hazmhox.vammoan.25.var` UnityFS `.voicebundle` + `voice.jsondb` + FSB5 Vorbis!)
                 let mut vars = Vec::new();
                 fs_scan::scan_var_files_recursive(base, 2, &mut vars);
                 for vf in vars {
@@ -1430,23 +1581,89 @@ mod runtime {
                     if !(lo.contains("vammoan") || lo.contains("voice") || lo.contains("moan")) {
                         continue;
                     }
-                    if let Some(vb) = fs_scan::read_file_bytes(&vf.path, 96 * 1024 * 1024) {
-                        let mut extracted = extract_var_all_audio(&vb, 128);
-                        if extracted.is_empty() {
-                            extracted = carve_embedded_audio_streams(&vb, &vf.stem, 64);
+                    let Some(vb) = fs_scan::read_file_bytes(&vf.path, MAX_VOICE_VAR_BYTES) else {
+                        viper::log!(
+                            "vam-anim: could not read voice archive '{}' ({} MB > cap)",
+                            vf.file_name,
+                            vf.size / (1024 * 1024)
+                        );
+                        continue;
+                    };
+
+                    // Parse any `voice.jsondb` / `*.jsondb` category hints inside the `.var`.
+                    let mut hints: Vec<(String, String)> = Vec::new();
+                    for (_, jb) in extract_var_entries_by_ext(&vb, &[".jsondb"], 16, 4 * 1024 * 1024) {
+                        hints.extend(parse_voice_jsondb_hints(&jb));
+                    }
+
+                    // Extract any UnityFS `.voicebundle` / `.assetbundle` entries inside the `.var`!
+                    let bundles = extract_var_entries_by_ext(
+                        &vb,
+                        &[".voicebundle", ".assetbundle"],
+                        16,
+                        MAX_VOICEBUNDLE_BYTES,
+                    );
+                    let mut var_fsb_found = 0usize;
+                    let mut var_loaded = 0usize;
+                    if !bundles.is_empty() {
+                        if vorbis_tbl.is_none() {
+                            vorbis_tbl = FmodVorbisTable::load();
                         }
-                        for (ename, bytes) in extracted {
-                            if let Some(b) = classify_voice_clip(&ename) {
-                                self.buckets[b as usize].push(VoiceSource::Memory(ename, bytes));
-                                total += 1;
+                        if let Some(ref tbl) = vorbis_tbl {
+                            for (bname, bbytes) in &bundles {
+                                let extracted = extract_voicebundle_clips(bbytes, bname, tbl, 384);
+                                var_fsb_found += extracted.len();
+                                for (idx, (cname, cbytes)) in extracted.into_iter().enumerate() {
+                                    let b = classify_vammoan_clip_with_hints(&cname, &hints, idx);
+                                    if self.push_memory_clip(b, cname, cbytes) {
+                                        total += 1;
+                                        var_loaded += 1;
+                                    }
+                                }
                             }
                         }
                     }
+
+                    // Also extract any direct `.ogg`/`.mp3`/`.wav` entries (or carved raw streams).
+                    let mut direct = extract_var_all_audio(&vb, 128);
+                    if direct.is_empty() && bundles.is_empty() {
+                        direct = carve_embedded_audio_streams(&vb, &vf.stem, 64);
+                    }
+                    for (idx, (ename, bytes)) in direct.into_iter().enumerate() {
+                        let b = classify_vammoan_clip_with_hints(&ename, &hints, idx);
+                        if self.push_memory_clip(b, ename, bytes) {
+                            total += 1;
+                            var_loaded += 1;
+                        }
+                    }
+
+                    viper::log!(
+                        "vam-anim: scanned '{}' ({} MB | bundles={} hints={} fsb_clips={} loaded={})",
+                        vf.file_name,
+                        vf.size / (1024 * 1024),
+                        bundles.len(),
+                        hints.len(),
+                        var_fsb_found,
+                        var_loaded
+                    );
                 }
             }
             VOICE_CLIPS_FOUND.store(total as u32, Ordering::Relaxed);
             if total > 0 {
-                viper::log!("vam-anim: discovered {total} VAMMoan/voice audio clip(s)");
+                LOGGED_SPICY_NO_VOICES.store(false, Ordering::Relaxed);
+                viper::log!(
+                    "vam-anim: VAMMoan voice bank ready ({total} clips: br={} ks={} bj={} i0={} i1={} i2={} i3={} i4={} og={} sq={})",
+                    self.buckets[0].len(),
+                    self.buckets[1].len(),
+                    self.buckets[2].len(),
+                    self.buckets[3].len(),
+                    self.buckets[4].len(),
+                    self.buckets[5].len(),
+                    self.buckets[6].len(),
+                    self.buckets[7].len(),
+                    self.buckets[8].len(),
+                    self.buckets[9].len(),
+                );
             }
         }
 
@@ -1836,6 +2053,15 @@ mod runtime {
             vb.ensure_scanned(roots);
         }
         if VOICE_CLIPS_FOUND.load(Ordering::Relaxed) == 0 {
+            if !LOGGED_SPICY_NO_VOICES.swap(true, Ordering::AcqRel) {
+                viper::log!(
+                    "vam-anim: received spicy:audio_state (src={} mode={} oral={} stage='{}') but 0 VAMMoan voice clips loaded",
+                    st.source,
+                    st.mode,
+                    st.oral,
+                    st.stage
+                );
+            }
             stop_spicy_audio();
             return false;
         }
@@ -1888,6 +2114,15 @@ mod runtime {
             return false;
         }
         if VOICE_CLIPS_FOUND.load(Ordering::Relaxed) == 0 {
+            if !LOGGED_SPICY_NO_VOICES.swap(true, Ordering::AcqRel) {
+                viper::log!(
+                    "vam-anim: received spicy:audio_state (src={} mode={} oral={} stage='{}') but 0 VAMMoan voice clips loaded",
+                    sess.state.source,
+                    sess.state.mode,
+                    sess.state.oral,
+                    sess.state.stage
+                );
+            }
             stop_spicy_audio();
             return false;
         }

@@ -321,6 +321,37 @@ pub fn scan_var_files_recursive(dir: &str, max_depth: usize, out: &mut Vec<Scann
     }
 }
 
+/// Scans `dir` (up to `max_depth`) for unpacked Unity `.voicebundle` / `.assetbundle` files.
+pub fn scan_voicebundle_files_recursive(dir: &str, max_depth: usize, out: &mut Vec<ScannedFile>) {
+    let Some(entries) = imp::list_dir(dir) else {
+        return;
+    };
+    let base = dir.trim_end_matches(['\\', '/']);
+    for e in entries {
+        if out.len() >= 128 {
+            return;
+        }
+        let full = format!("{base}\\{}", e.name);
+        if e.is_dir {
+            if max_depth > 0 {
+                scan_voicebundle_files_recursive(&full, max_depth - 1, out);
+            }
+            continue;
+        }
+        let (stem, ext) = split_stem_ext(&e.name);
+        if matches!(ext.as_str(), "voicebundle" | "assetbundle") {
+            out.push(ScannedFile {
+                path: full,
+                file_name: e.name.clone(),
+                stem: String::from(stem),
+                ext,
+                size: e.size,
+                modified: e.modified,
+            });
+        }
+    }
+}
+
 /// Recursively scans `dir` (up to `max_depth`) for `.var`, `.json`, and `.vama` files.
 pub fn scan_dir_recursive(dir: &str, max_depth: usize, out: &mut Vec<ScannedFile>) {
     let Some(entries) = imp::list_dir(dir) else {

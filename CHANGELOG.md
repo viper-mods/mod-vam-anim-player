@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.1-beta.3
+
+- **Native `.voicebundle` (UnityFS + LZ4/LZMA + FMOD `FSB5` Vorbis/PCM/MPEG) Extractor for `hazmhox.vammoan.*.var` (`unity_voice.rs`, `vam_audio.rs`, `vam_parser.rs`, `fs_scan.rs`):**
+  - Unpacks Unity `UnityFS` v6/v7 `.voicebundle` / `.assetbundle` archives directly inside dropped `*vammoan*.var` packages (up to `384 MB`) or loose folders using pure-Rust `#![no_std]` LZ4 + `lzma-rust2` LZMA1 decompression, `CAB-*` `AudioClip` name indexing, and `voice.jsondb` category hints.
+  - Reconstructs FMOD `FSB5` Vorbis (`format = 15`) streams into standard `.ogg` using the 161-entry FMOD Vorbis setup-header lookup table (and wraps `FSB5` PCM -> `.wav`, MPEG -> `.mp3`), feeding directly into our zero-import `rustb-vorbis` 6-channel mixer — fixing `0 voice clips` in both VaM scenes (`012 Cyber Striptease`) and VISF/BBC/Hot-CofVIe intimacy scenes (`spicy:audio_state`)!
+- **Fixed Late Segment 3 Backward Shoulder Fold / Stuck Arm (`ik_solver.rs`):**
+  - Replaced the hardcoded backward `-0.78 Y` elbow reference with a dynamic forward-aware anatomical elbow reference (`[side * 0.68, +0.18, -0.72]` when reaching forward in front of the chest/mouth) and widened explicit VaM `rElbowControl`/`lElbowControl` trust so late Segment 3 oral/handjob elbows (`t = 170..220 s`) are no longer discarded and forced behind the scapula.
+  - Added a Shoulder-Socket Posterior-Fold Guard (`dot(uarm_dir, chest_fwd) >= -0.25` when hand is forward of chest) and reordered Partner vs Self hand clearance so Partner push-out runs FIRST (with lateral-upward bias & `24 cm` shoulder-collapse floor) and Self body clearance runs LAST (preventing partner capsules from shoving a hand back into the actor's own breast/shoulder).
+
 ## v0.2.1-beta.2
 
 - **VISF / BBC / Hot-CofVIe → VAMMoan Live Audio Bridge (`spicy:audio_state`):**

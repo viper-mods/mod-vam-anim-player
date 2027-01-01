@@ -14,6 +14,7 @@ mod fs_scan;
 mod ik_solver;
 mod math3d;
 mod rage_anim;
+mod unity_voice;
 mod vam_audio;
 mod vam_parser;
 
