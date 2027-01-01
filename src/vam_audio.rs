@@ -15,6 +15,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use crate::unity_voice::{
+    extract_persona_from_path_or_name, is_sfx_clip_path, PersonaKind, VoiceHint,
+};
 use crate::vam_parser::{
     AudioTriggerEvent, AudioTriggerKind, MoanState, MoanTriggerEvent, UrlAudioClip, VamMoanConfig,
 };
@@ -627,9 +630,27 @@ pub fn classify_voice_clip(path_or_name: &str) -> Option<VoiceBucket> {
         }
     }
 
-    // 1. Non-vocal SFX (slaps, spanks, wet squishes, flesh impacts) ALWAYS checked FIRST so
-    //    they NEVER pollute vocal moan buckets!
-    if l.contains("squish")
+    let base = l.rsplit(['/', '\\', ':']).next().unwrap_or(&l);
+    let stem = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base);
+    let sb = stem.as_bytes();
+    // Strip optional `f-`/`m-`/`f_`/`m_` gender prefix ONLY when followed by a letter (so
+    // VAMMoan 1 moan codes like `m_4_91` keep their `m_4_` intact while `f-bj0-05`/`m-bj0-50`
+    // strip cleanly!).
+    let strip_gender = |s: &'static str| -> Option<&str> {
+        let rest = stem.strip_prefix(s)?;
+        rest.as_bytes().first().is_some_and(|c| c.is_ascii_alphabetic()).then_some(rest)
+    };
+    let core_stem = strip_gender("f-")
+        .or_else(|| strip_gender("m-"))
+        .or_else(|| strip_gender("f_"))
+        .or_else(|| strip_gender("m_"))
+        .unwrap_or(stem);
+    let cb = core_stem.as_bytes();
+
+    // 1. Non-vocal SFX (`psl0/1/2-*`, `sq0-*`, `sqp0-*`, slaps, spanks, wet squishes, flesh impacts)
+    //    ALWAYS checked FIRST so they NEVER pollute vocal moan buckets!
+    if is_sfx_clip_path(&l)
+        || l.contains("squish")
         || l.contains("squelch")
         || l.contains("wet")
         || l.contains("slap")
@@ -654,8 +675,21 @@ pub fn classify_voice_clip(path_or_name: &str) -> Option<VoiceBucket> {
         return Some(VoiceBucket::Squish);
     }
 
-    // 2. Orgasm / climax
-    if l.contains("orgasm")
+    // 2. Orgasm / climax (checked BEFORE Intensity so VAMMoan 1 orgasm loops `ol_4_5_01` route
+    //    to `Orgasm`, NEVER `Intensity4`!)
+    let stem_is_orgasm = core_stem.starts_with("ol_")
+        || core_stem.starts_with("ol-")
+        || (core_stem.starts_with("ol") && cb.get(2).is_some_and(|c| c.is_ascii_digit()))
+        || core_stem.starts_with("o_")
+        || core_stem.starts_with("o-")
+        || (core_stem.starts_with('o') && cb.get(1).is_some_and(|c| c.is_ascii_digit()))
+        || core_stem.starts_with("og_")
+        || core_stem.starts_with("og-")
+        || (core_stem.starts_with("og") && cb.get(2).is_some_and(|c| c.is_ascii_digit()))
+        || core_stem.starts_with("cl_")
+        || core_stem.starts_with("cl-");
+    if stem_is_orgasm
+        || l.contains("orgasm")
         || l.contains("climax")
         || l.contains("cum")
         || l.contains("finish")
@@ -671,8 +705,9 @@ pub fn classify_voice_clip(path_or_name: &str) -> Option<VoiceBucket> {
         return Some(VoiceBucket::Orgasm);
     }
 
-    // 3. Oral / blowjob
-    if l.contains("blowjob")
+    // 3. Oral / blowjob (`f-bj0-05`, `m-bj0-50`, `bj_*`, `blowjob`, `oral`)
+    if core_stem.starts_with("bj")
+        || l.contains("blowjob")
         || l.contains("blow")
         || l.contains("oral")
         || l.contains("gag")
@@ -688,8 +723,15 @@ pub fn classify_voice_clip(path_or_name: &str) -> Option<VoiceBucket> {
         return Some(VoiceBucket::Blowjob);
     }
 
-    // 4. Kissing
-    if l.contains("kiss")
+    // 4. Kissing (`k_*`, `k0-*`, `ks*`, `kiss*`)
+    let stem_is_kiss = core_stem.starts_with("k_")
+        || core_stem.starts_with("k-")
+        || (core_stem.starts_with('k') && cb.get(1).is_some_and(|c| c.is_ascii_digit()))
+        || core_stem.starts_with("ks_")
+        || core_stem.starts_with("ks-")
+        || (core_stem.starts_with("ks") && cb.get(2).is_some_and(|c| c.is_ascii_digit()));
+    if stem_is_kiss
+        || l.contains("kiss")
         || l.contains("smooch")
         || l.contains("makeout")
         || l.contains("/ks")
@@ -699,8 +741,19 @@ pub fn classify_voice_clip(path_or_name: &str) -> Option<VoiceBucket> {
         return Some(VoiceBucket::Kissing);
     }
 
-    // 5. Breathing / panting
-    if l.contains("breath")
+    // 5. Breathing / panting (VAMMoan 1 `mbm_*` mouth breath & `mbn_*` nose breath + `br*`!)
+    let stem_is_breath = core_stem.starts_with("mbm_")
+        || core_stem.starts_with("mbm-")
+        || (core_stem.starts_with("mbm") && cb.get(3).is_some_and(|c| c.is_ascii_digit()))
+        || core_stem.starts_with("mbn_")
+        || core_stem.starts_with("mbn-")
+        || (core_stem.starts_with("mbn") && cb.get(3).is_some_and(|c| c.is_ascii_digit()))
+        || core_stem.starts_with("br_")
+        || core_stem.starts_with("br-")
+        || (core_stem.starts_with("br") && cb.get(2).is_some_and(|c| c.is_ascii_digit()))
+        || (sb.starts_with(b"b_") && sb.get(2).is_some_and(|c| c.is_ascii_digit()));
+    if stem_is_breath
+        || l.contains("breath")
         || l.contains("pant")
         || l.contains("inhale")
         || l.contains("exhale")
@@ -713,9 +766,17 @@ pub fn classify_voice_clip(path_or_name: &str) -> Option<VoiceBucket> {
         return Some(VoiceBucket::Breathing);
     }
 
-    // 6. Intensity 4 -> 0 (handles `intensity4`, `int4`, `lvl4`, `level4`, `tier4`, `stage4`,
-    //    `arousal4`, `moan4`, `_i4`, `/i4`, `/4/`, and descriptive adjectives!)
+    // 6. Intensity 4 -> 0 (handles VAMMoan 1 `m_0_*`..`m_4_*`, VAMMoan 2 `m0-*`..`m4-*`,
+    //    `intensity0..4`, `int0..4`, `level0..4`, `_i0..4`, `/0..4/`, and descriptive adjectives!)
+    let has_compact_moan_tier = |d: u8| -> bool {
+        // Matches `m_4_91`, `m4-15`, `m4_15`, `m4` (with optional `f-`/`m-` already stripped)
+        (cb.len() >= 3 && cb[0] == b'm' && cb[1] == b'_' && cb[2] == d && (cb.len() == 3 || cb[3] == b'_' || cb[3] == b'-'))
+            || (cb.len() >= 2 && cb[0] == b'm' && cb[1] == d && (cb.len() == 2 || cb[2] == b'-' || cb[2] == b'_'))
+    };
     let has_tier = |d: char| -> bool {
+        if has_compact_moan_tier(d as u8) {
+            return true;
+        }
         let pats = [
             format!("intensity{d}"),
             format!("intensity_{d}"),
@@ -797,6 +858,252 @@ pub fn classify_voice_clip(path_or_name: &str) -> Option<VoiceBucket> {
     None
 }
 
+/// Active VAMMoan engine selector (shared across VaM animations and VISF/Intimacy).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VamMoanEngineMode {
+    /// Automatically prefer VAMMoan 2 if installed & populated, falling back to VAMMoan 1.
+    AutoPreferV2,
+    /// Use VAMMoan 1 (`hazmhox.vammoan.*.var` / loose voices) exclusively.
+    VamMoan1,
+    /// Use VAMMoan 2 (`hazmhox.vammoan2*.var`) exclusively.
+    VamMoan2,
+    /// Disable VAMMoan voices completely.
+    Off,
+}
+
+impl VamMoanEngineMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AutoPreferV2 => "Auto (Prefer V2)",
+            Self::VamMoan1 => "VAMMoan 1",
+            Self::VamMoan2 => "VAMMoan 2",
+            Self::Off => "Off",
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoPreferV2 => "auto",
+            Self::VamMoan1 => "vammoan1",
+            Self::VamMoan2 => "vammoan2",
+            Self::Off => "off",
+        }
+    }
+
+    pub const fn cycled(self) -> Self {
+        match self {
+            Self::AutoPreferV2 => Self::VamMoan1,
+            Self::VamMoan1 => Self::VamMoan2,
+            Self::VamMoan2 => Self::Off,
+            Self::Off => Self::AutoPreferV2,
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        let lo = s.trim().to_ascii_lowercase();
+        if lo == "vammoan1" || lo == "v1" || lo == "1" {
+            Self::VamMoan1
+        } else if lo == "vammoan2" || lo == "v2" || lo == "2" {
+            Self::VamMoan2
+        } else if lo == "off" || lo == "disabled" || lo == "none" || lo == "false" {
+            Self::Off
+        } else {
+            Self::AutoPreferV2
+        }
+    }
+}
+
+/// Returns `true` when an archive/bundle filename belongs to **VAMMoan 2** (e.g.
+/// `hazmhox.vammoan2teaser.7.var`, `vamm2teaser.audiobundle`).
+#[inline]
+pub fn is_vammoan2_archive(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.contains("vammoan2")
+        || l.contains("vamm2")
+        || l.contains("vammoan_2")
+        || l.contains("vammoan-2")
+        || l.contains("vam_moan_2")
+}
+
+/// Independent fine-tuning configuration for ONE VAMMoan engine (`VAMMoan 1` or `VAMMoan 2`),
+/// exposed cleanly in separate in-game menu pages & Launcher HTML UI cards!
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VamMoanPackSettings {
+    /// `"auto"` = automatically pick the first natural Female persona (never Male or Robot!),
+    /// or an exact discovered persona display name (e.g. `"Skye"`, `"Emma"`, `"Male 01"`).
+    pub persona: String,
+    /// Pack master volume (`0..=100`, default `85`).
+    pub volume_pct: u32,
+    /// Pitch shift percentage (`75..=130`, default `100` -> `1.00x`).
+    pub pitch_pct: u32,
+    /// Play breathing / panting clips (`true`).
+    pub breathing_enabled: bool,
+    /// Relative volume for breathing clips (`0..=100`, default `75`).
+    pub breathing_vol_pct: u32,
+    /// Play oral / blowjob vocals (`true`).
+    pub blowjob_enabled: bool,
+    /// Minimum moan intensity tier (`0..=4`, default `0`).
+    pub intensity_min: u8,
+    /// Maximum moan intensity tier (`0..=4`, default `4`).
+    pub intensity_max: u8,
+    /// Base moan cadence / cooldown in ms (`600..=4000`, default `1400` -> `1.00x` pacing).
+    pub cadence_ms: u32,
+    /// Play orgasm / climax vocals (`true`).
+    pub orgasm_enabled: bool,
+    /// Play squish / skin-slap SFX (`true`).
+    pub squish_enabled: bool,
+    /// Relative volume for squish / slap SFX (`0..=100`, default `60`).
+    pub squish_vol_pct: u32,
+}
+
+impl Default for VamMoanPackSettings {
+    fn default() -> Self {
+        Self {
+            persona: String::from("auto"),
+            volume_pct: 85,
+            pitch_pct: 100,
+            breathing_enabled: true,
+            breathing_vol_pct: 75,
+            blowjob_enabled: true,
+            intensity_min: 0,
+            intensity_max: 4,
+            cadence_ms: 1400,
+            orgasm_enabled: true,
+            squish_enabled: true,
+            squish_vol_pct: 60,
+        }
+    }
+}
+
+impl VamMoanPackSettings {
+    /// Applies this pack's toggles, intensity `[min..=max]` clamp, and volume multipliers to a
+    /// requested vocal `VoiceBucket`. Returns `Some((mapped_bucket, gain))` or `None` if muted/off.
+    pub fn apply_to_vocal_bucket(&self, bucket: VoiceBucket) -> Option<(VoiceBucket, f32)> {
+        if self.volume_pct == 0 {
+            return None;
+        }
+        let base_vol = (self.volume_pct.min(100) as f32) * 0.01;
+        match bucket {
+            VoiceBucket::Breathing => {
+                if !self.breathing_enabled || self.breathing_vol_pct == 0 {
+                    return None;
+                }
+                let bv = (self.breathing_vol_pct.min(100) as f32) * 0.01;
+                Some((VoiceBucket::Breathing, (base_vol * bv).clamp(0.0, 1.25)))
+            }
+            VoiceBucket::Kissing => Some((VoiceBucket::Kissing, base_vol)),
+            VoiceBucket::Blowjob => {
+                if !self.blowjob_enabled {
+                    return None;
+                }
+                Some((VoiceBucket::Blowjob, base_vol))
+            }
+            VoiceBucket::Orgasm => {
+                if !self.orgasm_enabled {
+                    return None;
+                }
+                Some((VoiceBucket::Orgasm, base_vol))
+            }
+            VoiceBucket::Intensity0
+            | VoiceBucket::Intensity1
+            | VoiceBucket::Intensity2
+            | VoiceBucket::Intensity3
+            | VoiceBucket::Intensity4 => {
+                let lo = self.intensity_min.min(4);
+                let hi = self.intensity_max.min(4);
+                let (min_t, max_t) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                let raw_t = match bucket {
+                    VoiceBucket::Intensity0 => 0u8,
+                    VoiceBucket::Intensity1 => 1,
+                    VoiceBucket::Intensity2 => 2,
+                    VoiceBucket::Intensity3 => 3,
+                    _ => 4,
+                };
+                let clamped = raw_t.clamp(min_t, max_t);
+                let out_b = match clamped {
+                    0 => VoiceBucket::Intensity0,
+                    1 => VoiceBucket::Intensity1,
+                    2 => VoiceBucket::Intensity2,
+                    3 => VoiceBucket::Intensity3,
+                    _ => VoiceBucket::Intensity4,
+                };
+                Some((out_b, base_vol))
+            }
+            VoiceBucket::Squish => None,
+        }
+    }
+
+    #[inline]
+    pub fn scale_cadence_ms(&self, base_ms: u64) -> u64 {
+        let c = self.cadence_ms.clamp(500, 5000) as u64;
+        ((base_ms.saturating_mul(c)) / 1400).clamp(350, 6000)
+    }
+
+    #[inline]
+    pub fn effective_pitch(&self, scene_pitch: f32) -> f32 {
+        let sp = if scene_pitch.is_finite() && scene_pitch > 0.3 {
+            scene_pitch
+        } else {
+            1.0
+        };
+        (sp * (self.pitch_pct.clamp(75, 130) as f32 * 0.01)).clamp(0.55, 1.85)
+    }
+
+    #[inline]
+    pub fn squish_gain(&self) -> f32 {
+        if !self.squish_enabled || self.volume_pct == 0 || self.squish_vol_pct == 0 {
+            0.0
+        } else {
+            ((self.volume_pct.min(100) as f32) * 0.01)
+                * ((self.squish_vol_pct.min(100) as f32) * 0.01)
+                * 0.85
+        }
+    }
+}
+
+/// Discovered voice persona summary inside a VAMMoan 1 or VAMMoan 2 pack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredPersona {
+    pub name: String,
+    pub kind: PersonaKind,
+    pub clip_count: usize,
+    pub bucket_mask: u16,
+}
+
+/// Live UI summary exposed to the in-game menu for VAMMoan 1 & VAMMoan 2 settings pages.
+#[derive(Clone, Debug, Default)]
+pub struct PackUiInfo {
+    pub personas: Vec<(String, PersonaKind)>,
+    pub active_persona: String,
+    pub active_kind: Option<PersonaKind>,
+    pub vocal_clips: usize,
+    pub sfx_clips: usize,
+}
+
+/// Selects the target persona name for a pack:
+/// - If `requested` is not `"auto"` and matches a discovered persona (case-insensitive), picks it!
+/// - Otherwise (`"auto"` or missing), ALWAYS picks the FIRST natural `PersonaKind::Female` persona
+///   (sorted by widest vocal bucket coverage, then name) — NEVER falling into Male or Robot unless
+///   a pack literally contains zero Female voices!
+pub fn select_persona_for_pack(
+    personas: &[DiscoveredPersona],
+    requested: &str,
+) -> Option<(String, PersonaKind)> {
+    if personas.is_empty() {
+        return None;
+    }
+    let req = requested.trim();
+    if !req.is_empty() && !req.eq_ignore_ascii_case("auto") {
+        if let Some(p) = personas.iter().find(|p| p.name.eq_ignore_ascii_case(req)) {
+            return Some((p.name.clone(), p.kind));
+        }
+    }
+    if let Some(f) = personas.iter().find(|p| p.kind == PersonaKind::Female) {
+        return Some((f.name.clone(), f.kind));
+    }
+    personas.first().map(|p| (p.name.clone(), p.kind))
+}
+
 /// Returns `true` when `bundle_or_path` belongs to a shared SFX bundle (e.g.
 /// `voices-shared.voicebundle`, `sfx`, `slap`, `impact`) whose uncategorized clips MUST NEVER
 /// pollute vocal moan buckets!
@@ -810,14 +1117,15 @@ pub fn is_shared_sfx_bundle(bundle_or_path: &str) -> bool {
         || l.contains("impact")
 }
 
-/// Classifies a clip extracted from a known VAMMoan bundle/archive, strictly isolating
-/// `voices-shared` SFX bundles from vocal moan buckets (`Breathing`, `Intensity0..4`, `Orgasm`)!
-pub fn classify_vammoan_clip_with_hints(
+/// Classifies a VAMMoan clip into `(VoiceBucket, persona_name, PersonaKind)` using `voice.jsondb`
+/// hints + Unity `m_Container` paths + filename codes, strictly isolating every voice persona AND
+/// keeping all `psl*`/`sq*`/`sqp*` SFX strictly in `VoiceBucket::Squish`!
+pub fn classify_vammoan_clip_detailed(
     name: &str,
-    jsondb_hints: &[(String, String)],
+    jsondb_hints: &[VoiceHint],
     is_shared_bundle: bool,
     fallback_idx: usize,
-) -> VoiceBucket {
+) -> (VoiceBucket, String, PersonaKind) {
     let base = name.rsplit(['/', '\\', ':']).next().unwrap_or(name);
     let stem = base
         .rsplit_once('.')
@@ -825,28 +1133,42 @@ pub fn classify_vammoan_clip_with_hints(
         .unwrap_or(base)
         .to_ascii_lowercase();
 
-    let hint_bucket = jsondb_hints
-        .iter()
-        .find(|(s, _)| *s == stem)
-        .and_then(|(_, cat)| classify_voice_clip(cat));
-    let direct_bucket = hint_bucket.or_else(|| classify_voice_clip(name));
+    let matched_hint = jsondb_hints.iter().find(|h| h.stem == stem);
+    let hint_bucket = matched_hint.and_then(|h| classify_voice_clip(&h.category));
+    let hint_persona = matched_hint
+        .map(|h| h.persona.as_str())
+        .filter(|p| !p.is_empty());
+
+    // Direct clip name SFX check ALWAYS overrides stale hints so `psl*`/`sq*`/`sqp*` NEVER leak!
+    let direct_name_bucket = classify_voice_clip(name);
+    if direct_name_bucket == Some(VoiceBucket::Squish) || is_sfx_clip_path(name) {
+        return (
+            VoiceBucket::Squish,
+            String::from("Shared SFX"),
+            PersonaKind::SharedSfx,
+        );
+    }
+
+    let (persona, kind) = extract_persona_from_path_or_name(name, hint_persona, is_shared_bundle);
+    let direct_bucket = direct_name_bucket.or(hint_bucket);
 
     if is_shared_bundle {
-        // Shared bundles (e.g. `voices-shared.voicebundle`) contain slaps, squishes, kisses &
-        // mouth SFX — NEVER let them spill into vocal moan/breathing/orgasm buckets!
-        return match direct_bucket {
+        let b = match direct_bucket {
             Some(VoiceBucket::Kissing) => VoiceBucket::Kissing,
             Some(VoiceBucket::Blowjob) => VoiceBucket::Blowjob,
             _ => VoiceBucket::Squish,
         };
+        if b == VoiceBucket::Squish {
+            return (b, String::from("Shared SFX"), PersonaKind::SharedSfx);
+        }
+        return (b, persona, kind);
     }
 
     if let Some(b) = direct_bucket {
-        return b;
+        return (b, persona, kind);
     }
 
-    // Genuinely opaque clip names from a non-shared VOCAL bundle: spread evenly across ALL vocal
-    // tiers (`Breathing`, `Intensity0..4`, `Orgasm`) instead of dumping only into `i1`/`i2`!
+    // Genuinely opaque clip names from a non-shared VOCAL bundle: spread evenly across vocal tiers.
     const VOCAL_FALLBACK: [VoiceBucket; 7] = [
         VoiceBucket::Breathing,
         VoiceBucket::Intensity0,
@@ -856,7 +1178,26 @@ pub fn classify_vammoan_clip_with_hints(
         VoiceBucket::Intensity4,
         VoiceBucket::Orgasm,
     ];
-    VOCAL_FALLBACK[fallback_idx % VOCAL_FALLBACK.len()]
+    (VOCAL_FALLBACK[fallback_idx % VOCAL_FALLBACK.len()], persona, kind)
+}
+
+/// Backward-compatible wrapper returning only the [`VoiceBucket`].
+#[allow(dead_code)]
+pub fn classify_vammoan_clip_with_hints(
+    name: &str,
+    jsondb_hints: &[(String, String)],
+    is_shared_bundle: bool,
+    fallback_idx: usize,
+) -> VoiceBucket {
+    let converted: Vec<VoiceHint> = jsondb_hints
+        .iter()
+        .map(|(s, c)| VoiceHint {
+            stem: s.clone(),
+            category: c.clone(),
+            persona: String::new(),
+        })
+        .collect();
+    classify_vammoan_clip_detailed(name, &converted, is_shared_bundle, fallback_idx).0
 }
 
 /// Maps live paired contact mode (`1=Foreplay, 2=Oral, 3=Vaginal, 4=Anal`) to a fallback
@@ -1148,7 +1489,7 @@ static MUSIC_ENABLED: AtomicBool = AtomicBool::new(true);
 static VOICE_ENABLED: AtomicBool = AtomicBool::new(true);
 static VISF_VAMMOAN_ENABLED: AtomicBool = AtomicBool::new(true);
 static MUSIC_VOL_PCT: AtomicU32 = AtomicU32::new(70);
-static VOICE_VOL_PCT: AtomicU32 = AtomicU32::new(80);
+static VOICE_VOL_PCT: AtomicU32 = AtomicU32::new(85);
 static VOICE_CLIPS_FOUND: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_TRACKS_COUNT: AtomicU32 = AtomicU32::new(0);
 static SPICY_VAMMOAN_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1194,6 +1535,30 @@ pub fn set_voice_volume_pct(pct: u32) {
 }
 
 #[allow(dead_code)]
+pub fn apply_vammoan_config(
+    engine: VamMoanEngineMode,
+    vm1: &VamMoanPackSettings,
+    vm2: &VamMoanPackSettings,
+    roots: &[String],
+) {
+    VOICE_ENABLED.store(engine != VamMoanEngineMode::Off, Ordering::Release);
+    if engine == VamMoanEngineMode::Off {
+        runtime::stop_spicy_audio();
+    }
+    runtime::apply_vammoan_config(engine, vm1, vm2, roots);
+}
+
+#[allow(dead_code)]
+pub fn ensure_voices_scanned(roots: &[String]) {
+    runtime::ensure_voices_scanned(roots);
+}
+
+#[allow(dead_code)]
+pub fn pack_ui_info(pack_idx: usize) -> PackUiInfo {
+    runtime::pack_ui_info(pack_idx)
+}
+
+#[allow(dead_code)]
 pub fn set_playback_speed(speed: f32) {
     runtime::set_speed(speed);
 }
@@ -1222,12 +1587,13 @@ mod runtime {
 
     use crate::fs_scan;
     use crate::unity_voice::{
-        extract_voicebundle_clips_filtered, parse_voice_jsondb_hints, FmodVorbisTable,
+        extract_voicebundle_clips_filtered, parse_voice_jsondb_hints_with_persona,
+        scan_voicebundle_names, FmodVorbisTable,
     };
     use crate::vam_parser::{extract_var_audio_entry, extract_var_voice_assets};
 
-    const MAX_CLIPS_PER_BUCKET: usize = 24;
-    const MAX_SHARED_BJ_CLIPS: usize = 8;
+    const MAX_CLIPS_PER_BUCKET: usize = 20;
+    const MAX_SFX_CLIPS: usize = 24;
     const MAX_VOICE_VAR_BYTES: usize = 384 * 1024 * 1024;
     const MAX_VOICEBUNDLE_BYTES: usize = 256 * 1024 * 1024;
     const MAX_FSB_SCAN_PER_BUNDLE: usize = 8192;
@@ -1616,17 +1982,31 @@ mod runtime {
         Memory(String, Vec<u8>),
     }
 
-    struct VoiceBank {
-        scanned: bool,
+    /// Isolated voice bank for ONE engine (`0` = VAMMoan 1, `1` = VAMMoan 2).
+    /// Strictly keeps ONE selected persona in `buckets[0..9]` (NEVER mixing voices!) and
+    /// pack-level squish/slap SFX in `buckets[9]`.
+    struct PackBank {
+        pack_idx: usize,
+        var_paths: Vec<String>,
+        loose_bundles: Vec<String>,
+        loose_audio: Vec<(String, VoiceBucket, String, PersonaKind)>,
+        personas: Vec<DiscoveredPersona>,
+        loaded_persona: String,
+        loaded_kind: Option<PersonaKind>,
         buckets: [Vec<VoiceSource>; NUM_VOICE_BUCKETS],
         last_picked: [usize; NUM_VOICE_BUCKETS],
-        rng: u64,
     }
 
-    impl VoiceBank {
-        const fn new() -> Self {
+    impl PackBank {
+        const fn new(pack_idx: usize) -> Self {
             Self {
-                scanned: false,
+                pack_idx,
+                var_paths: Vec::new(),
+                loose_bundles: Vec::new(),
+                loose_audio: Vec::new(),
+                personas: Vec::new(),
+                loaded_persona: String::new(),
+                loaded_kind: None,
                 buckets: [
                     Vec::new(),
                     Vec::new(),
@@ -1640,40 +2020,59 @@ mod runtime {
                     Vec::new(),
                 ],
                 last_picked: [usize::MAX; NUM_VOICE_BUCKETS],
-                rng: 0x9E37_79B9_7F4A_7C15,
             }
         }
 
-        fn next_rand(&mut self) -> usize {
-            let mut x = self.rng;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            self.rng = x;
-            x as usize
+        fn clear_loaded(&mut self) {
+            for b in &mut self.buckets {
+                b.clear();
+            }
+            self.last_picked = [usize::MAX; NUM_VOICE_BUCKETS];
+            self.loaded_persona.clear();
+            self.loaded_kind = None;
         }
 
-        fn bucket_cap(bucket: VoiceBucket, is_shared: bool) -> usize {
-            if is_shared && bucket == VoiceBucket::Blowjob {
-                MAX_SHARED_BJ_CLIPS
-            } else {
-                MAX_CLIPS_PER_BUCKET
+        fn vocal_count(&self) -> usize {
+            self.buckets[0..9].iter().map(|v| v.len()).sum()
+        }
+
+        fn sfx_count(&self) -> usize {
+            self.buckets[VoiceBucket::Squish as usize].len()
+        }
+
+        fn total_count(&self) -> usize {
+            self.vocal_count() + self.sfx_count()
+        }
+
+        fn record_persona(&mut self, name: &str, kind: PersonaKind, bucket: VoiceBucket) {
+            if kind == PersonaKind::SharedSfx || bucket == VoiceBucket::Squish {
+                return;
+            }
+            let bit = 1u16 << (bucket as usize);
+            if let Some(p) = self.personas.iter_mut().find(|p| p.name.eq_ignore_ascii_case(name)) {
+                p.clip_count += 1;
+                p.bucket_mask |= bit;
+            } else if self.personas.len() < 64 {
+                self.personas.push(DiscoveredPersona {
+                    name: String::from(name),
+                    kind,
+                    clip_count: 1,
+                    bucket_mask: bit,
+                });
             }
         }
 
-        fn push_memory_clip(
-            &mut self,
-            bucket: VoiceBucket,
-            is_shared: bool,
-            name: String,
-            bytes: Vec<u8>,
-        ) -> bool {
-            let bi = bucket as usize;
-            if self.buckets[bi].len() >= Self::bucket_cap(bucket, is_shared) {
-                return false;
-            }
-            self.buckets[bi].push(VoiceSource::Memory(name, bytes));
-            true
+        fn sort_personas(&mut self) {
+            // Natural Female voices FIRST (richest vocal bucket coverage first, then alphabetical),
+            // followed by Male, then Robot/FX!
+            self.personas.sort_by(|a, b| {
+                a.kind
+                    .sort_rank()
+                    .cmp(&b.kind.sort_rank())
+                    .then_with(|| b.bucket_mask.count_ones().cmp(&a.bucket_mask.count_ones()))
+                    .then_with(|| b.clip_count.cmp(&a.clip_count))
+                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            });
         }
 
         fn sample_names_summary(&self) -> String {
@@ -1699,240 +2098,216 @@ mod runtime {
             parts.join(" ")
         }
 
-        fn ensure_scanned(&mut self, roots: &[String]) {
-            if self.scanned {
-                return;
+        fn push_memory_clip(&mut self, bucket: VoiceBucket, name: String, bytes: Vec<u8>) -> bool {
+            let bi = bucket as usize;
+            let cap = if bucket == VoiceBucket::Squish {
+                MAX_SFX_CLIPS
+            } else {
+                MAX_CLIPS_PER_BUCKET
+            };
+            if self.buckets[bi].len() >= cap {
+                return false;
             }
-            self.scanned = true;
-            let mut total = 0usize;
-            let mut vorbis_tbl: Option<FmodVorbisTable> = None;
+            self.buckets[bi].push(VoiceSource::Memory(name, bytes));
+            true
+        }
 
-            for r in roots {
-                let base = r.trim_end_matches(['\\', '/']);
-                // 1. Loose audio clips in `voices/`, `vammoan/`, `VAMMoan/`, `Custom/Scripts/VAMMoan/`
-                for sub in ["voices", "vammoan", "VAMMoan", "Custom\\Scripts\\VAMMoan"] {
-                    let dir = format!("{base}\\{sub}");
-                    let mut files = Vec::new();
-                    fs_scan::scan_audio_files_recursive(&dir, 4, &mut files);
-                    for f in files {
-                        if let Some(b) = classify_voice_clip(&f.path) {
-                            if self.buckets[b as usize].len() < MAX_CLIPS_PER_BUCKET {
-                                self.buckets[b as usize].push(VoiceSource::FilePath(f.path));
-                                total += 1;
-                            }
-                        }
+        /// Loads ONLY `target_persona` (isolated 1-voice vocal pool!) + pack `Squish` SFX from
+        /// this pack's discovered `.var` archives & loose files.
+        fn load_persona_audio(
+            &mut self,
+            target_persona: &str,
+            target_kind: PersonaKind,
+            vorbis_tbl: &mut Option<FmodVorbisTable>,
+        ) {
+            self.clear_loaded();
+            self.loaded_persona = String::from(target_persona);
+            self.loaded_kind = Some(target_kind);
+
+            // 1. Loose audio files (V1 `voices/` folder)
+            let loose_copy = self.loose_audio.clone();
+            for (path, b, persona, kind) in loose_copy {
+                let accept = if b == VoiceBucket::Squish {
+                    true
+                } else {
+                    persona.eq_ignore_ascii_case(target_persona) && kind == target_kind
+                };
+                if accept {
+                    let bi = b as usize;
+                    let cap = if b == VoiceBucket::Squish { MAX_SFX_CLIPS } else { MAX_CLIPS_PER_BUCKET };
+                    if self.buckets[bi].len() < cap {
+                        self.buckets[bi].push(VoiceSource::FilePath(path));
                     }
                 }
+            }
 
-                // 2. Loose UnityFS `.voicebundle`/`.audiobundle`/`.assetbundle`/`.fsb` files
-                //    sorted with vocal bundles FIRST and `shared`/`sfx` bundles LAST!
-                let mut loose_bundles = Vec::new();
-                fs_scan::scan_voicebundle_files_recursive(base, 4, &mut loose_bundles);
-                loose_bundles.sort_by_key(|f| if is_shared_sfx_bundle(&f.path) { 1u8 } else { 0u8 });
-                for bf in loose_bundles {
-                    if let Some(bb) = fs_scan::read_file_bytes(&bf.path, MAX_VOICEBUNDLE_BYTES) {
-                        if vorbis_tbl.is_none() {
-                            vorbis_tbl = FmodVorbisTable::load();
-                        }
-                        if let Some(ref tbl) = vorbis_tbl {
-                            let is_shared = is_shared_sfx_bundle(&bf.path);
-                            let mut pending_counts = [0usize; NUM_VOICE_BUCKETS];
-                            for bi in 0..NUM_VOICE_BUCKETS {
-                                pending_counts[bi] = self.buckets[bi].len();
-                            }
-                            let mut seen_idx = 0usize;
-                            let (fsb_seen, clips) = extract_voicebundle_clips_filtered(
-                                &bb,
-                                &bf.stem,
+            // 2. Loose UnityFS bundles
+            let loose_bundles = self.loose_bundles.clone();
+            for bpath in loose_bundles {
+                if let Some(bb) = fs_scan::read_file_bytes(&bpath, MAX_VOICEBUNDLE_BYTES) {
+                    if vorbis_tbl.is_none() {
+                        *vorbis_tbl = FmodVorbisTable::load();
+                    }
+                    if let Some(ref tbl) = *vorbis_tbl {
+                        self.extract_bundle_for_persona(
+                            &bb,
+                            &bpath,
+                            &[],
+                            is_shared_sfx_bundle(&bpath),
+                            target_persona,
+                            target_kind,
+                            tbl,
+                        );
+                    }
+                }
+            }
+
+            // 3. `.var` archives belonging to this pack (VAMMoan 1 OR VAMMoan 2)
+            let vars = self.var_paths.clone();
+            for vpath in vars {
+                let Some(vb) = fs_scan::read_file_bytes(&vpath, MAX_VOICE_VAR_BYTES) else {
+                    continue;
+                };
+                let assets = extract_var_voice_assets(&vb, MAX_VOICEBUNDLE_BYTES);
+                let mut hints: Vec<VoiceHint> = Vec::new();
+                for (_, jb) in &assets.hint_files {
+                    hints.extend(parse_voice_jsondb_hints_with_persona(jb));
+                }
+                if !assets.bundles.is_empty() {
+                    if vorbis_tbl.is_none() {
+                        *vorbis_tbl = FmodVorbisTable::load();
+                    }
+                    if let Some(ref tbl) = *vorbis_tbl {
+                        for (bname, bbytes) in &assets.bundles {
+                            let is_shared = is_shared_sfx_bundle(bname);
+                            self.extract_bundle_for_persona(
+                                bbytes,
+                                bname,
+                                &hints,
+                                is_shared,
+                                target_persona,
+                                target_kind,
                                 tbl,
-                                MAX_FSB_SCAN_PER_BUNDLE,
-                                |cname| {
-                                    let b = classify_vammoan_clip_with_hints(
-                                        cname,
-                                        &[],
-                                        is_shared,
-                                        seen_idx,
-                                    );
-                                    seen_idx += 1;
-                                    let bi = b as usize;
-                                    if pending_counts[bi] < Self::bucket_cap(b, is_shared) {
-                                        pending_counts[bi] += 1;
-                                        Some(b)
-                                    } else {
-                                        None
-                                    }
-                                },
-                            );
-                            let mut loaded = 0usize;
-                            for (cname, cbytes, b) in clips {
-                                if self.push_memory_clip(b, is_shared, cname, cbytes) {
-                                    total += 1;
-                                    loaded += 1;
-                                }
-                            }
-                            viper::log!(
-                                "vam-anim: unpacked loose bundle '{}' (shared={is_shared} fsb={fsb_seen} loaded={loaded})",
-                                bf.file_name
                             );
                         }
                     }
                 }
-
-                // 3. Dropped `*vammoan*.var` / `*voice*.var` / `*moan*.var` packages (supporting BOTH
-                //    VAMMoan v1 `hazmhox.vammoan.*.var` AND VAMMoan v2 `hazmhox.vammoan2teaser.*.var`!)
-                let mut vars = Vec::new();
-                fs_scan::scan_var_files_recursive(base, 2, &mut vars);
-                for vf in vars {
-                    let lo = vf.file_name.to_ascii_lowercase();
-                    if !(lo.contains("vammoan") || lo.contains("voice") || lo.contains("moan")) {
-                        continue;
-                    }
-                    let Some(vb) = fs_scan::read_file_bytes(&vf.path, MAX_VOICE_VAR_BYTES) else {
-                        viper::log!(
-                            "vam-anim: could not read voice archive '{}' ({} MB > cap)",
-                            vf.file_name,
-                            vf.size / (1024 * 1024)
-                        );
-                        continue;
-                    };
-
-                    let assets = extract_var_voice_assets(&vb, MAX_VOICEBUNDLE_BYTES);
-                    let mut hints: Vec<(String, String)> = Vec::new();
-                    for (_, jb) in &assets.hint_files {
-                        hints.extend(parse_voice_jsondb_hints(jb));
-                    }
-
-                    let mut var_fsb_found = 0usize;
-                    let mut var_loaded_vocal = 0usize;
-                    let mut var_loaded_sfx = 0usize;
-                    if !assets.bundles.is_empty() {
-                        if vorbis_tbl.is_none() {
-                            vorbis_tbl = FmodVorbisTable::load();
-                        }
-                        if let Some(ref tbl) = vorbis_tbl {
-                            for (bname, bbytes) in &assets.bundles {
-                                let is_shared = is_shared_sfx_bundle(bname);
-                                let mut pending_counts = [0usize; NUM_VOICE_BUCKETS];
-                                for bi in 0..NUM_VOICE_BUCKETS {
-                                    pending_counts[bi] = self.buckets[bi].len();
-                                }
-                                let mut seen_idx = 0usize;
-                                let (fsb_seen, extracted) = extract_voicebundle_clips_filtered(
-                                    bbytes,
-                                    bname,
-                                    tbl,
-                                    MAX_FSB_SCAN_PER_BUNDLE,
-                                    |cname| {
-                                        let b = classify_vammoan_clip_with_hints(
-                                            cname,
-                                            &hints,
-                                            is_shared,
-                                            seen_idx,
-                                        );
-                                        seen_idx += 1;
-                                        let bi = b as usize;
-                                        if pending_counts[bi] < Self::bucket_cap(b, is_shared) {
-                                            pending_counts[bi] += 1;
-                                            Some(b)
-                                        } else {
-                                            None
-                                        }
-                                    },
-                                );
-                                var_fsb_found += fsb_seen;
-                                let mut b_loaded = 0usize;
-                                for (cname, cbytes, b) in extracted {
-                                    if self.push_memory_clip(b, is_shared, cname, cbytes) {
-                                        total += 1;
-                                        b_loaded += 1;
-                                        if b == VoiceBucket::Squish {
-                                            var_loaded_sfx += 1;
-                                        } else {
-                                            var_loaded_vocal += 1;
-                                        }
-                                    }
-                                }
-                                viper::log!(
-                                    "vam-anim:   bundle '{}' (shared={is_shared} fsb={fsb_seen} loaded={b_loaded})",
-                                    bname
-                                );
-                            }
-                        }
-                    }
-
-                    // Also accept any direct `.ogg`/`.mp3`/`.wav` entries (or carved raw streams).
-                    let mut direct = assets.direct_audio;
-                    if direct.is_empty() && assets.bundles.is_empty() {
-                        direct = carve_embedded_audio_streams(&vb, &vf.stem, 64);
-                    }
-                    for (idx, (ename, bytes)) in direct.into_iter().enumerate() {
-                        let is_shared = is_shared_sfx_bundle(&ename);
-                        let b = classify_vammoan_clip_with_hints(&ename, &hints, is_shared, idx);
-                        if self.push_memory_clip(b, is_shared, ename, bytes) {
-                            total += 1;
-                            if b == VoiceBucket::Squish {
-                                var_loaded_sfx += 1;
-                            } else {
-                                var_loaded_vocal += 1;
-                            }
-                        }
-                    }
-
-                    let var_loaded = var_loaded_vocal + var_loaded_sfx;
-                    if var_loaded == 0 {
-                        viper::log!(
-                            "vam-anim: scanned '{}' ({} MB | bundles={} hints={} fsb_clips={} loaded=0 | {})",
-                            vf.file_name,
-                            vf.size / (1024 * 1024),
-                            assets.bundles.len(),
-                            hints.len(),
-                            var_fsb_found,
-                            assets.entry_summary
-                        );
+                let mut direct = assets.direct_audio;
+                if direct.is_empty() && assets.bundles.is_empty() {
+                    direct = carve_embedded_audio_streams(&vb, &vpath, 64);
+                }
+                for (idx, (ename, bytes)) in direct.into_iter().enumerate() {
+                    let is_shared = is_shared_sfx_bundle(&ename);
+                    let (b, persona, kind) =
+                        classify_vammoan_clip_detailed(&ename, &hints, is_shared, idx);
+                    let accept = if b == VoiceBucket::Squish {
+                        true
+                    } else if is_shared {
+                        (b == VoiceBucket::Blowjob || b == VoiceBucket::Kissing)
+                            && (kind == target_kind || kind == PersonaKind::SharedSfx)
+                            && self.buckets[b as usize].len() < 8
                     } else {
-                        viper::log!(
-                            "vam-anim: scanned '{}' ({} MB | bundles={} hints={} fsb_clips={} loaded={} | vocal={} sfx={})",
-                            vf.file_name,
-                            vf.size / (1024 * 1024),
-                            assets.bundles.len(),
-                            hints.len(),
-                            var_fsb_found,
-                            var_loaded,
-                            var_loaded_vocal,
-                            var_loaded_sfx
-                        );
+                        persona.eq_ignore_ascii_case(target_persona)
+                    };
+                    if accept {
+                        let _ = self.push_memory_clip(b, ename, bytes);
                     }
                 }
             }
-            VOICE_CLIPS_FOUND.store(total as u32, Ordering::Relaxed);
-            if total > 0 {
-                LOGGED_SPICY_NO_VOICES.store(false, Ordering::Relaxed);
-                let vocal_total: usize = self.buckets[0..9].iter().map(|v| v.len()).sum();
-                let sfx_total = self.buckets[9].len();
-                viper::log!(
-                    "vam-anim: VAMMoan voice bank ready ({total} clips: vocal={vocal_total} sfx={sfx_total} | br={} ks={} bj={} i0={} i1={} i2={} i3={} i4={} og={} sq={})",
-                    self.buckets[0].len(),
-                    self.buckets[1].len(),
-                    self.buckets[2].len(),
-                    self.buckets[3].len(),
-                    self.buckets[4].len(),
-                    self.buckets[5].len(),
-                    self.buckets[6].len(),
-                    self.buckets[7].len(),
-                    self.buckets[8].len(),
-                    self.buckets[9].len(),
-                );
-                viper::log!("vam-anim: VAMMoan samples: {}", self.sample_names_summary());
+
+            let label = if self.pack_idx == 0 { "VAMMoan 1" } else { "VAMMoan 2" };
+            let persona_list: Vec<String> = self
+                .personas
+                .iter()
+                .take(12)
+                .map(|p| format!("{}({})", p.name, p.kind.short_tag()))
+                .collect();
+            viper::log!(
+                "vam-anim: {label} ready: persona='{}' ({}) [{} personas: {}] | {} clips (vocal={} sfx={} | br={} ks={} bj={} i0={} i1={} i2={} i3={} i4={} og={} sq={})",
+                self.loaded_persona,
+                target_kind.short_tag(),
+                self.personas.len(),
+                persona_list.join(", "),
+                self.total_count(),
+                self.vocal_count(),
+                self.sfx_count(),
+                self.buckets[0].len(),
+                self.buckets[1].len(),
+                self.buckets[2].len(),
+                self.buckets[3].len(),
+                self.buckets[4].len(),
+                self.buckets[5].len(),
+                self.buckets[6].len(),
+                self.buckets[7].len(),
+                self.buckets[8].len(),
+                self.buckets[9].len(),
+            );
+            if self.total_count() > 0 {
+                viper::log!("vam-anim: {label} samples: {}", self.sample_names_summary());
             }
         }
 
-        fn pick_clip(&mut self, bucket: VoiceBucket) -> Option<(String, Vec<u8>)> {
+        fn extract_bundle_for_persona(
+            &mut self,
+            bbytes: &[u8],
+            bname: &str,
+            hints: &[VoiceHint],
+            is_shared: bool,
+            target_persona: &str,
+            target_kind: PersonaKind,
+            tbl: &FmodVorbisTable,
+        ) {
+            let mut pending = [0usize; NUM_VOICE_BUCKETS];
+            for bi in 0..NUM_VOICE_BUCKETS {
+                pending[bi] = self.buckets[bi].len();
+            }
+            let mut seen_idx = 0usize;
+            let (_, extracted) = extract_voicebundle_clips_filtered(
+                bbytes,
+                bname,
+                tbl,
+                MAX_FSB_SCAN_PER_BUNDLE,
+                |cname| {
+                    let (b, persona, kind) =
+                        classify_vammoan_clip_detailed(cname, hints, is_shared, seen_idx);
+                    seen_idx += 1;
+                    let bi = b as usize;
+                    let (accept, cap) = if b == VoiceBucket::Squish {
+                        (true, MAX_SFX_CLIPS)
+                    } else if is_shared {
+                        // Shared bundles supply gender-matched BJ/Kiss fallbacks only (never
+                        // leaking male `m-bj*` into a Female persona!).
+                        let ok = (b == VoiceBucket::Blowjob || b == VoiceBucket::Kissing)
+                            && (kind == target_kind || kind == PersonaKind::SharedSfx);
+                        (ok, 10)
+                    } else {
+                        (persona.eq_ignore_ascii_case(target_persona), MAX_CLIPS_PER_BUCKET)
+                    };
+                    if accept && pending[bi] < cap {
+                        pending[bi] += 1;
+                        Some(b)
+                    } else {
+                        None
+                    }
+                },
+            );
+            for (cname, cbytes, b) in extracted {
+                let _ = self.push_memory_clip(b, cname, cbytes);
+            }
+        }
+
+        fn pick_clip(&mut self, bucket: VoiceBucket, rng: &mut u64) -> Option<(String, Vec<u8>)> {
             let bi = bucket as usize;
             let n = self.buckets[bi].len();
             if n == 0 {
                 return None;
             }
-            let mut idx = self.next_rand() % n;
+            let mut x = *rng;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *rng = x;
+            let mut idx = (x as usize) % n;
             if n > 1 && idx == self.last_picked[bi] {
                 idx = (idx + 1) % n;
             }
@@ -1947,8 +2322,12 @@ mod runtime {
         }
 
         /// Picks a vocal clip from `bucket`, falling back cleanly along nearest-neighbor VOCAL
-        /// buckets and NEVER falling back to `VoiceBucket::Squish`!
-        fn pick_vocal_with_fallback(&mut self, bucket: VoiceBucket) -> Option<(String, Vec<u8>)> {
+        /// buckets of THIS SAME isolated persona (NEVER mixing personas or falling back to Squish!).
+        fn pick_vocal_with_fallback(
+            &mut self,
+            bucket: VoiceBucket,
+            rng: &mut u64,
+        ) -> Option<(String, Vec<u8>)> {
             let order: &[VoiceBucket] = match bucket {
                 VoiceBucket::Breathing => &[
                     VoiceBucket::Breathing,
@@ -2007,11 +2386,305 @@ mod runtime {
                 VoiceBucket::Squish => &[VoiceBucket::Squish],
             };
             for &b in order {
-                if let Some(hit) = self.pick_clip(b) {
+                if let Some(hit) = self.pick_clip(b, rng) {
                     return Some(hit);
                 }
             }
             None
+        }
+
+        fn ui_info(&self) -> PackUiInfo {
+            PackUiInfo {
+                personas: self.personas.iter().map(|p| (p.name.clone(), p.kind)).collect(),
+                active_persona: self.loaded_persona.clone(),
+                active_kind: self.loaded_kind,
+                vocal_clips: self.vocal_count(),
+                sfx_clips: self.sfx_count(),
+            }
+        }
+    }
+
+    struct VoiceBank {
+        scanned: bool,
+        engine_mode: VamMoanEngineMode,
+        settings: [VamMoanPackSettings; 2],
+        packs: [PackBank; 2],
+        rng: u64,
+    }
+
+    impl VoiceBank {
+        fn new() -> Self {
+            Self {
+                scanned: false,
+                engine_mode: VamMoanEngineMode::AutoPreferV2,
+                settings: [VamMoanPackSettings::default(), VamMoanPackSettings::default()],
+                packs: [PackBank::new(0), PackBank::new(1)],
+                rng: 0x9E37_79B9_7F4A_7C15,
+            }
+        }
+
+        fn active_pack_idx(&self) -> Option<usize> {
+            match self.engine_mode {
+                VamMoanEngineMode::Off => None,
+                VamMoanEngineMode::VamMoan1 => {
+                    (self.packs[0].total_count() > 0).then_some(0)
+                }
+                VamMoanEngineMode::VamMoan2 => {
+                    (self.packs[1].total_count() > 0).then_some(1)
+                }
+                VamMoanEngineMode::AutoPreferV2 => {
+                    if self.packs[1].vocal_count() > 0 {
+                        Some(1)
+                    } else if self.packs[0].total_count() > 0 {
+                        Some(0)
+                    } else if self.packs[1].total_count() > 0 {
+                        Some(1)
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+
+        fn update_voice_counts(&self) {
+            let total = self.packs[0].total_count() + self.packs[1].total_count();
+            VOICE_CLIPS_FOUND.store(total as u32, Ordering::Relaxed);
+            if total > 0 {
+                LOGGED_SPICY_NO_VOICES.store(false, Ordering::Relaxed);
+            }
+            if let Some(pi) = self.active_pack_idx() {
+                VOICE_VOL_PCT.store(self.settings[pi].volume_pct.min(100), Ordering::Release);
+            }
+        }
+
+        fn ensure_scanned(&mut self, roots: &[String]) {
+            if self.scanned {
+                return;
+            }
+            self.scanned = true;
+            let mut vorbis_tbl: Option<FmodVorbisTable> = None;
+
+            for r in roots {
+                let base = r.trim_end_matches(['\\', '/']);
+
+                // 1. Loose audio files -> VAMMoan 1 (`packs[0]`)
+                for sub in ["voices", "vammoan", "VAMMoan", "Custom\\Scripts\\VAMMoan"] {
+                    let dir = format!("{base}\\{sub}");
+                    let mut files = Vec::new();
+                    fs_scan::scan_audio_files_recursive(&dir, 4, &mut files);
+                    for f in files {
+                        if let Some(b) = classify_voice_clip(&f.path) {
+                            let (persona, kind) =
+                                extract_persona_from_path_or_name(&f.path, None, false);
+                            self.packs[0].record_persona(&persona, kind, b);
+                            self.packs[0].loose_audio.push((f.path, b, persona, kind));
+                        }
+                    }
+                }
+
+                // 2. Loose UnityFS bundles -> V1 or V2 by filename
+                let mut loose_bundles = Vec::new();
+                fs_scan::scan_voicebundle_files_recursive(base, 4, &mut loose_bundles);
+                loose_bundles.sort_by_key(|f| if is_shared_sfx_bundle(&f.path) { 1u8 } else { 0u8 });
+                for bf in loose_bundles {
+                    let pi = usize::from(is_vammoan2_archive(&bf.file_name));
+                    if let Some(bb) = fs_scan::read_file_bytes(&bf.path, MAX_VOICEBUNDLE_BYTES) {
+                        if vorbis_tbl.is_none() {
+                            vorbis_tbl = FmodVorbisTable::load();
+                        }
+                        if let Some(ref tbl) = vorbis_tbl {
+                            let is_shared = is_shared_sfx_bundle(&bf.path);
+                            let (_, names, _) = scan_voicebundle_names(
+                                &bb,
+                                &bf.stem,
+                                tbl,
+                                MAX_FSB_SCAN_PER_BUNDLE,
+                            );
+                            for (idx, cname) in names.iter().enumerate() {
+                                let (b, persona, kind) =
+                                    classify_vammoan_clip_detailed(cname, &[], is_shared, idx);
+                                if !is_shared {
+                                    self.packs[pi].record_persona(&persona, kind, b);
+                                }
+                            }
+                            self.packs[pi].loose_bundles.push(bf.path);
+                        }
+                    }
+                }
+
+                // 3. Dropped `*vammoan*.var` / `*voice*.var` / `*moan*.var` archives, cleanly
+                //    routed into VAMMoan 1 (`packs[0]`) vs VAMMoan 2 (`packs[1]`)!
+                let mut vars = Vec::new();
+                fs_scan::scan_var_files_recursive(base, 2, &mut vars);
+                for vf in vars {
+                    let lo = vf.file_name.to_ascii_lowercase();
+                    if !(lo.contains("vammoan") || lo.contains("voice") || lo.contains("moan")) {
+                        continue;
+                    }
+                    let pi = usize::from(is_vammoan2_archive(&vf.file_name));
+                    let Some(vb) = fs_scan::read_file_bytes(&vf.path, MAX_VOICE_VAR_BYTES) else {
+                        viper::log!(
+                            "vam-anim: could not read voice archive '{}' ({} MB > cap)",
+                            vf.file_name,
+                            vf.size / (1024 * 1024)
+                        );
+                        continue;
+                    };
+
+                    let assets = extract_var_voice_assets(&vb, MAX_VOICEBUNDLE_BYTES);
+                    let mut hints: Vec<VoiceHint> = Vec::new();
+                    for (_, jb) in &assets.hint_files {
+                        hints.extend(parse_voice_jsondb_hints_with_persona(jb));
+                    }
+
+                    let mut var_fsb_found = 0usize;
+                    let mut sample_paths: Vec<String> = Vec::new();
+                    if !assets.bundles.is_empty() {
+                        if vorbis_tbl.is_none() {
+                            vorbis_tbl = FmodVorbisTable::load();
+                        }
+                        if let Some(ref tbl) = vorbis_tbl {
+                            for (bname, bbytes) in &assets.bundles {
+                                let is_shared = is_shared_sfx_bundle(bname);
+                                let (fsb_seen, names, containers) = scan_voicebundle_names(
+                                    bbytes,
+                                    bname,
+                                    tbl,
+                                    MAX_FSB_SCAN_PER_BUNDLE,
+                                );
+                                var_fsb_found += fsb_seen;
+                                if sample_paths.len() < 4 {
+                                    for c in containers {
+                                        if sample_paths.len() < 4 {
+                                            sample_paths.push(c);
+                                        }
+                                    }
+                                }
+                                for (idx, cname) in names.iter().enumerate() {
+                                    let (b, persona, kind) = classify_vammoan_clip_detailed(
+                                        cname,
+                                        &hints,
+                                        is_shared,
+                                        idx,
+                                    );
+                                    if !is_shared {
+                                        self.packs[pi].record_persona(&persona, kind, b);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    for (idx, (ename, _)) in assets.direct_audio.iter().enumerate() {
+                        let is_shared = is_shared_sfx_bundle(ename);
+                        let (b, persona, kind) =
+                            classify_vammoan_clip_detailed(ename, &hints, is_shared, idx);
+                        if !is_shared {
+                            self.packs[pi].record_persona(&persona, kind, b);
+                        }
+                    }
+
+                    self.packs[pi].var_paths.push(vf.path.clone());
+                    let tag = if pi == 0 { "V1" } else { "V2" };
+                    viper::log!(
+                        "vam-anim: discovered {tag} archive '{}' ({} MB | bundles={} hints={} fsb={} personas={} | paths=[{}])",
+                        vf.file_name,
+                        vf.size / (1024 * 1024),
+                        assets.bundles.len(),
+                        hints.len(),
+                        var_fsb_found,
+                        self.packs[pi].personas.len(),
+                        sample_paths.join(", ")
+                    );
+                }
+            }
+
+            // Sort personas Female-first and load ONLY the selected persona for V1 and V2!
+            for pi in 0..2 {
+                self.packs[pi].sort_personas();
+                let req = self.settings[pi].persona.clone();
+                if let Some((pname, pkind)) =
+                    select_persona_for_pack(&self.packs[pi].personas, &req)
+                {
+                    self.packs[pi].load_persona_audio(&pname, pkind, &mut vorbis_tbl);
+                } else if !self.packs[pi].var_paths.is_empty()
+                    || !self.packs[pi].loose_bundles.is_empty()
+                {
+                    self.packs[pi].load_persona_audio("Default Female", PersonaKind::Female, &mut vorbis_tbl);
+                }
+            }
+            self.update_voice_counts();
+        }
+
+        fn apply_config(
+            &mut self,
+            engine: VamMoanEngineMode,
+            vm1: &VamMoanPackSettings,
+            vm2: &VamMoanPackSettings,
+            _roots: &[String],
+        ) {
+            self.engine_mode = engine;
+            self.settings[0] = vm1.clone();
+            self.settings[1] = vm2.clone();
+
+            if self.scanned {
+                let mut vorbis_tbl: Option<FmodVorbisTable> = None;
+                for pi in 0..2 {
+                    if self.packs[pi].personas.is_empty() {
+                        continue;
+                    }
+                    let req = self.settings[pi].persona.clone();
+                    if let Some((pname, pkind)) =
+                        select_persona_for_pack(&self.packs[pi].personas, &req)
+                    {
+                        if !self.packs[pi].loaded_persona.eq_ignore_ascii_case(&pname) {
+                            self.packs[pi].load_persona_audio(&pname, pkind, &mut vorbis_tbl);
+                        }
+                    }
+                }
+            }
+            self.update_voice_counts();
+        }
+
+        fn pick_active_vocal(
+            &mut self,
+            raw_bucket: VoiceBucket,
+            scene_pitch: f32,
+            base_cadence_ms: u64,
+        ) -> Option<(String, Vec<u8>, f32, f32, u64)> {
+            let pi = self.active_pack_idx()?;
+            let cfg = self.settings[pi].clone();
+            let (mapped_bucket, abs_gain) = cfg.apply_to_vocal_bucket(raw_bucket)?;
+            // Relative gain because `mixer.voice_vol` already applies `cfg.volume_pct * 0.01`.
+            let pack_vol = (cfg.volume_pct.max(1) as f32) * 0.01;
+            let rel_gain = (abs_gain / pack_vol).clamp(0.05, 1.25);
+            let pitch = cfg.effective_pitch(scene_pitch);
+            let cadence = cfg.scale_cadence_ms(base_cadence_ms);
+            let (name, bytes) = self.packs[pi].pick_vocal_with_fallback(mapped_bucket, &mut self.rng)?;
+            Some((name, bytes, rel_gain, pitch, cadence))
+        }
+
+        fn active_cadence_ms(&self, base_cadence_ms: u64) -> Option<u64> {
+            let pi = self.active_pack_idx()?;
+            Some(self.settings[pi].scale_cadence_ms(base_cadence_ms))
+        }
+
+        fn pick_active_squish(&mut self) -> Option<(String, Vec<u8>, f32)> {
+            let pi = self.active_pack_idx()?;
+            let cfg = &self.settings[pi];
+            let abs_gain = cfg.squish_gain();
+            if abs_gain <= 0.001 {
+                return None;
+            }
+            let pack_vol = (cfg.volume_pct.max(1) as f32) * 0.01;
+            let rel_gain = (abs_gain / pack_vol).clamp(0.05, 1.0);
+            // Prefer active pack's own Squish SFX, falling back to the other pack's Squish SFX
+            // (SFX are voice-independent skin/wet sounds!).
+            let other = 1 - pi;
+            let hit = self.packs[pi]
+                .pick_clip(VoiceBucket::Squish, &mut self.rng)
+                .or_else(|| self.packs[other].pick_clip(VoiceBucket::Squish, &mut self.rng))?;
+            Some((hit.0, hit.1, rel_gain))
         }
     }
 
@@ -2047,15 +2720,51 @@ mod runtime {
     struct SessionCell {
         session: UnsafeCell<Option<ActiveAudioSession>>,
         spicy: UnsafeCell<Option<SpicyAudioSession>>,
-        voices: UnsafeCell<VoiceBank>,
+        voices: UnsafeCell<Option<VoiceBank>>,
     }
     unsafe impl Sync for SessionCell {}
 
     static SESSION: SessionCell = SessionCell {
         session: UnsafeCell::new(None),
         spicy: UnsafeCell::new(None),
-        voices: UnsafeCell::new(VoiceBank::new()),
+        voices: UnsafeCell::new(None),
     };
+
+    unsafe fn voice_bank_mut() -> &'static mut VoiceBank {
+        let slot = &mut *SESSION.voices.get();
+        slot.get_or_insert_with(VoiceBank::new)
+    }
+
+    pub fn apply_vammoan_config(
+        engine: VamMoanEngineMode,
+        vm1: &VamMoanPackSettings,
+        vm2: &VamMoanPackSettings,
+        roots: &[String],
+    ) {
+        unsafe {
+            let vb = voice_bank_mut();
+            vb.apply_config(engine, vm1, vm2, roots);
+        }
+        push_options();
+    }
+
+    pub fn ensure_voices_scanned(roots: &[String]) {
+        unsafe {
+            let vb = voice_bank_mut();
+            vb.ensure_scanned(roots);
+        }
+        push_options();
+    }
+
+    pub fn pack_ui_info(pack_idx: usize) -> PackUiInfo {
+        if pack_idx >= 2 {
+            return PackUiInfo::default();
+        }
+        unsafe {
+            let vb = voice_bank_mut();
+            vb.packs[pack_idx].ui_info()
+        }
+    }
 
     fn resolve_audio_bytes(sess: &mut ActiveAudioSession, clip_name: &str) -> Option<(String, Vec<u8>)> {
         let url_hint = sess
@@ -2164,7 +2873,7 @@ mod runtime {
         stop_all();
         let has_explicit_moan = !moan_events.is_empty();
         unsafe {
-            let vb = &mut *SESSION.voices.get();
+            let vb = voice_bank_mut();
             vb.ensure_scanned(roots);
         }
         let voices_avail = VOICE_CLIPS_FOUND.load(Ordering::Relaxed) > 0;
@@ -2301,23 +3010,26 @@ mod runtime {
             };
 
             if let Some(bucket) = VoiceBucket::from_moan_state(eff_state) {
-                if !VOICE_SLOT_BUSY.load(Ordering::Relaxed)
-                    && now_ms.saturating_sub(sess.last_voice_ms) >= bucket.cadence_ms()
-                {
-                    let vb = unsafe { &mut *SESSION.voices.get() };
-                    let picked = vb.pick_vocal_with_fallback(bucket);
-                    if let Some((name, bytes)) = picked {
-                        if ensure_worker_started() {
-                            sess.last_voice_ms = now_ms;
-                            CMD_Q.push(AudioCmd::Play {
-                                slot: CH_VOICE,
-                                name_hint: name,
-                                bytes,
-                                looped: false,
-                                group: MixGroup::Voice,
-                                gain: 0.85,
-                                pitch: sess.moan_pitch,
-                            });
+                let vb = unsafe { voice_bank_mut() };
+                if let Some(cadence) = vb.active_cadence_ms(bucket.cadence_ms()) {
+                    if !VOICE_SLOT_BUSY.load(Ordering::Relaxed)
+                        && now_ms.saturating_sub(sess.last_voice_ms) >= cadence
+                    {
+                        if let Some((name, bytes, rel_gain, pitch, _)) =
+                            vb.pick_active_vocal(bucket, sess.moan_pitch, bucket.cadence_ms())
+                        {
+                            if ensure_worker_started() {
+                                sess.last_voice_ms = now_ms;
+                                CMD_Q.push(AudioCmd::Play {
+                                    slot: CH_VOICE,
+                                    name_hint: name,
+                                    bytes,
+                                    looped: false,
+                                    group: MixGroup::Voice,
+                                    gain: rel_gain,
+                                    pitch,
+                                });
+                            }
                         }
                     }
                 }
@@ -2327,8 +3039,8 @@ mod runtime {
                 && !SQUISH_SLOT_BUSY.load(Ordering::Relaxed)
                 && now_ms.saturating_sub(sess.last_squish_ms) >= VoiceBucket::Squish.cadence_ms()
             {
-                let vb = unsafe { &mut *SESSION.voices.get() };
-                if let Some((name, bytes)) = vb.pick_clip(VoiceBucket::Squish) {
+                let vb = unsafe { voice_bank_mut() };
+                if let Some((name, bytes, rel_gain)) = vb.pick_active_squish() {
                     if ensure_worker_started() {
                         sess.last_squish_ms = now_ms;
                         CMD_Q.push(AudioCmd::Play {
@@ -2337,7 +3049,7 @@ mod runtime {
                             bytes,
                             looped: false,
                             group: MixGroup::Voice,
-                            gain: 0.55,
+                            gain: rel_gain,
                             pitch: 1.0,
                         });
                     }
@@ -2372,7 +3084,7 @@ mod runtime {
             return false;
         }
         unsafe {
-            let vb = &mut *SESSION.voices.get();
+            let vb = voice_bank_mut();
             vb.ensure_scanned(roots);
         }
         if VOICE_CLIPS_FOUND.load(Ordering::Relaxed) == 0 {
@@ -2456,25 +3168,28 @@ mod runtime {
         sess.last_climax = sess.state.climax;
 
         if let Some(bucket) = bucket_opt {
-            let ready = climax_rising
-                || (!VOICE_SLOT_BUSY.load(Ordering::Relaxed)
-                    && now_ms.saturating_sub(sess.last_voice_ms) >= voice_cadence);
-            if ready {
-                let vb = unsafe { &mut *SESSION.voices.get() };
-                let picked = vb.pick_vocal_with_fallback(bucket);
-                if let Some((name, bytes)) = picked {
-                    if ensure_worker_started() {
-                        sess.last_voice_ms = now_ms;
-                        sess.last_was_blowjob = bucket == VoiceBucket::Blowjob;
-                        CMD_Q.push(AudioCmd::Play {
-                            slot: CH_VOICE,
-                            name_hint: name,
-                            bytes,
-                            looped: false,
-                            group: MixGroup::Voice,
-                            gain: 0.85,
-                            pitch: 1.0,
-                        });
+            let vb = unsafe { voice_bank_mut() };
+            if let Some(eff_cadence) = vb.active_cadence_ms(voice_cadence) {
+                let ready = climax_rising
+                    || (!VOICE_SLOT_BUSY.load(Ordering::Relaxed)
+                        && now_ms.saturating_sub(sess.last_voice_ms) >= eff_cadence);
+                if ready {
+                    if let Some((name, bytes, rel_gain, pitch, _)) =
+                        vb.pick_active_vocal(bucket, 1.0, voice_cadence)
+                    {
+                        if ensure_worker_started() {
+                            sess.last_voice_ms = now_ms;
+                            sess.last_was_blowjob = bucket == VoiceBucket::Blowjob;
+                            CMD_Q.push(AudioCmd::Play {
+                                slot: CH_VOICE,
+                                name_hint: name,
+                                bytes,
+                                looped: false,
+                                group: MixGroup::Voice,
+                                gain: rel_gain,
+                                pitch,
+                            });
+                        }
                     }
                 }
             }
@@ -2484,8 +3199,8 @@ mod runtime {
             && !SQUISH_SLOT_BUSY.load(Ordering::Relaxed)
             && now_ms.saturating_sub(sess.last_squish_ms) >= squish_cadence
         {
-            let vb = unsafe { &mut *SESSION.voices.get() };
-            if let Some((name, bytes)) = vb.pick_clip(VoiceBucket::Squish) {
+            let vb = unsafe { voice_bank_mut() };
+            if let Some((name, bytes, rel_gain)) = vb.pick_active_squish() {
                 if ensure_worker_started() {
                     sess.last_squish_ms = now_ms;
                     CMD_Q.push(AudioCmd::Play {
@@ -2494,7 +3209,7 @@ mod runtime {
                         bytes,
                         looped: false,
                         group: MixGroup::Voice,
-                        gain: 0.55,
+                        gain: rel_gain,
                         pitch: 1.0,
                     });
                 }
@@ -2516,10 +3231,16 @@ mod runtime {
 
     pub fn rescan_voices(roots: &[String]) {
         unsafe {
-            let vb = &mut *SESSION.voices.get();
+            let vb = voice_bank_mut();
+            let engine = vb.engine_mode;
+            let cfg0 = vb.settings[0].clone();
+            let cfg1 = vb.settings[1].clone();
             *vb = VoiceBank::new();
+            vb.engine_mode = engine;
+            vb.settings = [cfg0, cfg1];
             vb.ensure_scanned(roots);
         }
+        push_options();
     }
 
     pub fn shutdown() {
@@ -2542,6 +3263,17 @@ mod runtime {
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64", not(test))))]
 mod runtime {
     use super::*;
+    pub fn apply_vammoan_config(
+        _engine: VamMoanEngineMode,
+        _vm1: &VamMoanPackSettings,
+        _vm2: &VamMoanPackSettings,
+        _roots: &[String],
+    ) {
+    }
+    pub fn ensure_voices_scanned(_roots: &[String]) {}
+    pub fn pack_ui_info(_pack_idx: usize) -> PackUiInfo {
+        PackUiInfo::default()
+    }
     pub fn push_options() {}
     pub fn set_speed(_speed: f32) {}
     pub fn set_paused(_paused: bool) {}
@@ -2909,5 +3641,87 @@ mod tests {
         assert!(seen_buckets[VoiceBucket::Intensity3 as usize]);
         assert!(seen_buckets[VoiceBucket::Orgasm as usize]);
         assert!(!seen_buckets[VoiceBucket::Squish as usize]);
+    }
+
+    #[test]
+    fn real_vammoan1_and_vammoan2_clip_codes_and_persona_isolation() {
+        // Every exact filename observed in bobinson's live VAMMoan 1 + VAMMoan 2 log!
+        assert_eq!(classify_voice_clip("mbm_2_14.ogg"), Some(VoiceBucket::Breathing));
+        assert_eq!(classify_voice_clip("mbn_0_10.ogg"), Some(VoiceBucket::Breathing));
+        assert_eq!(classify_voice_clip("mbm_4_16.ogg"), Some(VoiceBucket::Breathing));
+        assert_eq!(classify_voice_clip("ol_4_5_01.ogg"), Some(VoiceBucket::Orgasm));
+        assert_eq!(classify_voice_clip("ol_2_4_01.ogg"), Some(VoiceBucket::Orgasm));
+        assert_eq!(classify_voice_clip("m_4_91.ogg"), Some(VoiceBucket::Intensity4));
+        assert_eq!(classify_voice_clip("m0-08.ogg"), Some(VoiceBucket::Intensity0));
+        assert_eq!(classify_voice_clip("m1-13.ogg"), Some(VoiceBucket::Intensity1));
+        assert_eq!(classify_voice_clip("m2-18.ogg"), Some(VoiceBucket::Intensity2));
+        assert_eq!(classify_voice_clip("m3-05.ogg"), Some(VoiceBucket::Intensity3));
+        assert_eq!(classify_voice_clip("m4-15.ogg"), Some(VoiceBucket::Intensity4));
+        assert_eq!(classify_voice_clip("f-bj0-05.ogg"), Some(VoiceBucket::Blowjob));
+        assert_eq!(classify_voice_clip("m-bj0-50.ogg"), Some(VoiceBucket::Blowjob));
+        assert_eq!(classify_voice_clip("k_02.ogg"), Some(VoiceBucket::Kissing));
+
+        // Pussy slap & squish codes MUST route strictly to Squish (NEVER i1/i2/i3!)
+        for sfx in ["psl0-09.ogg", "psl1-03.ogg", "psl1-09.ogg", "psl2-17.ogg", "sq0-09.ogg", "sqp0-18.ogg"] {
+            assert_eq!(classify_voice_clip(sfx), Some(VoiceBucket::Squish), "sfx={sfx}");
+            let (b, _, k) = classify_vammoan_clip_detailed(sfx, &[], false, 0);
+            assert_eq!(b, VoiceBucket::Squish);
+            assert_eq!(k, PersonaKind::SharedSfx);
+        }
+
+        // VAMMoan 1 vs VAMMoan 2 archive separation
+        assert!(!is_vammoan2_archive("hazmhox.vammoan.25.var"));
+        assert!(is_vammoan2_archive("hazmhox.vammoan2teaser.7.var"));
+        assert!(is_vammoan2_archive("vamm2teaser.audiobundle"));
+
+        // Auto persona picker strictly prefers Female over Male & Robot!
+        let personas = vec![
+            DiscoveredPersona {
+                name: String::from("Robot Synth"),
+                kind: PersonaKind::Robot,
+                clip_count: 500,
+                bucket_mask: 0x1FF,
+            },
+            DiscoveredPersona {
+                name: String::from("Male Deep"),
+                kind: PersonaKind::Male,
+                clip_count: 400,
+                bucket_mask: 0x1FF,
+            },
+            DiscoveredPersona {
+                name: String::from("Skye"),
+                kind: PersonaKind::Female,
+                clip_count: 300,
+                bucket_mask: 0x1FF,
+            },
+        ];
+        assert_eq!(
+            select_persona_for_pack(&personas, "auto"),
+            Some((String::from("Skye"), PersonaKind::Female))
+        );
+        // Explicit user selection still lets user pick Male or Robot intentionally!
+        assert_eq!(
+            select_persona_for_pack(&personas, "Male Deep"),
+            Some((String::from("Male Deep"), PersonaKind::Male))
+        );
+
+        // Separate VAMMoan 1 / VAMMoan 2 settings knobs (intensity clamp, toggles, pitch, cadence)
+        let mut cfg = VamMoanPackSettings::default();
+        cfg.intensity_min = 1;
+        cfg.intensity_max = 3;
+        cfg.breathing_enabled = false;
+        cfg.blowjob_enabled = false;
+        cfg.orgasm_enabled = false;
+        cfg.squish_enabled = false;
+        cfg.pitch_pct = 110;
+        cfg.cadence_ms = 2100;
+        assert_eq!(cfg.apply_to_vocal_bucket(VoiceBucket::Breathing), None);
+        assert_eq!(cfg.apply_to_vocal_bucket(VoiceBucket::Blowjob), None);
+        assert_eq!(cfg.apply_to_vocal_bucket(VoiceBucket::Orgasm), None);
+        assert_eq!(cfg.apply_to_vocal_bucket(VoiceBucket::Intensity0).map(|x| x.0), Some(VoiceBucket::Intensity1));
+        assert_eq!(cfg.apply_to_vocal_bucket(VoiceBucket::Intensity4).map(|x| x.0), Some(VoiceBucket::Intensity3));
+        assert_eq!(cfg.squish_gain(), 0.0);
+        assert!((cfg.effective_pitch(1.0) - 1.10).abs() < 1e-4);
+        assert_eq!(cfg.scale_cadence_ms(1400), 2100);
     }
 }

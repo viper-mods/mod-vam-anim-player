@@ -64,7 +64,7 @@
   }
   .field { display: flex; flex-direction: column; gap: 5px; }
   .field label { font-size: 11px; font-weight: 500; color: var(--text-dim); }
-  select, input[type="number"] {
+  select, input[type="number"], input[type="text"] {
     width: 100%;
     background: rgba(10, 12, 19, 0.85);
     border: 1px solid var(--border-hi);
@@ -263,8 +263,30 @@
         </select>
       </div>
       <div class="field">
-        <label for="default_voice_volume">VAMMoan Voice Volume</label>
-        <select id="default_voice_volume">
+        <label for="default_vm_engine">Active VAMMoan Engine</label>
+        <select id="default_vm_engine">
+          <option value="auto" selected>Auto (Prefer VAMMoan 2)</option>
+          <option value="vammoan1">VAMMoan 1 Only</option>
+          <option value="vammoan2">VAMMoan 2 Only</option>
+          <option value="off">Off (Disabled)</option>
+        </select>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">VAMMoan 1 Settings (hazmhox.vammoan.*.var)</div>
+    <p class="hint" style="margin-bottom:10px;">
+      Isolates ONE voice persona (leave <code>auto</code> to pick the first natural Female voice — never mixes Male or Robot voices!). You can also cycle all discovered voices live in-game under <strong>VAMMoan 1 Settings</strong>.
+    </p>
+    <div class="grid">
+      <div class="field">
+        <label for="vm1_persona">Voice Persona (<code>auto</code> or exact name)</label>
+        <input id="vm1_persona" type="text" value="auto" placeholder="auto" />
+      </div>
+      <div class="field">
+        <label for="vm1_volume">Master Volume</label>
+        <select id="vm1_volume">
           <option value="0">0% (Muted)</option>
           <option value="20">20%</option>
           <option value="40">40%</option>
@@ -273,6 +295,209 @@
           <option value="85" selected>85% (Default)</option>
           <option value="100">100%</option>
         </select>
+      </div>
+      <div class="field">
+        <label for="vm1_pitch">Pitch Shift</label>
+        <select id="vm1_pitch">
+          <option value="75">0.75x (Deep)</option>
+          <option value="85">0.85x</option>
+          <option value="90">0.90x</option>
+          <option value="95">0.95x</option>
+          <option value="100" selected>1.00x (Normal)</option>
+          <option value="105">1.05x</option>
+          <option value="110">1.10x</option>
+          <option value="115">1.15x</option>
+          <option value="125">1.25x</option>
+          <option value="130">1.30x (High)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="vm1_cadence_ms">Moan Cadence / Cooldown</label>
+        <select id="vm1_cadence_ms">
+          <option value="600">0.6 s (Fast)</option>
+          <option value="900">0.9 s</option>
+          <option value="1200">1.2 s</option>
+          <option value="1400" selected>1.4 s (Default)</option>
+          <option value="1800">1.8 s</option>
+          <option value="2400">2.4 s</option>
+          <option value="3200">3.2 s (Relaxed)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="vm1_int_min">Min Intensity Tier</label>
+        <select id="vm1_int_min">
+          <option value="0" selected>Tier 0 (Subtle)</option>
+          <option value="1">Tier 1 (Soft)</option>
+          <option value="2">Tier 2 (Medium)</option>
+          <option value="3">Tier 3 (Strong)</option>
+          <option value="4">Tier 4 (Heavy)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="vm1_int_max">Max Intensity Tier</label>
+        <select id="vm1_int_max">
+          <option value="0">Tier 0 (Subtle)</option>
+          <option value="1">Tier 1 (Soft)</option>
+          <option value="2">Tier 2 (Medium)</option>
+          <option value="3">Tier 3 (Strong)</option>
+          <option value="4" selected>Tier 4 (Heavy)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="vm1_breathing_vol">Breathing Volume</label>
+        <select id="vm1_breathing_vol">
+          <option value="0">0%</option>
+          <option value="20">20%</option>
+          <option value="40">40%</option>
+          <option value="60">60%</option>
+          <option value="75" selected>75% (Default)</option>
+          <option value="85">85%</option>
+          <option value="100">100%</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="vm1_squish_vol">Squish / Slap SFX Volume</label>
+        <select id="vm1_squish_vol">
+          <option value="0">0%</option>
+          <option value="20">20%</option>
+          <option value="40">40%</option>
+          <option value="60" selected>60% (Default)</option>
+          <option value="70">70%</option>
+          <option value="85">85%</option>
+          <option value="100">100%</option>
+        </select>
+      </div>
+    </div>
+    <div class="toggles" style="margin-top:10px;">
+      <div class="toggle-row">
+        <div class="toggle-copy"><strong>Breathing</strong><span>Mouth &amp; nose breathing/panting clips.</span></div>
+        <label class="switch"><input id="vm1_breathing" type="checkbox" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy"><strong>Blowjob Vocals</strong><span>Oral vocal clips during oral animations &amp; VISF oral stages.</span></div>
+        <label class="switch"><input id="vm1_blowjob" type="checkbox" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy"><strong>Orgasm Vocals</strong><span>Climax/orgasm loops on climax triggers.</span></div>
+        <label class="switch"><input id="vm1_orgasm" type="checkbox" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy"><strong>Squish / Slap SFX</strong><span>Wet squish &amp; skin impact SFX during thrusts.</span></div>
+        <label class="switch"><input id="vm1_squish" type="checkbox" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">VAMMoan 2 Settings (hazmhox.vammoan2*.var)</div>
+    <p class="hint" style="margin-bottom:10px;">
+      Independent voice persona &amp; mixer controls for VAMMoan 2 packs. Leave <code>auto</code> to isolate the first natural Female voice.
+    </p>
+    <div class="grid">
+      <div class="field">
+        <label for="vm2_persona">Voice Persona (<code>auto</code> or exact name)</label>
+        <input id="vm2_persona" type="text" value="auto" placeholder="auto" />
+      </div>
+      <div class="field">
+        <label for="vm2_volume">Master Volume</label>
+        <select id="vm2_volume">
+          <option value="0">0% (Muted)</option>
+          <option value="20">20%</option>
+          <option value="40">40%</option>
+          <option value="60">60%</option>
+          <option value="70">70%</option>
+          <option value="85" selected>85% (Default)</option>
+          <option value="100">100%</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="vm2_pitch">Pitch Shift</label>
+        <select id="vm2_pitch">
+          <option value="75">0.75x (Deep)</option>
+          <option value="85">0.85x</option>
+          <option value="90">0.90x</option>
+          <option value="95">0.95x</option>
+          <option value="100" selected>1.00x (Normal)</option>
+          <option value="105">1.05x</option>
+          <option value="110">1.10x</option>
+          <option value="115">1.15x</option>
+          <option value="125">1.25x</option>
+          <option value="130">1.30x (High)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="vm2_cadence_ms">Moan Cadence / Cooldown</label>
+        <select id="vm2_cadence_ms">
+          <option value="600">0.6 s (Fast)</option>
+          <option value="900">0.9 s</option>
+          <option value="1200">1.2 s</option>
+          <option value="1400" selected>1.4 s (Default)</option>
+          <option value="1800">1.8 s</option>
+          <option value="2400">2.4 s</option>
+          <option value="3200">3.2 s (Relaxed)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="vm2_int_min">Min Intensity Tier</label>
+        <select id="vm2_int_min">
+          <option value="0" selected>Tier 0 (Subtle)</option>
+          <option value="1">Tier 1 (Soft)</option>
+          <option value="2">Tier 2 (Medium)</option>
+          <option value="3">Tier 3 (Strong)</option>
+          <option value="4">Tier 4 (Heavy)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="vm2_int_max">Max Intensity Tier</label>
+        <select id="vm2_int_max">
+          <option value="0">Tier 0 (Subtle)</option>
+          <option value="1">Tier 1 (Soft)</option>
+          <option value="2">Tier 2 (Medium)</option>
+          <option value="3">Tier 3 (Strong)</option>
+          <option value="4" selected>Tier 4 (Heavy)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="vm2_breathing_vol">Breathing Volume</label>
+        <select id="vm2_breathing_vol">
+          <option value="0">0%</option>
+          <option value="20">20%</option>
+          <option value="40">40%</option>
+          <option value="60">60%</option>
+          <option value="75" selected>75% (Default)</option>
+          <option value="85">85%</option>
+          <option value="100">100%</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="vm2_squish_vol">Squish / Slap SFX Volume</label>
+        <select id="vm2_squish_vol">
+          <option value="0">0%</option>
+          <option value="20">20%</option>
+          <option value="40">40%</option>
+          <option value="60" selected>60% (Default)</option>
+          <option value="70">70%</option>
+          <option value="85">85%</option>
+          <option value="100">100%</option>
+        </select>
+      </div>
+    </div>
+    <div class="toggles" style="margin-top:10px;">
+      <div class="toggle-row">
+        <div class="toggle-copy"><strong>Breathing</strong><span>Mouth &amp; nose breathing/panting clips.</span></div>
+        <label class="switch"><input id="vm2_breathing" type="checkbox" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy"><strong>Blowjob Vocals</strong><span>Oral vocal clips during oral animations &amp; VISF oral stages.</span></div>
+        <label class="switch"><input id="vm2_blowjob" type="checkbox" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy"><strong>Orgasm Vocals</strong><span>Climax/orgasm loops on climax triggers.</span></div>
+        <label class="switch"><input id="vm2_orgasm" type="checkbox" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy"><strong>Squish / Slap SFX</strong><span>Wet squish &amp; skin impact SFX during thrusts.</span></div>
+        <label class="switch"><input id="vm2_squish" type="checkbox" checked /><span class="track"><span class="thumb"></span></span></label>
       </div>
     </div>
   </div>
@@ -342,16 +567,6 @@
       </div>
       <div class="toggle-row">
         <div class="toggle-copy">
-          <strong>VAMMoan Voices</strong>
-          <span>Plays VAMMoan intensity/breathing/oral/orgasm voice clips from <code>mods\vam_anims\voices\</code> or dropped voice <code>.var</code> packs.</span>
-        </div>
-        <label class="switch">
-          <input id="default_voice_enabled" type="checkbox" checked />
-          <span class="track"><span class="thumb"></span></span>
-        </label>
-      </div>
-      <div class="toggle-row">
-        <div class="toggle-copy">
           <strong>VAMMoan for VISF / Intimacy</strong>
           <span>Drives VAMMoan voices &amp; squishes automatically from Spicy Manager's live VISF/BBC/Hot-CofVIe arousal, thrust, depth &amp; oral signals when no VaM animation is playing.</span>
         </div>
@@ -401,13 +616,69 @@ const DEFAULTS = {
   default_hand_margin_cm: "1.5",
   default_music_enabled: true,
   default_music_volume: "70",
-  default_voice_enabled: true,
+  default_vm_engine: "auto",
   default_visf_vammoan: true,
-  default_voice_volume: "85",
+  vm1_persona: "auto",
+  vm1_volume: "85",
+  vm1_pitch: "100",
+  vm1_cadence_ms: "1400",
+  vm1_int_min: "0",
+  vm1_int_max: "4",
+  vm1_breathing: true,
+  vm1_breathing_vol: "75",
+  vm1_blowjob: true,
+  vm1_orgasm: true,
+  vm1_squish: true,
+  vm1_squish_vol: "60",
+  vm2_persona: "auto",
+  vm2_volume: "85",
+  vm2_pitch: "100",
+  vm2_cadence_ms: "1400",
+  vm2_int_min: "0",
+  vm2_int_max: "4",
+  vm2_breathing: true,
+  vm2_breathing_vol: "75",
+  vm2_blowjob: true,
+  vm2_orgasm: true,
+  vm2_squish: true,
+  vm2_squish_vol: "60",
   default_cancel_on_move: true,
 };
 
 let lastParsed = { keys: {}, mod: {} };
+
+function applyPack(m, pref) {
+  document.getElementById(pref + "_persona").value = String(m[pref + "_persona"] || DEFAULTS[pref + "_persona"]);
+  document.getElementById(pref + "_volume").value = String(m[pref + "_volume"] ?? m.default_voice_volume ?? DEFAULTS[pref + "_volume"]);
+  document.getElementById(pref + "_pitch").value = String(m[pref + "_pitch"] ?? DEFAULTS[pref + "_pitch"]);
+  document.getElementById(pref + "_cadence_ms").value = String(m[pref + "_cadence_ms"] ?? DEFAULTS[pref + "_cadence_ms"]);
+  document.getElementById(pref + "_int_min").value = String(m[pref + "_int_min"] ?? DEFAULTS[pref + "_int_min"]);
+  document.getElementById(pref + "_int_max").value = String(m[pref + "_int_max"] ?? DEFAULTS[pref + "_int_max"]);
+  document.getElementById(pref + "_breathing").checked = m[pref + "_breathing"] !== undefined ? Boolean(m[pref + "_breathing"]) : DEFAULTS[pref + "_breathing"];
+  document.getElementById(pref + "_breathing_vol").value = String(m[pref + "_breathing_vol"] ?? DEFAULTS[pref + "_breathing_vol"]);
+  document.getElementById(pref + "_blowjob").checked = m[pref + "_blowjob"] !== undefined ? Boolean(m[pref + "_blowjob"]) : DEFAULTS[pref + "_blowjob"];
+  document.getElementById(pref + "_orgasm").checked = m[pref + "_orgasm"] !== undefined ? Boolean(m[pref + "_orgasm"]) : DEFAULTS[pref + "_orgasm"];
+  document.getElementById(pref + "_squish").checked = m[pref + "_squish"] !== undefined ? Boolean(m[pref + "_squish"]) : DEFAULTS[pref + "_squish"];
+  document.getElementById(pref + "_squish_vol").value = String(m[pref + "_squish_vol"] ?? DEFAULTS[pref + "_squish_vol"]);
+}
+
+function collectPack(pref) {
+  const persona = (document.getElementById(pref + "_persona").value || "").trim() || "auto";
+  return {
+    [pref + "_persona"]: persona,
+    [pref + "_volume"]: parseInt(document.getElementById(pref + "_volume").value, 10) || 0,
+    [pref + "_pitch"]: parseInt(document.getElementById(pref + "_pitch").value, 10) || 100,
+    [pref + "_cadence_ms"]: parseInt(document.getElementById(pref + "_cadence_ms").value, 10) || 1400,
+    [pref + "_int_min"]: parseInt(document.getElementById(pref + "_int_min").value, 10) || 0,
+    [pref + "_int_max"]: parseInt(document.getElementById(pref + "_int_max").value, 10) || 4,
+    [pref + "_breathing"]: document.getElementById(pref + "_breathing").checked,
+    [pref + "_breathing_vol"]: parseInt(document.getElementById(pref + "_breathing_vol").value, 10) || 0,
+    [pref + "_blowjob"]: document.getElementById(pref + "_blowjob").checked,
+    [pref + "_orgasm"]: document.getElementById(pref + "_orgasm").checked,
+    [pref + "_squish"]: document.getElementById(pref + "_squish").checked,
+    [pref + "_squish_vol"]: parseInt(document.getElementById(pref + "_squish_vol").value, 10) || 0,
+  };
+}
 
 function applyForm(mod) {
   const m = mod || {};
@@ -429,14 +700,17 @@ function applyForm(mod) {
   document.getElementById("default_hand_margin_cm").value = String(m.default_hand_margin_cm ?? DEFAULTS.default_hand_margin_cm);
   document.getElementById("default_music_enabled").checked = m.default_music_enabled !== undefined ? Boolean(m.default_music_enabled) : DEFAULTS.default_music_enabled;
   document.getElementById("default_music_volume").value = String(m.default_music_volume ?? DEFAULTS.default_music_volume);
-  document.getElementById("default_voice_enabled").checked = m.default_voice_enabled !== undefined ? Boolean(m.default_voice_enabled) : DEFAULTS.default_voice_enabled;
+  const legacyEngine = m.default_voice_enabled === false ? "off" : DEFAULTS.default_vm_engine;
+  document.getElementById("default_vm_engine").value = m.default_vm_engine || legacyEngine;
   document.getElementById("default_visf_vammoan").checked = m.default_visf_vammoan !== undefined ? Boolean(m.default_visf_vammoan) : DEFAULTS.default_visf_vammoan;
-  document.getElementById("default_voice_volume").value = String(m.default_voice_volume ?? DEFAULTS.default_voice_volume);
+  applyPack(m, "vm1");
+  applyPack(m, "vm2");
   document.getElementById("default_cancel_on_move").checked = m.default_cancel_on_move !== undefined ? Boolean(m.default_cancel_on_move) : DEFAULTS.default_cancel_on_move;
 }
 
 function collectMod() {
   const blend = Math.max(50, Math.min(1500, parseInt(document.getElementById("blend_ms").value, 10) || 250));
+  const engine = document.getElementById("default_vm_engine").value;
   return {
     ...(lastParsed.mod || {}),
     default_paired_mode: document.getElementById("default_paired_mode").value,
@@ -457,9 +731,11 @@ function collectMod() {
     default_hand_margin_cm: parseFloat(document.getElementById("default_hand_margin_cm").value) || 0.0,
     default_music_enabled: document.getElementById("default_music_enabled").checked,
     default_music_volume: parseInt(document.getElementById("default_music_volume").value, 10) || 0,
-    default_voice_enabled: document.getElementById("default_voice_enabled").checked,
+    default_vm_engine: engine,
+    default_voice_enabled: engine !== "off",
     default_visf_vammoan: document.getElementById("default_visf_vammoan").checked,
-    default_voice_volume: parseInt(document.getElementById("default_voice_volume").value, 10) || 0,
+    ...collectPack("vm1"),
+    ...collectPack("vm2"),
     default_cancel_on_move: document.getElementById("default_cancel_on_move").checked,
   };
 }

@@ -340,13 +340,532 @@ pub fn unpack_unityfs(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
 }
 
 // =================================================================================================
-// 3. `CAB-*` AudioClip Resource Name Indexer & `voice.jsondb` Hint Parser
+// 3. `CAB-*` AudioClip Resource Name Indexer, Persona Classifier & `voice.jsondb` Hint Parser
 // =================================================================================================
+
+/// High-level persona voice type so default auto-selection ALWAYS picks a single natural Female
+/// voice (never mixing Male `m-*` or Robot/Synthetic voices into Lucia's vocal pool!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersonaKind {
+    Female,
+    Male,
+    Robot,
+    SharedSfx,
+}
+
+impl PersonaKind {
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::Female => "F",
+            Self::Male => "M",
+            Self::Robot => "FX",
+            Self::SharedSfx => "SFX",
+        }
+    }
+
+    pub const fn sort_rank(self) -> u8 {
+        match self {
+            Self::Female => 0,
+            Self::Male => 1,
+            Self::Robot => 2,
+            Self::SharedSfx => 3,
+        }
+    }
+}
+
+/// Parsed metadata hint from VAMMoan `voice.jsondb` / `voices.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceHint {
+    pub stem: String,
+    pub category: String,
+    pub persona: String,
+}
+
+fn contains_ascii_word(haystack_lo: &str, word: &str) -> bool {
+    let hb = haystack_lo.as_bytes();
+    let wb = word.as_bytes();
+    if wb.is_empty() || wb.len() > hb.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + wb.len() <= hb.len() {
+        if &hb[i..i + wb.len()] == wb {
+            let left_ok = i == 0 || !hb[i - 1].is_ascii_alphanumeric();
+            let right_ok = i + wb.len() == hb.len() || !hb[i + wb.len()].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` when a clip stem or path denotes non-vocal SFX (pussy slap `psl*`, squish
+/// `sq*`/`sqp*`, slap/spank/fap/wet/impact).
+pub fn is_sfx_clip_path(path_or_name: &str) -> bool {
+    let l = path_or_name.replace('\\', "/").to_ascii_lowercase();
+    let stem = stem_lower(&l);
+    let sb = stem.as_bytes();
+    let stem_is_sfx = stem.starts_with("psl")
+        || stem.starts_with("asl")
+        || stem.starts_with("bsl")
+        || stem.starts_with("slp")
+        || stem.starts_with("sl_")
+        || stem.starts_with("sl-")
+        || stem.starts_with("spl")
+        || (stem.starts_with("sqp")
+            && (sb.len() == 3 || sb[3].is_ascii_digit() || sb[3] == b'_' || sb[3] == b'-'))
+        || (stem.starts_with("sq")
+            && (sb.len() >= 3 && (sb[2].is_ascii_digit() || sb[2] == b'_' || sb[2] == b'-')))
+        || (stem.starts_with("fp")
+            && (sb.len() >= 3 && (sb[2].is_ascii_digit() || sb[2] == b'_' || sb[2] == b'-')));
+    stem_is_sfx
+        || l.contains("squish")
+        || l.contains("squelch")
+        || l.contains("slap")
+        || l.contains("spank")
+        || l.contains("smack")
+        || l.contains("plap")
+        || l.contains("fap")
+        || l.contains("/sfx/")
+        || l.contains("/fx/")
+        || l.contains("soundfx")
+}
+
+/// Formats a raw persona folder/JSON token cleanly (e.g. `"skye_v1"` -> `"Skye v1"`).
+pub fn clean_persona_display_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches(|c| c == '_' || c == '-' || c == '/');
+    if trimmed.is_empty() {
+        return String::from("Default");
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut cap_next = true;
+    for ch in trimmed.chars() {
+        if ch == '_' || ch == '-' {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            cap_next = true;
+        } else if cap_next && ch.is_ascii_lowercase() {
+            out.push(ch.to_ascii_uppercase());
+            cap_next = false;
+        } else {
+            out.push(ch);
+            cap_next = ch == ' ';
+        }
+    }
+    if out.is_empty() {
+        String::from("Default")
+    } else {
+        out
+    }
+}
+
+/// Classifies a voice persona + clip path into `Female`, `Male`, `Robot`, or `SharedSfx`.
+pub fn classify_persona_kind(persona_name: &str, full_path: &str) -> PersonaKind {
+    let p_lo = persona_name.to_ascii_lowercase();
+    let path_lo = full_path.replace('\\', "/").to_ascii_lowercase();
+    let stem = stem_lower(&path_lo);
+
+    if p_lo == "shared sfx" || p_lo == "sfx" || is_sfx_clip_path(&path_lo) {
+        return PersonaKind::SharedSfx;
+    }
+
+    // Robot / Synthetic / Non-human FX voices MUST never be picked as default Female!
+    for kw in [
+        "robot",
+        "robo",
+        "synth",
+        "cyber",
+        "droid",
+        "mech",
+        "vocoder",
+        "electronic",
+        "glados",
+        "monster",
+        "alien",
+        "creature",
+        "demon",
+        "beast",
+        "zombie",
+        "orc",
+        "tentacle",
+        "tts",
+    ] {
+        if p_lo.contains(kw) || path_lo.contains(kw) {
+            return PersonaKind::Robot;
+        }
+    }
+    if contains_ascii_word(&p_lo, "ai")
+        || contains_ascii_word(&p_lo, "bot")
+        || path_lo.contains("/ai/")
+        || path_lo.contains("/bot/")
+    {
+        return PersonaKind::Robot;
+    }
+
+    // Male voices: filename prefixes `m-bj*`, `m-m*`, `male_*`, or word-bounded male indicators
+    // (carefully never matching `"female"`!).
+    if stem.starts_with("m-")
+        || stem.starts_with("male_")
+        || stem.starts_with("male-")
+        || p_lo.starts_with("m ")
+        || p_lo.starts_with("m-")
+    {
+        return PersonaKind::Male;
+    }
+    for kw in ["male", "man", "men", "guy", "dude", "boy", "masc", "baritone", "bass"] {
+        if contains_ascii_word(&p_lo, kw) || contains_ascii_word(&path_lo, kw) {
+            // Double-check `female` isn't what matched (word-bounded already prevents `female`
+            // matching `male`, and checking explicitly makes intent crystal clear).
+            return PersonaKind::Male;
+        }
+    }
+
+    PersonaKind::Female
+}
+
+fn is_non_persona_segment(seg_lo: &str) -> bool {
+    if seg_lo.is_empty() || seg_lo.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    matches!(
+        seg_lo,
+        "assets"
+            | "custom"
+            | "scripts"
+            | "vammoan"
+            | "vammoan1"
+            | "vammoan2"
+            | "vammoan2teaser"
+            | "vamm2"
+            | "vamm2teaser"
+            | "audio"
+            | "audios"
+            | "sound"
+            | "sounds"
+            | "voice"
+            | "voices"
+            | "voicebank"
+            | "voicebanks"
+            | "clips"
+            | "clip"
+            | "samples"
+            | "resources"
+            | "data"
+            | "media"
+            | "ogg"
+            | "wav"
+            | "mp3"
+            | "default"
+            | "base"
+            | "pack"
+            | "packs"
+            | "bundle"
+            | "bundles"
+            | "breathing"
+            | "breath"
+            | "breaths"
+            | "pant"
+            | "panting"
+            | "kiss"
+            | "kissing"
+            | "kisses"
+            | "bj"
+            | "blowjob"
+            | "oral"
+            | "orgasm"
+            | "orgasms"
+            | "climax"
+            | "squish"
+            | "squishes"
+            | "slap"
+            | "slaps"
+            | "spank"
+            | "sfx"
+            | "fx"
+            | "shared"
+            | "moan"
+            | "moans"
+            | "intensity"
+            | "intensity0"
+            | "intensity1"
+            | "intensity2"
+            | "intensity3"
+            | "intensity4"
+            | "intensity_0"
+            | "intensity_1"
+            | "intensity_2"
+            | "intensity_3"
+            | "intensity_4"
+            | "int0"
+            | "int1"
+            | "int2"
+            | "int3"
+            | "int4"
+            | "level0"
+            | "level1"
+            | "level2"
+            | "level3"
+            | "level4"
+            | "i0"
+            | "i1"
+            | "i2"
+            | "i3"
+            | "i4"
+            | "low"
+            | "med"
+            | "medium"
+            | "high"
+            | "heavy"
+            | "soft"
+            | "hard"
+            | "idle"
+            | "loop"
+            | "loops"
+            | "oneshot"
+            | "oneshots"
+            | "vocals"
+            | "vocal"
+            | "mouth"
+            | "nose"
+    )
+}
+
+/// Extracts `(persona_display_name, PersonaKind)` from a Unity `m_Container` path, filename, and
+/// optional `voice.jsondb` persona hint, isolating every voice persona cleanly!
+pub fn extract_persona_from_path_or_name(
+    full_path: &str,
+    hint_persona: Option<&str>,
+    is_shared_bundle: bool,
+) -> (String, PersonaKind) {
+    let norm = full_path.replace('\\', "/");
+    let stem = stem_lower(&norm);
+
+    if is_sfx_clip_path(&norm) {
+        return (String::from("Shared SFX"), PersonaKind::SharedSfx);
+    }
+
+    // 1. Explicit `voice.jsondb` persona hint takes priority for non-shared vocal clips!
+    if let Some(hp) = hint_persona {
+        let hp_t = hp.trim();
+        if !hp_t.is_empty() && !is_non_persona_segment(&hp_t.to_ascii_lowercase()) {
+            let disp = clean_persona_display_name(hp_t);
+            let kind = classify_persona_kind(&disp, &norm);
+            return (disp, kind);
+        }
+    }
+
+    // 2. Shared SFX bundle (e.g. `voices-shared.voicebundle`): keep `m-*` male and `f-*` female
+    //    shared blowjob/kiss clips properly tagged, everything else -> `SharedSfx`.
+    if is_shared_bundle {
+        if stem.starts_with("m-") || stem.starts_with("male_") || stem.starts_with("male-") {
+            return (String::from("Shared Male"), PersonaKind::Male);
+        }
+        if stem.starts_with("f-") || stem.starts_with("female_") || stem.starts_with("female-") {
+            return (String::from("Shared Female"), PersonaKind::Female);
+        }
+        return (String::from("Shared SFX"), PersonaKind::SharedSfx);
+    }
+
+    // 3. Parse Unity `m_Container` directory hierarchy (e.g. `assets/vammoan/voices/skye/orgasm/01.ogg`
+    //    or `assets/vamm2/female/emma/m2-18.ogg`), preferring a specific named persona over a bare
+    //    gender folder `"female"` / `"male"`.
+    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    let dir_segs = if segs.len() >= 2 { &segs[..segs.len() - 1] } else { &[] };
+    let mut gender_seg: Option<&str> = None;
+    let mut specific_seg: Option<&str> = None;
+    for &seg in dir_segs {
+        let slo = seg.to_ascii_lowercase();
+        if slo.ends_with(".voicebundle")
+            || slo.ends_with(".audiobundle")
+            || slo.ends_with(".assetbundle")
+            || slo.ends_with(".var")
+        {
+            continue;
+        }
+        if is_non_persona_segment(&slo) {
+            continue;
+        }
+        if matches!(slo.as_str(), "female" | "male" | "woman" | "man" | "girl" | "guy") {
+            gender_seg = Some(seg);
+        } else {
+            specific_seg = Some(seg);
+        }
+    }
+    if let Some(sp) = specific_seg {
+        let disp = clean_persona_display_name(sp);
+        let kind = classify_persona_kind(&disp, &norm);
+        return (disp, kind);
+    }
+    if let Some(gs) = gender_seg {
+        let disp = clean_persona_display_name(gs);
+        let kind = classify_persona_kind(&disp, &norm);
+        return (disp, kind);
+    }
+
+    // 4. Filename-level gender prefix (`f-bj0-05` -> Female, `m-bj0-50` -> Male) or named prefix
+    //    (`skye_br_01` -> Skye, skipping terse category codes like `mbm`, `mbn`, `ol`, `m0`, `bj`).
+    if stem.starts_with("m-") || stem.starts_with("male_") || stem.starts_with("male-") {
+        return (String::from("Male"), PersonaKind::Male);
+    }
+    if stem.starts_with("f-") || stem.starts_with("female_") || stem.starts_with("female-") {
+        return (String::from("Female"), PersonaKind::Female);
+    }
+    if let Some((first, _)) = stem.split_once(['_', '-']) {
+        let looks_like_code = first.len() <= 3
+            || first.bytes().any(|b| b.is_ascii_digit())
+            || is_non_persona_segment(first)
+            || matches!(first, "mbm" | "mbn" | "ol" | "psl" | "sq" | "sqp" | "clip");
+        if !looks_like_code {
+            let disp = clean_persona_display_name(first);
+            let kind = classify_persona_kind(&disp, &norm);
+            return (disp, kind);
+        }
+    }
+
+    let kind = classify_persona_kind("Default", &norm);
+    let label = match kind {
+        PersonaKind::Female => "Default Female",
+        PersonaKind::Male => "Default Male",
+        PersonaKind::Robot => "Robot FX",
+        PersonaKind::SharedSfx => "Shared SFX",
+    };
+    (String::from(label), kind)
+}
+
+/// Parses Unity `SerializedFile` v17..=21 `ObjectInfo` table `(abs_byte_start, abs_byte_end, path_id)`
+/// so EVERY `AudioClip` resolves its exact `AssetBundle.m_Container` path even when multiple voice
+/// personas contain clips with identical stems (e.g. `Alice/m0-08.ogg` & `Robot/m0-08.ogg`)!
+fn parse_cab_object_table(cab: &[u8]) -> Vec<(usize, usize, i64)> {
+    if cab.len() < 32 {
+        return Vec::new();
+    }
+    let _meta_sz = u32::from_be_bytes([cab[0], cab[1], cab[2], cab[3]]) as usize;
+    let file_sz = u32::from_be_bytes([cab[4], cab[5], cab[6], cab[7]]) as usize;
+    let version = u32::from_be_bytes([cab[8], cab[9], cab[10], cab[11]]);
+    let data_off = u32::from_be_bytes([cab[12], cab[13], cab[14], cab[15]]) as usize;
+    let big_endian = cab[16] != 0;
+    if !(17..=21).contains(&version) || big_endian || data_off < 24 || data_off >= cab.len() {
+        return Vec::new();
+    }
+    if file_sz > cab.len() + 64 {
+        return Vec::new();
+    }
+
+    let mut p = 20usize;
+    // unity_version C-string
+    while p < data_off && cab[p] != 0 {
+        p += 1;
+    }
+    if p >= data_off {
+        return Vec::new();
+    }
+    p += 1;
+    if p + 9 > data_off {
+        return Vec::new();
+    }
+    // target_platform: i32, enable_type_tree: u8, type_count: i32
+    p += 4;
+    let enable_tt = cab[p] != 0;
+    p += 1;
+    let type_count = i32::from_le_bytes([cab[p], cab[p + 1], cab[p + 2], cab[p + 3]]);
+    p += 4;
+    if type_count < 0 || type_count > 4096 {
+        return Vec::new();
+    }
+    for _ in 0..(type_count as usize) {
+        if p + 7 > data_off {
+            return Vec::new();
+        }
+        let class_id = i32::from_le_bytes([cab[p], cab[p + 1], cab[p + 2], cab[p + 3]]);
+        p += 4; // class_id
+        p += 1; // is_stripped
+        p += 2; // script_type_index
+        if class_id == 114 {
+            p += 16; // script_id
+        }
+        p += 16; // old_type_hash
+        if p > data_off {
+            return Vec::new();
+        }
+        if enable_tt {
+            if p + 8 > data_off {
+                return Vec::new();
+            }
+            let node_cnt = i32::from_le_bytes([cab[p], cab[p + 1], cab[p + 2], cab[p + 3]]);
+            let str_len = i32::from_le_bytes([cab[p + 4], cab[p + 5], cab[p + 6], cab[p + 7]]);
+            p += 8;
+            if node_cnt < 0 || str_len < 0 || node_cnt > 100_000 || str_len > 4_000_000 {
+                return Vec::new();
+            }
+            let node_sz = if version >= 19 { 32usize } else { 24usize };
+            let skip = (node_cnt as usize)
+                .saturating_mul(node_sz)
+                .saturating_add(str_len as usize);
+            if p.saturating_add(skip) > data_off {
+                return Vec::new();
+            }
+            p += skip;
+            if version >= 21 {
+                if p + 4 > data_off {
+                    return Vec::new();
+                }
+                let dep_cnt = i32::from_le_bytes([cab[p], cab[p + 1], cab[p + 2], cab[p + 3]]);
+                p += 4;
+                if dep_cnt < 0 || dep_cnt > 100_000 {
+                    return Vec::new();
+                }
+                p = p.saturating_add((dep_cnt as usize).saturating_mul(4));
+                if p > data_off {
+                    return Vec::new();
+                }
+            }
+        }
+    }
+
+    if p + 4 > data_off {
+        return Vec::new();
+    }
+    let obj_count = i32::from_le_bytes([cab[p], cab[p + 1], cab[p + 2], cab[p + 3]]);
+    p += 4;
+    if obj_count <= 0 || obj_count > 200_000 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity((obj_count as usize).min(16_384));
+    for _ in 0..(obj_count as usize) {
+        p = (p + 3) & !3;
+        if p + 20 > data_off {
+            return Vec::new();
+        }
+        let path_id = i64::from_le_bytes([
+            cab[p],
+            cab[p + 1],
+            cab[p + 2],
+            cab[p + 3],
+            cab[p + 4],
+            cab[p + 5],
+            cab[p + 6],
+            cab[p + 7],
+        ]);
+        let bstart = u32::from_le_bytes([cab[p + 8], cab[p + 9], cab[p + 10], cab[p + 11]]) as usize;
+        let bsize = u32::from_le_bytes([cab[p + 12], cab[p + 13], cab[p + 14], cab[p + 15]]) as usize;
+        p += 20; // path_id(8) + byteStart(4) + byteSize(4) + typeID(4)
+        let abs_start = data_off.saturating_add(bstart);
+        let abs_end = abs_start.saturating_add(bsize);
+        if abs_end <= cab.len() && bsize > 0 {
+            out.push((abs_start, abs_end, path_id));
+        }
+    }
+    out.sort_by_key(|&(s, _, _)| s);
+    out
+}
 
 /// Scans a Unity `CAB-*` SerializedFile for `AssetBundle.m_Container` full Unity asset paths
 /// (e.g. `assets/vammoan/voices/alice/orgasm/01.ogg` or `assets/vammoan/shared/slap/01.wav`)!
 /// Returns `(stem_lower, full_path, optional_path_id)` so even bare numeric `AudioClip.m_Name`
-/// values like `"01"` recover their exact category folder!
+/// values like `"01"` recover their exact persona + category folder!
 fn index_cab_container_paths(cab: &[u8]) -> Vec<(String, String, Option<i64>)> {
     let mut out = Vec::new();
     let needle = b"assets/";
@@ -407,15 +926,31 @@ fn index_cab_container_paths(cab: &[u8]) -> Vec<(String, String, Option<i64>)> {
 /// Scans a Unity `CAB-*` SerializedFile for `AudioClip` `m_Resource` descriptors
 /// (`archive:/CAB-.../CAB-....resS` + 4-byte-aligned `(m_Offset: u64 LE, m_Size: u64 LE)`),
 /// recovers each clip's `m_Name` (at ANY byte alignment, fixing `m_DataOffset % 4 != 0`!), and
-/// enriches bare clip names with their full `AssetBundle.m_Container` asset path!
-fn index_cab_audioclips(cab: &[u8]) -> Vec<(u64, u64, String)> {
+/// resolves its exact full `AssetBundle.m_Container` path via `SerializedFile` `pathID` (with
+/// 1-to-1 per-stem consumption fallback so duplicate filenames across voices NEVER collide!).
+fn index_cab_audioclips(cab: &[u8]) -> (Vec<(u64, u64, String)>, Vec<String>) {
     let container_paths = index_cab_container_paths(cab);
+    let sample_containers: Vec<String> = container_paths
+        .iter()
+        .take(5)
+        .map(|(_, full, _)| full.clone())
+        .collect();
+    let obj_table = parse_cab_object_table(cab);
+
+    // Build sorted `(path_id, container_idx)` lookup for O(log N) exact pathID resolution!
+    let mut pid_map: Vec<(i64, usize)> = container_paths
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (_, _, pid))| pid.map(|id| (id, idx)))
+        .collect();
+    pid_map.sort_by_key(|&(id, _)| id);
+
+    let mut used_container = alloc::vec![false; container_paths.len()];
     let mut out = Vec::new();
     let needle = b"archive:/";
     let mut i = 0usize;
     while i + needle.len() + 16 < cab.len() {
         if &cab[i..i + needle.len()] == needle {
-            // Confirm length-prefixed Unity string (`u32 LE` immediately before `archive:/`)
             if i >= 4 {
                 let slen = u32::from_le_bytes([cab[i - 4], cab[i - 3], cab[i - 2], cab[i - 1]])
                     as usize;
@@ -446,17 +981,54 @@ fn index_cab_audioclips(cab: &[u8]) -> Vec<(u64, u64, String)> {
                                     cab[aligned + 15],
                                 ]);
                                 if res_sz >= 60 && res_sz <= 64 * 1024 * 1024 {
-                                    let raw_name = find_preceding_unity_name(cab, i - 4)
-                                        .unwrap_or_else(|| format!("clip_{res_off}"));
-                                    // Enrich bare `m_Name` with full Unity `m_Container` path when
-                                    // unique stem matches (recovers folder names like `/orgasm/`,
-                                    // `/breathing/`, `/intensity3/`, `/slap/`!).
-                                    let raw_stem = stem_lower(&raw_name);
-                                    let enriched = container_paths
-                                        .iter()
-                                        .find(|(s, _, _)| *s == raw_stem)
-                                        .map(|(_, full, _)| full.clone())
-                                        .unwrap_or(raw_name);
+                                    // 1. Exact `pathID` lookup via Unity SerializedFile ObjectInfo!
+                                    let exact_by_pid = if !obj_table.is_empty() && !pid_map.is_empty() {
+                                        let pos = obj_table.partition_point(|&(s, _, _)| s <= i);
+                                        if pos > 0 {
+                                            let (s, e, pid) = obj_table[pos - 1];
+                                            if i >= s && i < e {
+                                                pid_map
+                                                    .binary_search_by_key(&pid, |&(k, _)| k)
+                                                    .ok()
+                                                    .map(|mi| {
+                                                        let cidx = pid_map[mi].1;
+                                                        used_container[cidx] = true;
+                                                        container_paths[cidx].1.clone()
+                                                    })
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+
+                                    let enriched = if let Some(exact) = exact_by_pid {
+                                        exact
+                                    } else {
+                                        let raw_name = find_preceding_unity_name(cab, i - 4)
+                                            .unwrap_or_else(|| format!("clip_{res_off}"));
+                                        let raw_stem = stem_lower(&raw_name);
+                                        // 2. Fallback: consume unused matching stem 1-to-1 so
+                                        //    duplicate stems across voices don't all map to voice #0!
+                                        if let Some(cidx) = container_paths
+                                            .iter()
+                                            .enumerate()
+                                            .find(|&(idx, (s, _, _))| !used_container[idx] && *s == raw_stem)
+                                            .map(|(idx, _)| idx)
+                                        {
+                                            used_container[cidx] = true;
+                                            container_paths[cidx].1.clone()
+                                        } else if let Some((_, full, _)) =
+                                            container_paths.iter().find(|(s, _, _)| *s == raw_stem)
+                                        {
+                                            full.clone()
+                                        } else {
+                                            raw_name
+                                        }
+                                    };
                                     out.push((res_off, res_sz, enriched));
                                 }
                             }
@@ -469,7 +1041,7 @@ fn index_cab_audioclips(cab: &[u8]) -> Vec<(u64, u64, String)> {
             i += 1;
         }
     }
-    out
+    (out, sample_containers)
 }
 
 fn find_preceding_unity_name(cab: &[u8], resource_len_pos: usize) -> Option<String> {
@@ -981,9 +1553,11 @@ pub fn extract_voicebundle_clips_filtered<T>(
     for (path, bytes) in &nodes {
         let lo = path.to_ascii_lowercase();
         if !lo.ends_with(".ress") && !lo.ends_with(".resource") {
-            name_index.extend(index_cab_audioclips(bytes));
+            let (clips_idx, _) = index_cab_audioclips(bytes);
+            name_index.extend(clips_idx);
         }
     }
+    name_index.sort_by_key(|&(off, _, _)| off);
 
     // 2. Scan every `.resS` / `.resource` stream (or CAB fallback) for `FSB5` banks!
     let mut out = Vec::new();
@@ -1006,9 +1580,9 @@ pub fn extract_voicebundle_clips_filtered<T>(
         while i + 60 <= bytes.len() && total_seen < max_scan_clips {
             if bytes[i] == b'F' && &bytes[i..i + 4] == b"FSB5" {
                 let fallback = name_index
-                    .iter()
-                    .find(|&&(off, _, _)| off == i as u64)
-                    .map(|(_, _, n)| n.as_str())
+                    .binary_search_by_key(&(i as u64), |&(off, _, _)| off)
+                    .ok()
+                    .map(|idx| name_index[idx].2.as_str())
                     .unwrap_or(bundle_hint);
                 if let Some((used, seen, clips)) =
                     parse_fsb5_bank_filtered(&bytes[i..], fallback, vorbis_table, |n| {
@@ -1025,6 +1599,90 @@ pub fn extract_voicebundle_clips_filtered<T>(
         }
     }
     (total_seen, out)
+}
+
+/// Fast zero-audio-allocation persona/clip-name discovery pass over a UnityFS bundle (or standalone
+/// `FSB5` bank): inspects every `FSB5` stream header + `CAB-*` `m_Container` path without
+/// allocating ANY Ogg/WAV audio buffers! Returns `(total_seen, clip_names, sample_container_paths)`.
+pub fn scan_voicebundle_names(
+    bundle_bytes: &[u8],
+    bundle_hint: &str,
+    vorbis_table: &FmodVorbisTable,
+    max_scan_clips: usize,
+) -> (usize, Vec<String>, Vec<String>) {
+    let mut names = Vec::new();
+    let mut sample_containers = Vec::new();
+
+    if bundle_bytes.len() >= 60 && &bundle_bytes[..4] == b"FSB5" {
+        if let Some((_, seen, _)) =
+            parse_fsb5_bank_filtered(bundle_bytes, bundle_hint, vorbis_table, |n| {
+                names.push(String::from(n));
+                None::<()>
+            })
+        {
+            return (seen, names, sample_containers);
+        }
+        return (0, names, sample_containers);
+    }
+
+    let Some(nodes) = unpack_unityfs(bundle_bytes) else {
+        return (0, names, sample_containers);
+    };
+
+    let mut name_index: Vec<(u64, u64, String)> = Vec::new();
+    for (path, bytes) in &nodes {
+        let lo = path.to_ascii_lowercase();
+        if !lo.ends_with(".ress") && !lo.ends_with(".resource") {
+            let (clips_idx, samples) = index_cab_audioclips(bytes);
+            if sample_containers.len() < 5 {
+                for s in samples {
+                    if sample_containers.len() < 5 {
+                        sample_containers.push(s);
+                    }
+                }
+            }
+            name_index.extend(clips_idx);
+        }
+    }
+    name_index.sort_by_key(|&(off, _, _)| off);
+
+    let mut total_seen = 0usize;
+    let has_ress = nodes.iter().any(|(p2, _)| {
+        let l = p2.to_ascii_lowercase();
+        l.ends_with(".ress") || l.ends_with(".resource")
+    });
+    for (path, bytes) in &nodes {
+        if total_seen >= max_scan_clips {
+            break;
+        }
+        let lo = path.to_ascii_lowercase();
+        let is_res = lo.ends_with(".ress") || lo.ends_with(".resource");
+        if has_ress && !is_res {
+            continue;
+        }
+        let mut i = 0usize;
+        while i + 60 <= bytes.len() && total_seen < max_scan_clips {
+            if bytes[i] == b'F' && &bytes[i..i + 4] == b"FSB5" {
+                let fallback = name_index
+                    .binary_search_by_key(&(i as u64), |&(off, _, _)| off)
+                    .ok()
+                    .map(|idx| name_index[idx].2.as_str())
+                    .unwrap_or(bundle_hint);
+                if let Some((used, seen, _)) =
+                    parse_fsb5_bank_filtered(&bytes[i..], fallback, vorbis_table, |n| {
+                        names.push(String::from(n));
+                        None::<()>
+                    })
+                {
+                    total_seen += seen;
+                    i += used.max(4);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    (total_seen, names, sample_containers)
 }
 
 /// Extracts playable `(clip_name, audio_bytes)` clips from a UnityFS `.voicebundle` / `.assetbundle`!
@@ -1054,21 +1712,20 @@ pub fn extract_voicebundle_clips(
 }
 
 /// Token-based JSON hint parser for VAMMoan `voice.jsondb`, `voices.json`, and VAMMoan 2 audio
-/// pool manifests! Works on BOTH minified 1-line JSON and pretty-printed multi-line JSON:
-/// - Keyed category arrays: `"breathing": ["a", "b"]`, `"intensity3": ["c"]`, `"orgasm": [...]`
-/// - Clip objects: `{"path"/"name"/"clip"/"audio"/"file": "...", "category"/"type"/"state"/"group"/"intensity"/"minArousal": ...}`
-pub fn parse_voice_jsondb_hints(json_bytes: &[u8]) -> Vec<(String, String)> {
+/// pool manifests! Works on BOTH minified 1-line JSON and pretty-printed multi-line JSON and
+/// preserves the enclosing voice **persona** name (e.g. `"Skye"`, `"Alice"`, `"Emma"`, `"Robot"`)
+/// so every voice persona stays strictly isolated!
+pub fn parse_voice_jsondb_hints_with_persona(json_bytes: &[u8]) -> Vec<VoiceHint> {
     let Ok(txt) = core::str::from_utf8(json_bytes) else {
         return Vec::new();
     };
     let b = txt.as_bytes();
     let n = b.len();
     let mut i = 0usize;
-    let mut out: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<VoiceHint> = Vec::new();
 
-    // Maintain a lightweight stack of nested context keys (e.g. `"breathing"` -> `[ ... ]`)
-    // plus current object's `(clip_ref, cat_label, intensity_opt, arousal_opt)`.
-    let mut key_stack: Vec<String> = Vec::new();
+    // Maintain a stack of `(ctx_key, scope_persona)` for nested `{ ... }` and `[ ... ]` scopes.
+    let mut scope_stack: Vec<(String, Option<String>)> = Vec::new();
     let mut pending_key: Option<String> = None;
     let mut expect_value = false;
 
@@ -1076,6 +1733,7 @@ pub fn parse_voice_jsondb_hints(json_bytes: &[u8]) -> Vec<(String, String)> {
     let mut obj_cat: Option<String> = None;
     let mut obj_int: Option<i32> = None;
     let mut obj_arousal: Option<f32> = None;
+    let mut obj_persona: Option<String> = None;
 
     let is_cat_key = |k: &str| -> bool {
         let klo = k.to_ascii_lowercase();
@@ -1097,12 +1755,57 @@ pub fn parse_voice_jsondb_hints(json_bytes: &[u8]) -> Vec<(String, String)> {
             || klo.contains("sfx")
     };
 
-    let flush_obj = |out: &mut Vec<(String, String)>,
-                     key_stack: &[String],
+    let is_structural_key = |k: &str| -> bool {
+        let klo = k.to_ascii_lowercase();
+        klo.is_empty()
+            || is_cat_key(&klo)
+            || is_non_persona_segment(&klo)
+            || matches!(
+                klo.as_str(),
+                "meta"
+                    | "categories"
+                    | "groups"
+                    | "pools"
+                    | "settings"
+                    | "version"
+                    | "defaults"
+                    | "triggers"
+                    | "events"
+                    | "list"
+                    | "items"
+                    | "entries"
+                    | "manifest"
+                    | "library"
+                    | "banks"
+                    | "files"
+            )
+    };
+
+    let resolve_persona = |scope_stack: &[(String, Option<String>)],
+                           obj_persona: Option<&str>|
+     -> String {
+        if let Some(p) = obj_persona {
+            if !p.is_empty() {
+                return String::from(p);
+            }
+        }
+        for (_, sp) in scope_stack.iter().rev() {
+            if let Some(p) = sp {
+                if !p.is_empty() {
+                    return p.clone();
+                }
+            }
+        }
+        String::new()
+    };
+
+    let flush_obj = |out: &mut Vec<VoiceHint>,
+                     scope_stack: &[(String, Option<String>)],
                      obj_clip: &mut Option<String>,
                      obj_cat: &mut Option<String>,
                      obj_int: &mut Option<i32>,
-                     obj_arousal: &mut Option<f32>| {
+                     obj_arousal: &mut Option<f32>,
+                     obj_persona: &mut Option<String>| {
         if let Some(clip) = obj_clip.take() {
             let cat = obj_cat
                 .take()
@@ -1130,22 +1833,28 @@ pub fn parse_voice_jsondb_hints(json_bytes: &[u8]) -> Vec<(String, String)> {
                     })
                 })
                 .or_else(|| {
-                    key_stack
+                    scope_stack
                         .iter()
                         .rev()
-                        .find(|k| is_cat_key(k))
-                        .cloned()
+                        .find(|(k, _)| is_cat_key(k))
+                        .map(|(k, _)| k.clone())
                 });
             if let Some(c) = cat {
                 let st = stem_lower(&clip);
                 if !st.is_empty() {
-                    out.push((st, c));
+                    let persona = resolve_persona(scope_stack, obj_persona.as_deref());
+                    out.push(VoiceHint {
+                        stem: st,
+                        category: c,
+                        persona,
+                    });
                 }
             }
         }
         *obj_cat = None;
         *obj_int = None;
         *obj_arousal = None;
+        *obj_persona = None;
     };
 
     while i < n {
@@ -1155,36 +1864,43 @@ pub fn parse_voice_jsondb_hints(json_bytes: &[u8]) -> Vec<(String, String)> {
             }
             b'{' => {
                 let ctx = pending_key.take().unwrap_or_default();
-                key_stack.push(ctx);
+                let key_persona = if !is_structural_key(&ctx) {
+                    Some(ctx.clone())
+                } else {
+                    None
+                };
+                scope_stack.push((ctx, key_persona));
                 expect_value = false;
                 obj_clip = None;
                 obj_cat = None;
                 obj_int = None;
                 obj_arousal = None;
+                obj_persona = None;
                 i += 1;
             }
             b'}' => {
                 flush_obj(
                     &mut out,
-                    &key_stack,
+                    &scope_stack,
                     &mut obj_clip,
                     &mut obj_cat,
                     &mut obj_int,
                     &mut obj_arousal,
+                    &mut obj_persona,
                 );
-                let _ = key_stack.pop();
+                let _ = scope_stack.pop();
                 pending_key = None;
                 expect_value = false;
                 i += 1;
             }
             b'[' => {
                 let ctx = pending_key.take().unwrap_or_default();
-                key_stack.push(ctx);
+                scope_stack.push((ctx, None));
                 expect_value = false;
                 i += 1;
             }
             b']' => {
-                let _ = key_stack.pop();
+                let _ = scope_stack.pop();
                 pending_key = None;
                 expect_value = false;
                 i += 1;
@@ -1215,7 +1931,6 @@ pub fn parse_voice_jsondb_hints(json_bytes: &[u8]) -> Vec<(String, String)> {
                 if i < n && b[i] == b'"' {
                     i += 1;
                 }
-                // Peek ahead past whitespace to see if this string is a JSON object key (`:`)
                 let mut j = i;
                 while j < n && matches!(b[j], b' ' | b'\t' | b'\r' | b'\n') {
                     j += 1;
@@ -1228,17 +1943,46 @@ pub fn parse_voice_jsondb_hints(json_bytes: &[u8]) -> Vec<(String, String)> {
                         let klo = pk.to_ascii_lowercase();
                         if matches!(
                             klo.as_str(),
+                            "voice" | "voicename" | "voiceid" | "persona" | "character" | "actor" | "speaker"
+                        ) && !raw.is_empty()
+                        {
+                            let p_str = String::from(raw);
+                            obj_persona = Some(p_str.clone());
+                            if let Some(top) = scope_stack.last_mut() {
+                                top.1 = Some(p_str);
+                            }
+                        } else if matches!(
+                            klo.as_str(),
                             "path" | "clip" | "clipname" | "audio" | "audioclip" | "file" | "filename" | "asset" | "name" | "id"
                         ) {
-                            // Prefer explicit audio path/clip over generic voice-profile `"name"`
                             let looks_like_clip = klo != "name" && klo != "id"
                                 || raw.contains('/')
                                 || raw.contains('\\')
-                                || raw.contains('_')
                                 || raw.contains('.')
+                                || raw.contains('_')
                                 || raw.bytes().any(|c| c.is_ascii_digit());
                             if looks_like_clip && !raw.is_empty() {
                                 obj_clip = Some(String::from(raw));
+                            }
+                            // Any object-level `"name"` / `"id"` without a path/audio extension
+                            // (e.g. `{"name": "Skye", "clips": [...]}` or `{"name": "Robot_V2", "clips": [...]}`)
+                            // also seeds the enclosing scope's persona for nested clip objects!
+                            let looks_like_audio_file = raw.contains('/')
+                                || raw.contains('\\')
+                                || raw.to_ascii_lowercase().ends_with(".ogg")
+                                || raw.to_ascii_lowercase().ends_with(".wav")
+                                || raw.to_ascii_lowercase().ends_with(".mp3");
+                            if (klo == "name" || klo == "id")
+                                && !raw.is_empty()
+                                && !looks_like_audio_file
+                                && !is_structural_key(raw)
+                            {
+                                let p_str = String::from(raw);
+                                if let Some(top) = scope_stack.last_mut() {
+                                    if top.1.is_none() {
+                                        top.1 = Some(p_str);
+                                    }
+                                }
                             }
                         } else if matches!(
                             klo.as_str(),
@@ -1261,10 +2005,15 @@ pub fn parse_voice_jsondb_hints(json_bytes: &[u8]) -> Vec<(String, String)> {
                     expect_value = false;
                 } else {
                     // Bare string element inside an array (e.g. `"breathing": ["skye_br_01", ...]`)!
-                    if let Some(cat) = key_stack.iter().rev().find(|k| is_cat_key(k)) {
+                    if let Some((cat, _)) = scope_stack.iter().rev().find(|(k, _)| is_cat_key(k)) {
                         let st = stem_lower(raw);
                         if !st.is_empty() {
-                            out.push((st, cat.clone()));
+                            let persona = resolve_persona(&scope_stack, None);
+                            out.push(VoiceHint {
+                                stem: st,
+                                category: cat.clone(),
+                                persona,
+                            });
                         }
                     }
                 }
@@ -1299,6 +2048,14 @@ pub fn parse_voice_jsondb_hints(json_bytes: &[u8]) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+#[allow(dead_code)]
+pub fn parse_voice_jsondb_hints(json_bytes: &[u8]) -> Vec<(String, String)> {
+    parse_voice_jsondb_hints_with_persona(json_bytes)
+        .into_iter()
+        .map(|h| (h.stem, h.category))
+        .collect()
 }
 
 fn stem_lower(path: &str) -> String {
@@ -1518,10 +2275,54 @@ mod tests {
         cab.extend_from_slice(&0u64.to_le_bytes()); // m_Offset = 0
         cab.extend_from_slice(&2048u64.to_le_bytes()); // m_Size = 2048
 
-        let idx = index_cab_audioclips(&cab);
+        let (idx, samples) = index_cab_audioclips(&cab);
         assert_eq!(idx.len(), 1);
         assert_eq!(idx[0].0, 0);
         assert_eq!(idx[0].2, "assets/vammoan/voices/alice/orgasm/v1_07.ogg");
+        assert_eq!(samples.len(), 1);
+    }
+
+    #[test]
+    fn persona_extraction_and_jsondb_persona_isolation_filters_male_and_robot() {
+        let j = br#"{"voices":[
+            {"name":"Skye","clips":[{"clip":"mbm_2_14","category":"breathing"},{"clip":"m_4_91","intensity":4}]},
+            {"name":"Robot_V2","clips":[{"clip":"m_4_99","intensity":4}]},
+            {"name":"MaleDeep","clips":[{"clip":"m-bj0-50","category":"blowjob"}]}
+        ]}"#;
+        let hints = parse_voice_jsondb_hints_with_persona(j);
+        assert!(hints.iter().any(|h| h.stem == "mbm_2_14" && h.persona == "Skye"));
+        assert!(hints.iter().any(|h| h.stem == "m_4_91" && h.persona == "Skye"));
+        assert!(hints.iter().any(|h| h.stem == "m_4_99" && h.persona == "Robot_V2"));
+        assert!(hints.iter().any(|h| h.stem == "m-bj0-50" && h.persona == "MaleDeep"));
+
+        assert_eq!(
+            extract_persona_from_path_or_name("assets/vammoan/voices/skye/orgasm/ol_4_5_01.ogg", None, false),
+            (String::from("Skye"), PersonaKind::Female)
+        );
+        assert_eq!(
+            extract_persona_from_path_or_name("assets/vamm2/voices/robot_fx/m2-18.ogg", None, false),
+            (String::from("Robot Fx"), PersonaKind::Robot)
+        );
+        assert_eq!(
+            extract_persona_from_path_or_name("assets/vamm2/voices/male_01/m-bj0-50.ogg", None, false),
+            (String::from("Male 01"), PersonaKind::Male)
+        );
+        assert_eq!(
+            extract_persona_from_path_or_name("m-bj0-50.ogg", None, false),
+            (String::from("Male"), PersonaKind::Male)
+        );
+        assert_eq!(
+            extract_persona_from_path_or_name("f-bj0-05.ogg", None, false),
+            (String::from("Female"), PersonaKind::Female)
+        );
+        assert_eq!(
+            extract_persona_from_path_or_name("psl0-09.ogg", None, false),
+            (String::from("Shared SFX"), PersonaKind::SharedSfx)
+        );
+        assert_eq!(
+            extract_persona_from_path_or_name("sqp0-18.ogg", None, false),
+            (String::from("Shared SFX"), PersonaKind::SharedSfx)
+        );
     }
 
     #[test]

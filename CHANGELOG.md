@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.1-beta.6
+
+- **Strict VAMMoan 1 & VAMMoan 2 Voice Persona Isolation + Exact Clip Taxonomy**:
+  - Upgraded Unity `CAB-*` `SerializedFile` indexing with `ObjectInfo` `pathID` resolution (plus 1-to-1 per-stem fallback) and persona-aware `voice.jsondb` parsing so every voice persona across `hazmhox.vammoan.*.var` (VAMMoan 1) and `hazmhox.vammoan2*.var` (VAMMoan 2) stays strictly isolated in its own voice bank — eliminating deep/high/robot voice mixing!
+  - Default `Auto` persona selection strictly prefers a single natural **Female** voice (filtering out `Male`/`m-*` and `Robot`/`Synth`/`Monster` personas unless explicitly chosen by the user), and lazy per-persona loading keeps RAM minimal while allowing live switching in-game.
+  - Fixed `psl0/1/2-*` (pussy slap), `sq0-*`, and `sqp0-*` (squish) leaking into vocal `i1`/`i2`/`i3` buckets — all slap/squish SFX now route strictly to the dedicated `Squish` channel, while `mbm_*`/`mbn_*` (`Breathing`), `ol_*` (`Orgasm`), `m_0..4_*`/`m0..4-*` (`Intensity0..4`), `f-bj*` (`Blowjob`), and `k_*` (`Kissing`) all classify cleanly!
+- **Separate VAMMoan 1 & VAMMoan 2 Settings Pages (In-Game Menu & Launcher UI)**:
+  - Added **`VAMMoan Engine`** selector (`Auto (Prefer V2)` / `VAMMoan 1` / `VAMMoan 2` / `Off`) plus independent **`VAMMoan 1 Settings`** and **`VAMMoan 2 Settings`** subpages (and matching Launcher HTML UI cards) with dynamic **Voice Persona** picker, Master Volume, Pitch Shift (`0.75x..1.30x`), Breathing toggle & volume, Blowjob toggle, Min/Max Intensity tier clamp (`0..4`), Moan Cadence (`0.6s..3.2s`), Orgasm toggle, and Squish/Slap SFX toggle & volume!
+- **Video-Driven Supine Asphalt Clearance & Seated Thigh/Wrist Polish**:
+  - Raised supine pelvis floor (`2 cm -> 5.5 cm`) and enforced ground-plane floor clearance on hands & supine elbows (`>= 4.5–5.5 cm`), lifting supine Jason's back & arms cleanly above the asphalt while closing the remaining ~3.5 cm cowgirl pelvis gap.
+  - Added anterior-superior pubic approach bias + distal-forearm thigh capsule clearance and smoothed physiological wrist flexion limits (`<= 53°`), preventing groin-reach forearms from diving into seated thighs and softening hip-touch wrist kinks.
+
 ## v0.2.1-beta.5
 
 - **Pause-Menu Audio Pause & Exact A/V Sync**:

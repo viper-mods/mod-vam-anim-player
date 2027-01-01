@@ -53,6 +53,7 @@ use crate::math3d::{smoothstep01, sqrt_f32, Quat};
 #[cfg(not(test))]
 use crate::rage_anim::HookState;
 use crate::rage_anim::AnimHookDiagnostics;
+use crate::vam_audio::{VamMoanEngineMode, VamMoanPackSettings};
 use crate::vam_parser::{VamaArchive, VamaClip};
 
 #[cfg(not(test))]
@@ -85,7 +86,10 @@ const HAND_MARGIN_PRESETS_MM: &[i32] = &[0, 10, 15, 25, 35, 50];
 const DEFAULT_HAND_MARGIN_IDX: usize = 2; // +1.5 cm
 const VOLUME_PRESETS_PCT: &[u32] = &[0, 20, 40, 60, 70, 85, 100];
 const DEFAULT_MUSIC_VOL_IDX: usize = 4; // 70%
-const DEFAULT_VOICE_VOL_IDX: usize = 5; // 85%
+#[cfg(not(test))]
+const PITCH_PRESETS_PCT: &[u32] = &[75, 85, 90, 95, 100, 105, 110, 115, 125, 130];
+#[cfg(not(test))]
+const CADENCE_PRESETS_MS: &[u32] = &[600, 900, 1200, 1400, 1800, 2400, 3200];
 
 // Persistent store keys
 const K_PLAYBACK_MODE: &str = "vam_anim.playback_mode";
@@ -104,15 +108,16 @@ const K_PARTNER_CLEARANCE: &str = "vam_anim.partner_clearance";
 const K_HAND_MARGIN_IDX: &str = "vam_anim.hand_margin_idx";
 const K_MUSIC_ENABLED: &str = "vam_anim.music_enabled";
 const K_MUSIC_VOL_IDX: &str = "vam_anim.music_vol_idx";
-const K_VOICE_ENABLED: &str = "vam_anim.voice_enabled";
+const K_VM_ENGINE: &str = "vam_anim.vm_engine";
 const K_VISF_VAMMOAN: &str = "vam_anim.visf_vammoan";
-const K_VOICE_VOL_IDX: &str = "vam_anim.voice_vol_idx";
 const K_CANCEL_MOVE: &str = "vam_anim.cancel_move";
 
 // Menu page IDs
 const PAGE_MAIN: u32 = 0;
 const PAGE_FILES: u32 = 1;
 const PAGE_CLIPS: u32 = 2;
+const PAGE_VM1: u32 = 3;
+const PAGE_VM2: u32 = 4;
 
 // Main page row indices
 const ROW_BROWSE: usize = 0;
@@ -132,12 +137,39 @@ const ROW_PARTNER_CLEARANCE: usize = 13;
 const ROW_HAND_MARGIN: usize = 14;
 const ROW_MUSIC_ENABLED: usize = 15;
 const ROW_MUSIC_VOL: usize = 16;
-const ROW_VOICE_ENABLED: usize = 17;
+const ROW_VM_ENGINE: usize = 17;
 const ROW_VISF_VAMMOAN: usize = 18;
-const ROW_VOICE_VOL: usize = 19;
-const ROW_CANCEL_MOVE: usize = 20;
-const ROW_RESCAN: usize = 21;
-const ROW_DIAGNOSTICS: usize = 22;
+const ROW_VM1_SETTINGS: usize = 19;
+const ROW_VM2_SETTINGS: usize = 20;
+const ROW_CANCEL_MOVE: usize = 21;
+const ROW_RESCAN: usize = 22;
+const ROW_DIAGNOSTICS: usize = 23;
+
+// VAMMoan 1 / VAMMoan 2 Settings submenu row indices
+#[cfg(not(test))]
+const VM_ROW_PERSONA: usize = 0;
+#[cfg(not(test))]
+const VM_ROW_VOLUME: usize = 1;
+#[cfg(not(test))]
+const VM_ROW_PITCH: usize = 2;
+#[cfg(not(test))]
+const VM_ROW_BREATHING: usize = 3;
+#[cfg(not(test))]
+const VM_ROW_BREATHING_VOL: usize = 4;
+#[cfg(not(test))]
+const VM_ROW_BLOWJOB: usize = 5;
+#[cfg(not(test))]
+const VM_ROW_INT_MIN: usize = 6;
+#[cfg(not(test))]
+const VM_ROW_INT_MAX: usize = 7;
+#[cfg(not(test))]
+const VM_ROW_CADENCE: usize = 8;
+#[cfg(not(test))]
+const VM_ROW_ORGASM: usize = 9;
+#[cfg(not(test))]
+const VM_ROW_SQUISH: usize = 10;
+#[cfg(not(test))]
+const VM_ROW_SQUISH_VOL: usize = 11;
 
 /// Repeat / playlist progression mode for VaM `.var` archives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1001,9 +1033,9 @@ struct ModState {
     hand_margin_idx: usize,
     music_enabled: bool,
     music_vol_idx: usize,
-    voice_enabled: bool,
+    vm_engine: VamMoanEngineMode,
     visf_vammoan: bool,
-    voice_vol_idx: usize,
+    vm_packs: [VamMoanPackSettings; 2],
     cancel_on_move: bool,
     blend_ms: u32,
     tick_task: Option<TaskId>,
@@ -1042,9 +1074,9 @@ impl Default for ModState {
             hand_margin_idx: DEFAULT_HAND_MARGIN_IDX,
             music_enabled: true,
             music_vol_idx: DEFAULT_MUSIC_VOL_IDX,
-            voice_enabled: true,
+            vm_engine: VamMoanEngineMode::AutoPreferV2,
             visf_vammoan: true,
-            voice_vol_idx: DEFAULT_VOICE_VOL_IDX,
+            vm_packs: [VamMoanPackSettings::default(), VamMoanPackSettings::default()],
             cancel_on_move: true,
             blend_ms: DEFAULT_BLEND_MS,
             tick_task: None,
@@ -1085,11 +1117,6 @@ impl ModState {
     #[inline]
     fn music_vol_pct(&self) -> u32 {
         VOLUME_PRESETS_PCT[self.music_vol_idx.min(VOLUME_PRESETS_PCT.len() - 1)]
-    }
-
-    #[inline]
-    fn voice_vol_pct(&self) -> u32 {
-        VOLUME_PRESETS_PCT[self.voice_vol_idx.min(VOLUME_PRESETS_PCT.len() - 1)]
     }
 
     fn total_loaded_clips(&self) -> usize {
@@ -1375,24 +1402,61 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
         }
         st.music_vol_idx = best_i;
     }
-    if let Some(b) = cfg.get_bool("default_voice_enabled") {
-        st.voice_enabled = b;
+    if let Some(eng) = cfg.get("default_vm_engine") {
+        st.vm_engine = VamMoanEngineMode::parse(&eng);
+    } else if cfg.get_bool("default_voice_enabled") == Some(false) {
+        st.vm_engine = VamMoanEngineMode::Off;
     }
     if let Some(b) = cfg.get_bool("default_visf_vammoan") {
         st.visf_vammoan = b;
     }
+    // Legacy `default_voice_volume` seeds both packs before per-pack overrides apply.
     if let Some(vv) = cfg.get_i64("default_voice_volume") {
-        let target = vv.clamp(0, 100) as i32;
-        let mut best_i = DEFAULT_VOICE_VOL_IDX;
-        let mut best_d = i32::MAX;
-        for (i, &v) in VOLUME_PRESETS_PCT.iter().enumerate() {
-            let d = (v as i32 - target).abs();
-            if d < best_d {
-                best_d = d;
-                best_i = i;
+        let v = vv.clamp(0, 100) as u32;
+        st.vm_packs[0].volume_pct = v;
+        st.vm_packs[1].volume_pct = v;
+    }
+    for (pi, pref) in [(0usize, "vm1"), (1usize, "vm2")] {
+        let p = &mut st.vm_packs[pi];
+        if let Some(s) = cfg.get(&format!("{pref}_persona")) {
+            let t = s.trim();
+            if !t.is_empty() {
+                p.persona = String::from(t);
             }
         }
-        st.voice_vol_idx = best_i;
+        if let Some(v) = cfg.get_i64(&format!("{pref}_volume")) {
+            p.volume_pct = v.clamp(0, 100) as u32;
+        }
+        if let Some(v) = cfg.get_i64(&format!("{pref}_pitch")) {
+            p.pitch_pct = v.clamp(75, 130) as u32;
+        }
+        if let Some(b) = cfg.get_bool(&format!("{pref}_breathing")) {
+            p.breathing_enabled = b;
+        }
+        if let Some(v) = cfg.get_i64(&format!("{pref}_breathing_vol")) {
+            p.breathing_vol_pct = v.clamp(0, 100) as u32;
+        }
+        if let Some(b) = cfg.get_bool(&format!("{pref}_blowjob")) {
+            p.blowjob_enabled = b;
+        }
+        if let Some(v) = cfg.get_i64(&format!("{pref}_int_min")) {
+            p.intensity_min = v.clamp(0, 4) as u8;
+        }
+        if let Some(v) = cfg.get_i64(&format!("{pref}_int_max")) {
+            p.intensity_max = v.clamp(0, 4) as u8;
+        }
+        if let Some(v) = cfg.get_i64(&format!("{pref}_cadence_ms")) {
+            p.cadence_ms = v.clamp(500, 5000) as u32;
+        }
+        if let Some(b) = cfg.get_bool(&format!("{pref}_orgasm")) {
+            p.orgasm_enabled = b;
+        }
+        if let Some(b) = cfg.get_bool(&format!("{pref}_squish")) {
+            p.squish_enabled = b;
+        }
+        if let Some(v) = cfg.get_i64(&format!("{pref}_squish_vol")) {
+            p.squish_vol_pct = v.clamp(0, 100) as u32;
+        }
     }
     if let Some(b) = cfg.get_bool("default_cancel_on_move") {
         st.cancel_on_move = b;
@@ -1462,15 +1526,52 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
             st.music_vol_idx = idx as usize;
         }
     }
-    if let Some(b) = store.get_bool(K_VOICE_ENABLED) {
-        st.voice_enabled = b;
+    if let Some(eng) = store.get(K_VM_ENGINE) {
+        st.vm_engine = VamMoanEngineMode::parse(&eng);
     }
     if let Some(b) = store.get_bool(K_VISF_VAMMOAN) {
         st.visf_vammoan = b;
     }
-    if let Some(idx) = store.get_i64(K_VOICE_VOL_IDX) {
-        if idx >= 0 && (idx as usize) < VOLUME_PRESETS_PCT.len() {
-            st.voice_vol_idx = idx as usize;
+    for (pi, pref) in [(0usize, "vm1"), (1usize, "vm2")] {
+        let p = &mut st.vm_packs[pi];
+        if let Some(s) = store.get(&format!("vam_anim.{pref}_persona")) {
+            let t = s.trim();
+            if !t.is_empty() {
+                p.persona = String::from(t);
+            }
+        }
+        if let Some(v) = store.get_i64(&format!("vam_anim.{pref}_vol")) {
+            p.volume_pct = v.clamp(0, 100) as u32;
+        }
+        if let Some(v) = store.get_i64(&format!("vam_anim.{pref}_pitch")) {
+            p.pitch_pct = v.clamp(75, 130) as u32;
+        }
+        if let Some(b) = store.get_bool(&format!("vam_anim.{pref}_breathing")) {
+            p.breathing_enabled = b;
+        }
+        if let Some(v) = store.get_i64(&format!("vam_anim.{pref}_breathing_vol")) {
+            p.breathing_vol_pct = v.clamp(0, 100) as u32;
+        }
+        if let Some(b) = store.get_bool(&format!("vam_anim.{pref}_blowjob")) {
+            p.blowjob_enabled = b;
+        }
+        if let Some(v) = store.get_i64(&format!("vam_anim.{pref}_int_min")) {
+            p.intensity_min = v.clamp(0, 4) as u8;
+        }
+        if let Some(v) = store.get_i64(&format!("vam_anim.{pref}_int_max")) {
+            p.intensity_max = v.clamp(0, 4) as u8;
+        }
+        if let Some(v) = store.get_i64(&format!("vam_anim.{pref}_cadence_ms")) {
+            p.cadence_ms = v.clamp(500, 5000) as u32;
+        }
+        if let Some(b) = store.get_bool(&format!("vam_anim.{pref}_orgasm")) {
+            p.orgasm_enabled = b;
+        }
+        if let Some(b) = store.get_bool(&format!("vam_anim.{pref}_squish")) {
+            p.squish_enabled = b;
+        }
+        if let Some(v) = store.get_i64(&format!("vam_anim.{pref}_squish_vol")) {
+            p.squish_vol_pct = v.clamp(0, 100) as u32;
         }
     }
     if let Some(b) = store.get_bool(K_CANCEL_MOVE) {
@@ -1481,9 +1582,8 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
     rage_anim::set_hand_margin_mm(st.hand_margin_mm());
     vam_audio::set_music_enabled(st.music_enabled);
     vam_audio::set_music_volume_pct(st.music_vol_pct());
-    vam_audio::set_voice_enabled(st.voice_enabled);
     vam_audio::set_visf_vammoan_enabled(st.visf_vammoan);
-    vam_audio::set_voice_volume_pct(st.voice_vol_pct());
+    vam_audio::apply_vammoan_config(st.vm_engine, &st.vm_packs[0], &st.vm_packs[1], &st.roots);
 }
 
 #[cfg(not(test))]
@@ -2751,13 +2851,17 @@ impl VamAnimMenu {
             Row::action("Music Volume")
                 .detail(format!("{}%", st.music_vol_pct()))
                 .description("Cycle scene music & SFX volume (0% to 100%). Updates live during playback!"),
-            Row::toggle("VAMMoan Voices", st.voice_enabled)
-                .description("Plays VAMMoan timeline & arousal voice/squish clips from mods\\vam_anims\\voices\\ (or dropped voice .var packs)."),
+            Row::action("VAMMoan Engine")
+                .detail(st.vm_engine.label())
+                .description("Choose active voice engine: Auto (Prefer V2), VAMMoan 1, VAMMoan 2, or Off. Keeps V1 and V2 voices completely separate!"),
             Row::toggle("VAMMoan for VISF / Intimacy", st.visf_vammoan)
                 .description("Drives VAMMoan voices & squishes from Spicy Manager's live VISF/BBC/Hot-CofVIe arousal, thrust, depth & oral signals when no VaM animation is playing."),
-            Row::action("Voice Volume")
-                .detail(format!("{}%", st.voice_vol_pct()))
-                .description("Cycle VAMMoan voice & squish volume (0% to 100%). Updates live during playback!"),
+            Row::submenu("VAMMoan 1 Settings")
+                .detail(Self::format_pack_summary(0, &st.vm_packs[0]))
+                .description("Configure VAMMoan 1 (hazmhox.vammoan.*.var & loose voices): isolated Voice Persona picker, Volume, Pitch, Breathing, Blowjob, Intensity Min/Max, Cadence, Orgasm & Squish SFX."),
+            Row::submenu("VAMMoan 2 Settings")
+                .detail(Self::format_pack_summary(1, &st.vm_packs[1]))
+                .description("Configure VAMMoan 2 (hazmhox.vammoan2*.var): isolated Voice Persona picker, Volume, Pitch, Breathing, Blowjob, Intensity Min/Max, Cadence, Orgasm & Squish SFX."),
             Row::toggle("Cancel on Move", st.cancel_on_move)
                 .description("Automatically blend out and unlock peds when pressing WASD, moving the stick, jumping, aiming, or entering a vehicle."),
             Row::action("Rescan mods\\vam_anims\\")
@@ -2867,6 +2971,238 @@ impl VamAnimMenu {
             .collect();
         Some(Page::new(PAGE_CLIPS, arch.scene_title.clone(), rows).with_search())
     }
+
+    fn format_pack_summary(pack_idx: usize, cfg: &VamMoanPackSettings) -> String {
+        let info = vam_audio::pack_ui_info(pack_idx);
+        if !info.active_persona.is_empty() {
+            format!("{} | {}%", info.active_persona, cfg.volume_pct)
+        } else if cfg.persona.eq_ignore_ascii_case("auto") {
+            format!("Auto (F) | {}%", cfg.volume_pct)
+        } else {
+            format!("{} | {}%", cfg.persona, cfg.volume_pct)
+        }
+    }
+
+    fn build_vammoan_pack_page(&self, pack_idx: usize) -> Page {
+        let st = self.state.borrow();
+        let cfg = &st.vm_packs[pack_idx];
+        let info = vam_audio::pack_ui_info(pack_idx);
+        let title = if pack_idx == 0 {
+            "VAMMoan 1 Settings"
+        } else {
+            "VAMMoan 2 Settings"
+        };
+        let page_id = if pack_idx == 0 { PAGE_VM1 } else { PAGE_VM2 };
+
+        let persona_detail = if cfg.persona.eq_ignore_ascii_case("auto") {
+            if !info.active_persona.is_empty() {
+                let tag = info.active_kind.map(|k| k.short_tag()).unwrap_or("F");
+                format!("Auto -> {} ({tag})", info.active_persona)
+            } else {
+                String::from("Auto (Female)")
+            }
+        } else {
+            let tag = info
+                .personas
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(&cfg.persona))
+                .map(|(_, k)| k.short_tag())
+                .unwrap_or("?");
+            format!("{} ({tag})", cfg.persona)
+        };
+
+        let persona_desc = if info.personas.is_empty() {
+            format!(
+                "No {} voice pack scanned yet. Drop hazmhox.vammoan*.var into mods\\vam_anims\\ and select Rescan.",
+                if pack_idx == 0 { "VAMMoan 1" } else { "VAMMoan 2" }
+            )
+        } else {
+            let preview: Vec<String> = info
+                .personas
+                .iter()
+                .take(8)
+                .map(|(n, k)| format!("{n}({})", k.short_tag()))
+                .collect();
+            format!(
+                "Strictly isolates ONE voice persona (never mixing voices!). Auto always picks a natural Female voice. Discovered ({}): {} | Loaded: {} vocal, {} SFX",
+                info.personas.len(),
+                preview.join(", "),
+                info.vocal_clips,
+                info.sfx_clips,
+            )
+        };
+
+        let rows = vec![
+            Row::action("Voice Persona")
+                .detail(persona_detail)
+                .description(persona_desc),
+            Row::action("Master Volume")
+                .detail(format!("{}%", cfg.volume_pct))
+                .description("Master voice volume for this VAMMoan engine (0% to 100%). Updates live!"),
+            Row::action("Pitch Shift")
+                .detail(format!("{:.2}x", cfg.pitch_pct as f32 * 0.01))
+                .description("Fine-tune voice pitch (0.75x deeper to 1.30x higher)."),
+            Row::toggle("Breathing", cfg.breathing_enabled)
+                .description("Enable mouth & nose breathing/panting sounds during idle/foreplay."),
+            Row::action("Breathing Volume")
+                .detail(format!("{}%", cfg.breathing_vol_pct))
+                .description("Relative volume of breathing sounds (0% to 100%)."),
+            Row::toggle("Blowjob Vocals", cfg.blowjob_enabled)
+                .description("Enable oral/blowjob vocal clips during oral animations and VISF oral stages."),
+            Row::action("Min Intensity")
+                .detail(format!("Tier {}", cfg.intensity_min))
+                .description("Minimum moan intensity tier (0=Subtle .. 4=Heavy). Clamps softer moans upward."),
+            Row::action("Max Intensity")
+                .detail(format!("Tier {}", cfg.intensity_max))
+                .description("Maximum moan intensity tier (0=Subtle .. 4=Heavy). Caps loud moans smoothly."),
+            Row::action("Moan Cadence")
+                .detail(format!("{:.1} s", cfg.cadence_ms as f32 * 0.001))
+                .description("Base cooldown between vocal clips (0.6s fast .. 3.2s relaxed; 1.4s default)."),
+            Row::toggle("Orgasm Vocals", cfg.orgasm_enabled)
+                .description("Enable climax/orgasm vocal loops when triggered by VaM or VISF climax."),
+            Row::toggle("Squish / Slap SFX", cfg.squish_enabled)
+                .description("Enable wet squish & skin slap SFX during active oral/penetration thrusts."),
+            Row::action("Squish / Slap Volume")
+                .detail(format!("{}%", cfg.squish_vol_pct))
+                .description("Relative volume of squish & slap SFX (0% to 100%)."),
+        ];
+        Page::new(page_id, title, rows)
+    }
+
+    fn persist_pack_settings(g: &Game<'_>, pack_idx: usize, cfg: &VamMoanPackSettings) {
+        let pref = if pack_idx == 0 { "vm1" } else { "vm2" };
+        let s = g.store();
+        let _ = s.set(&format!("vam_anim.{pref}_persona"), cfg.persona.as_str());
+        let _ = s.set(&format!("vam_anim.{pref}_vol"), cfg.volume_pct as i64);
+        let _ = s.set(&format!("vam_anim.{pref}_pitch"), cfg.pitch_pct as i64);
+        let _ = s.set(
+            &format!("vam_anim.{pref}_breathing"),
+            if cfg.breathing_enabled { "true" } else { "false" },
+        );
+        let _ = s.set(&format!("vam_anim.{pref}_breathing_vol"), cfg.breathing_vol_pct as i64);
+        let _ = s.set(
+            &format!("vam_anim.{pref}_blowjob"),
+            if cfg.blowjob_enabled { "true" } else { "false" },
+        );
+        let _ = s.set(&format!("vam_anim.{pref}_int_min"), cfg.intensity_min as i64);
+        let _ = s.set(&format!("vam_anim.{pref}_int_max"), cfg.intensity_max as i64);
+        let _ = s.set(&format!("vam_anim.{pref}_cadence_ms"), cfg.cadence_ms as i64);
+        let _ = s.set(
+            &format!("vam_anim.{pref}_orgasm"),
+            if cfg.orgasm_enabled { "true" } else { "false" },
+        );
+        let _ = s.set(
+            &format!("vam_anim.{pref}_squish"),
+            if cfg.squish_enabled { "true" } else { "false" },
+        );
+        let _ = s.set(&format!("vam_anim.{pref}_squish_vol"), cfg.squish_vol_pct as i64);
+    }
+
+    fn handle_pack_toggle(&self, g: &Game<'_>, menu: &mut Menu, pack_idx: usize, row: usize, on: bool) {
+        let (eng, vm0, vm1, roots) = {
+            let mut st = self.state.borrow_mut();
+            let p = &mut st.vm_packs[pack_idx];
+            match row {
+                VM_ROW_BREATHING => p.breathing_enabled = on,
+                VM_ROW_BLOWJOB => p.blowjob_enabled = on,
+                VM_ROW_ORGASM => p.orgasm_enabled = on,
+                VM_ROW_SQUISH => p.squish_enabled = on,
+                _ => return,
+            }
+            Self::persist_pack_settings(g, pack_idx, p);
+            (st.vm_engine, st.vm_packs[0].clone(), st.vm_packs[1].clone(), st.roots.clone())
+        };
+        vam_audio::apply_vammoan_config(eng, &vm0, &vm1, &roots);
+        if let Some(p) = menu.page_mut() {
+            *p = self.build_vammoan_pack_page(pack_idx);
+        }
+    }
+
+    fn handle_pack_select(&self, g: &Game<'_>, menu: &mut Menu, pack_idx: usize, row: usize) {
+        let cycle_u32 = |cur: u32, presets: &[u32]| -> u32 {
+            let pos = presets.iter().position(|&v| v == cur).unwrap_or(0);
+            presets[(pos + 1) % presets.len()]
+        };
+        let (eng, vm0, vm1, roots, note) = {
+            let mut st = self.state.borrow_mut();
+            let p = &mut st.vm_packs[pack_idx];
+            let note = match row {
+                VM_ROW_PERSONA => {
+                    let info = vam_audio::pack_ui_info(pack_idx);
+                    if info.personas.is_empty() {
+                        p.persona = String::from("auto");
+                        String::from("No voice personas discovered in this pack.")
+                    } else if p.persona.eq_ignore_ascii_case("auto") {
+                        p.persona = info.personas[0].0.clone();
+                        format!("Voice Persona: {}", p.persona)
+                    } else if let Some(idx) = info
+                        .personas
+                        .iter()
+                        .position(|(n, _)| n.eq_ignore_ascii_case(&p.persona))
+                    {
+                        if idx + 1 < info.personas.len() {
+                            p.persona = info.personas[idx + 1].0.clone();
+                            format!("Voice Persona: {}", p.persona)
+                        } else {
+                            p.persona = String::from("auto");
+                            String::from("Voice Persona: Auto (Female)")
+                        }
+                    } else {
+                        p.persona = String::from("auto");
+                        String::from("Voice Persona: Auto (Female)")
+                    }
+                }
+                VM_ROW_VOLUME => {
+                    p.volume_pct = cycle_u32(p.volume_pct, VOLUME_PRESETS_PCT);
+                    format!("Volume: {}%", p.volume_pct)
+                }
+                VM_ROW_PITCH => {
+                    p.pitch_pct = cycle_u32(p.pitch_pct, PITCH_PRESETS_PCT);
+                    format!("Pitch Shift: {:.2}x", p.pitch_pct as f32 * 0.01)
+                }
+                VM_ROW_BREATHING_VOL => {
+                    p.breathing_vol_pct = cycle_u32(p.breathing_vol_pct, VOLUME_PRESETS_PCT);
+                    format!("Breathing Volume: {}%", p.breathing_vol_pct)
+                }
+                VM_ROW_INT_MIN => {
+                    p.intensity_min = (p.intensity_min + 1) % 5;
+                    if p.intensity_min > p.intensity_max {
+                        p.intensity_max = p.intensity_min;
+                    }
+                    format!("Min Intensity: Tier {}", p.intensity_min)
+                }
+                VM_ROW_INT_MAX => {
+                    p.intensity_max = (p.intensity_max + 1) % 5;
+                    if p.intensity_max < p.intensity_min {
+                        p.intensity_min = p.intensity_max;
+                    }
+                    format!("Max Intensity: Tier {}", p.intensity_max)
+                }
+                VM_ROW_CADENCE => {
+                    p.cadence_ms = cycle_u32(p.cadence_ms, CADENCE_PRESETS_MS);
+                    format!("Moan Cadence: {:.1} s", p.cadence_ms as f32 * 0.001)
+                }
+                VM_ROW_SQUISH_VOL => {
+                    p.squish_vol_pct = cycle_u32(p.squish_vol_pct, VOLUME_PRESETS_PCT);
+                    format!("Squish / Slap Volume: {}%", p.squish_vol_pct)
+                }
+                _ => return,
+            };
+            Self::persist_pack_settings(g, pack_idx, p);
+            (
+                st.vm_engine,
+                st.vm_packs[0].clone(),
+                st.vm_packs[1].clone(),
+                st.roots.clone(),
+                note,
+            )
+        };
+        vam_audio::apply_vammoan_config(eng, &vm0, &vm1, &roots);
+        let _ = g.notify(&note);
+        if let Some(p) = menu.page_mut() {
+            *p = self.build_vammoan_pack_page(pack_idx);
+        }
+    }
 }
 
 #[cfg(not(test))]
@@ -2953,13 +3289,6 @@ impl MenuHandler for VamAnimMenu {
                                 .set(K_MUSIC_ENABLED, if on { "true" } else { "false" });
                             vam_audio::set_music_enabled(on);
                         }
-                        ROW_VOICE_ENABLED => {
-                            st.voice_enabled = on;
-                            let _ = g
-                                .store()
-                                .set(K_VOICE_ENABLED, if on { "true" } else { "false" });
-                            vam_audio::set_voice_enabled(on);
-                        }
                         ROW_VISF_VAMMOAN => {
                             st.visf_vammoan = on;
                             let _ = g
@@ -2983,6 +3312,12 @@ impl MenuHandler for VamAnimMenu {
                 if let Some(p) = menu.page_mut() {
                     p.set_rows(self.build_main_rows());
                 }
+            }
+            Event::Toggled { page: PAGE_VM1, row, on } => {
+                self.handle_pack_toggle(g, menu, 0, row, on);
+            }
+            Event::Toggled { page: PAGE_VM2, row, on } => {
+                self.handle_pack_toggle(g, menu, 1, row, on);
             }
             Event::Selected { page: PAGE_MAIN, row } => match row {
                 ROW_BROWSE => {
@@ -3148,19 +3483,33 @@ impl MenuHandler for VamAnimMenu {
                         p.set_rows(self.build_main_rows());
                     }
                 }
-                ROW_VOICE_VOL => {
-                    let (idx, pct) = {
+                ROW_VM_ENGINE => {
+                    let (eng, vm0, vm1, roots) = {
                         let mut st = self.state.borrow_mut();
-                        st.voice_vol_idx = (st.voice_vol_idx + 1) % VOLUME_PRESETS_PCT.len();
-                        let pct = st.voice_vol_pct();
-                        vam_audio::set_voice_volume_pct(pct);
-                        (st.voice_vol_idx, pct)
+                        st.vm_engine = st.vm_engine.cycled();
+                        (
+                            st.vm_engine,
+                            st.vm_packs[0].clone(),
+                            st.vm_packs[1].clone(),
+                            st.roots.clone(),
+                        )
                     };
-                    let _ = g.store().set(K_VOICE_VOL_IDX, idx);
-                    let _ = g.notify(&format!("Voice Volume: {pct}%"));
+                    let _ = g.store().set(K_VM_ENGINE, eng.as_str());
+                    vam_audio::apply_vammoan_config(eng, &vm0, &vm1, &roots);
+                    let _ = g.notify(&format!("VAMMoan Engine: {}", eng.label()));
                     if let Some(p) = menu.page_mut() {
                         p.set_rows(self.build_main_rows());
                     }
+                }
+                ROW_VM1_SETTINGS => {
+                    let roots = self.state.borrow().roots.clone();
+                    vam_audio::ensure_voices_scanned(&roots);
+                    menu.push(self.build_vammoan_pack_page(0));
+                }
+                ROW_VM2_SETTINGS => {
+                    let roots = self.state.borrow().roots.clone();
+                    vam_audio::ensure_voices_scanned(&roots);
+                    menu.push(self.build_vammoan_pack_page(1));
                 }
                 ROW_RESCAN => {
                     let (count, roots) = {
@@ -3187,6 +3536,12 @@ impl MenuHandler for VamAnimMenu {
                 }
                 _ => {}
             },
+            Event::Selected { page: PAGE_VM1, row } => {
+                self.handle_pack_select(g, menu, 0, row);
+            }
+            Event::Selected { page: PAGE_VM2, row } => {
+                self.handle_pack_select(g, menu, 1, row);
+            }
             Event::Selected { page: PAGE_FILES, row } => {
                 let len = self.state.borrow().sources.len();
                 if row < len {

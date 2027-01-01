@@ -1613,7 +1613,7 @@ fn retarget_self_contact_hand(
         posed_pos[B_PELVIS],
         hip_rot.rotate([0.0, 0.088 * (bp.pelvis_r / 0.125).clamp(0.85, 1.35), -0.112]),
     );
-    let gen_out = v_norm(hip_rot.rotate([0.0, 0.85, -0.52])).unwrap_or([0.0, 1.0, 0.0]);
+    let gen_out = v_norm(hip_rot.rotate([0.0, 0.88, 0.22])).unwrap_or([0.0, 1.0, 0.0]);
 
     // 5 canonical VaM DAZ G2F self-contact zones paired with THIS ped's live mesh-fitted surfaces:
     // `(vam_anchor, vam_r, live_anchor, live_r, live_out_dir)`
@@ -1787,12 +1787,13 @@ pub fn solve_vam_frame_opts(
     let adj = |p: [f32; 3]| -> [f32; 3] { [p[0] - shift_xy[0], p[1] - shift_xy[1], p[2]] };
 
     // Clamp pelvis Z relative to this ped's real ankle plane: smoothly relax floor clearance down
-    // to 2 cm when lying supine/prone (`|hip_up.z| < 0.45`) so a ped lying flat on his back NEVER
-    // gets jacked 10 cm up into a mid-air arched bridge!
+    // to 5.5 cm when lying supine/prone (`|hip_up.z| < 0.45`) so a ped lying flat on his back
+    // rests cleanly ON TOP of the asphalt (zero back/arm sinking into the road, zero 10 cm bridge!)
+    // while keeping cowgirl pelvis contact aligned!
     let hip_up_z = abs_f32(hip_rot.rotate([0.0, 0.0, 1.0])[2]);
     let lying_w = 1.0 - smoothstep01((hip_up_z - 0.25) / 0.45);
     let upright_min_hip = if paired_scale_z.is_some() { 0.10 } else { 0.14 };
-    let min_hip_above_ankle = upright_min_hip * (1.0 - lying_w) + 0.02 * lying_w;
+    let min_hip_above_ankle = upright_min_hip * (1.0 - lying_w) + 0.055 * lying_w;
     let hip_z_clamped = hip_pos[2].clamp(rig.ankle_z + min_hip_above_ankle, rig.pelvis_z + 0.65);
     out.root_delta = [root_xy[0], root_xy[1], hip_z_clamped - rig.pelvis_z];
 
@@ -2172,7 +2173,13 @@ pub fn solve_vam_frame_opts(
             } else {
                 raw_push
             };
-            let hand_target = v_add(raw_hand_target, smooth_push);
+            let mut hand_target = v_add(raw_hand_target, smooth_push);
+            // Ground-plane floor guard for hands: keeps hands >= 2.5 cm above floor when upright
+            // and >= 5.0 cm above asphalt when lying supine so forearms/wrists never sink into pavement!
+            let hand_floor_z = rig.ankle_z + (0.025 + 0.025 * lying_w);
+            if hand_target[2] < hand_floor_z {
+                hand_target[2] = hand_floor_z;
+            }
 
             // Clavicle reach assist (20% elevation/protraction toward hand target or explicit ArmCtrl).
             let clav_origin = posed_pos[b_clav];
@@ -2256,10 +2263,17 @@ pub fn solve_vam_frame_opts(
             let ref_y = -0.52 * (1.0 - fwd_reach) + 0.35 * fwd_reach;
             let ref_z = (-0.42 * (1.0 - fwd_reach) - 0.08 * fwd_reach) * (1.0 - up_reach)
                 - 0.55 * up_reach;
-            let elbow_ref = delta_chest.rotate([ref_x, ref_y, ref_z]);
+            let mut elbow_ref = delta_chest.rotate([ref_x, ref_y, ref_z]);
+            if lying_w > 0.15 {
+                // Keep supine elbows gently biased above the asphalt surface!
+                elbow_ref[2] += 0.35 * lying_w;
+            }
 
             let raw_elbow_pos = ctrl_r(c_elbow).map(|(ep, _)| {
-                let p = v_add(chest_origin, v_scale(v_sub(adj(ep), vam_chest_pos), arm_scale));
+                let mut p = v_add(chest_origin, v_scale(v_sub(adj(ep), vam_chest_pos), arm_scale));
+                if lying_w > 0.15 {
+                    p[2] = p[2].max(rig.ankle_z + 0.055);
+                }
                 if fwd_reach > 0.01 {
                     let loc = delta_chest.conj().rotate(v_sub(p, shoulder_pos));
                     let perp = v_sub(loc, v_scale(arm_dir_chest, v_dot(loc, arm_dir_chest)));
@@ -2326,6 +2340,12 @@ pub fn solve_vam_frame_opts(
                     elbow_disp = v_add(elbow_disp, v_sub(pe, elbow_pos));
                     let pm = push_point_outside_capsules(mid_forearm, caps, farm_margin, chest_side_out, 0.12);
                     mid_disp = v_add(mid_disp, v_sub(pm, mid_forearm));
+                    // Extra distal-forearm check against seated/spread thighs (`caps[8..10]`) so
+                    // groin/pubic reaches glide cleanly OVER the thigh instead of cutting through it!
+                    let distal_farm = v_add(v_scale(elbow_pos, 0.25), v_scale(hand_solved, 0.75));
+                    let thigh_up_bias = v_norm(v_add(chest_fwd_out, [0.0, 0.0, 0.65])).unwrap_or(chest_side_out);
+                    let pd = push_point_outside_capsules(distal_farm, &caps[8..10], farm_margin, thigh_up_bias, 0.12);
+                    mid_disp = v_add(mid_disp, v_scale(v_sub(pd, distal_farm), 0.85));
                     let pp = push_point_outside_capsules(palm_tip, caps, palm_margin, chest_side_out, 0.15);
                     palm_disp = v_add(palm_disp, v_sub(pp, palm_tip));
                 }
@@ -2333,11 +2353,14 @@ pub fn solve_vam_frame_opts(
                 let hand_adj = v_add(v_scale(mid_disp, 0.55), v_scale(palm_disp, 0.72));
                 let pole_adj = v_add(pole_hint, v_scale(elbow_disp, 0.75));
                 if v_len(hand_adj) > 1e-4 || v_len(elbow_disp) > 1e-4 {
-                    let cand_target = v_add(safe_hand_target, hand_adj);
+                    let mut cand_target = v_add(safe_hand_target, hand_adj);
+                    if cand_target[2] < hand_floor_z {
+                        cand_target[2] = hand_floor_z;
+                    }
                     if v_len(v_sub(cand_target, shoulder_pos)) >= 0.18 {
                         let (ep2, hs2, pn2) =
                             solve_two_bone_ik(shoulder_pos, cand_target, pole_adj, l1, l2);
-                        if v_dot(pn2, plane_n) >= 0.96 {
+                        if v_dot(pn2, plane_n) >= 0.92 {
                             elbow_pos = ep2;
                             hand_solved = hs2;
                             plane_n = pn2;
@@ -2368,7 +2391,7 @@ pub fn solve_vam_frame_opts(
             let raw_hand_delta = hand_rot_raw.mul(q_hand_rest);
             let wrist_rel = delta_farm.conj().mul(raw_hand_delta);
             let (w_swing, w_twist) = wrist_rel.swing_twist(bind_farm_dir);
-            let clamped_wrist = w_swing.clamp_angle(1.10).mul(w_twist.clamp_angle(1.35));
+            let clamped_wrist = w_swing.clamp_angle(0.92).mul(w_twist.clamp_angle(1.25));
             set_bone!(b_hand, delta_farm.mul(clamped_wrist));
         } else {
             set_bone!(b_clav, delta_chest);
@@ -3539,8 +3562,8 @@ mod tests {
         // Pelvis Z must rest near floor (~3 cm above ankle_z), NOT jacked 10 cm into a bridge!
         let pel_above_ankle = (rig_m.pelvis_z + pose.root_delta[2]) - rig_m.ankle_z;
         assert!(
-            pel_above_ankle <= 0.045,
-            "supine pelvis was jacked up into a bridge! pel_above_ankle={pel_above_ankle:.3}m"
+            (0.048..=0.068).contains(&pel_above_ankle),
+            "supine pelvis must rest flush ON TOP of asphalt (zero sinking, zero bridge)! pel_above_ankle={pel_above_ankle:.3}m"
         );
         // Spine backward arch (`rel_up.y` in pelvis frame) must be clamped <= sin(19 deg) ≈ 0.326!
         let rel = pose.world_delta[B_PELVIS].conj().mul(pose.world_delta[B_SPINE5]);
@@ -3641,6 +3664,70 @@ mod tests {
             fk_curvy[B_R_HAND][1] < fk_lean[B_R_HAND][1] - 0.02,
             "right hand did not retarget backward onto curvy glute surface! lean_y={:.3} curvy_y={:.3}",
             fk_lean[B_R_HAND][1], fk_curvy[B_R_HAND][1]
+        );
+    }
+
+    #[test]
+    fn supine_hands_stay_above_asphalt_floor() {
+        let rig_m = gta6_waist_origin_rig();
+        let q_supine = Quat::from_axis_angle([1.0, 0.0, 0.0], 1.5708);
+        let clip = VamaClip {
+            name: String::from("SupineArms"),
+            segment: String::from("Seg1"),
+            actor_name: String::from("TheDUDE"),
+            duration_sec: 1.0,
+            fps: 30.0,
+            looped: true,
+            ctrl_mask: VamCtrl::Hip.bit()
+                | VamCtrl::Chest.bit()
+                | VamCtrl::LHand.bit()
+                | VamCtrl::RHand.bit(),
+            has_fingers: false,
+            has_face: false,
+            anchor_hip_r: [0.0, 0.0, 0.08],
+            anchor_yaw_rad: 0.0,
+            min_foot_z: 0.04,
+            frames: alloc::vec![crate::vam_parser::VamaFrame {
+                ctrls: alloc::vec![
+                    crate::vam_parser::PackedCtrlPose {
+                        pos: [0.0, 0.06, 0.0],
+                        rot_q16: q_supine.pack_i16(),
+                    },
+                    crate::vam_parser::PackedCtrlPose {
+                        pos: [0.0, 0.07, -0.30],
+                        rot_q16: q_supine.pack_i16(),
+                    },
+                    // VaM hands dipping BELOW the asphalt (`Y = -0.05` Unity = below floor!)
+                    crate::vam_parser::PackedCtrlPose {
+                        pos: [-0.42, -0.05, -0.10],
+                        rot_q16: Quat::IDENTITY.pack_i16(),
+                    },
+                    crate::vam_parser::PackedCtrlPose {
+                        pos: [0.42, -0.05, -0.10],
+                        rot_q16: Quat::IDENTITY.pack_i16(),
+                    },
+                ],
+                fingers: [0; crate::vam_parser::NUM_FINGER_PARAMS],
+                face: [0; crate::vam_parser::NUM_FACE_CHANNELS],
+            }],
+            partner: None,
+            audio_events: alloc::vec::Vec::new(),
+            moan_events: alloc::vec::Vec::new(),
+        };
+        let sf = clip.sample(0.0, None);
+        let pose = solve_vam_frame_opts(
+            &clip, &sf, &rig_m, RootMotionMode::Full, false, None, 0.0, Some(1.0), true, 0.015, None, false,
+        );
+        let fk = fk_body_positions(&rig_m, &pose);
+        assert!(
+            fk[B_L_HAND][2] >= rig_m.ankle_z + 0.042,
+            "supine left hand sank into asphalt! z={:.3} ankle_z={:.3}",
+            fk[B_L_HAND][2], rig_m.ankle_z
+        );
+        assert!(
+            fk[B_R_HAND][2] >= rig_m.ankle_z + 0.042,
+            "supine right hand sank into asphalt! z={:.3} ankle_z={:.3}",
+            fk[B_R_HAND][2], rig_m.ankle_z
         );
     }
 }
