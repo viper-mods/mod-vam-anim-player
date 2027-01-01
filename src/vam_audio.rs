@@ -1199,6 +1199,11 @@ pub fn set_playback_speed(speed: f32) {
 }
 
 #[allow(dead_code)]
+pub fn set_paused(paused: bool) {
+    runtime::set_paused(paused);
+}
+
+#[allow(dead_code)]
 pub fn diagnostics_summary() -> (u32, u32) {
     (
         ACTIVE_TRACKS_COUNT.load(Ordering::Relaxed),
@@ -1334,6 +1339,7 @@ mod runtime {
         StopSlot(usize),
         StopAll,
         SetSpeed(f32),
+        SetPaused(bool),
         UpdateOptions {
             music_vol: f32,
             voice_vol: f32,
@@ -1476,6 +1482,19 @@ mod runtime {
                     AudioCmd::SetSpeed(sp) => {
                         mixer.speed = sp.clamp(0.25, 2.5);
                     }
+                    AudioCmd::SetPaused(p) => {
+                        if mixer.paused != p {
+                            mixer.paused = p;
+                            if p {
+                                // Flush in-flight waveOut ring immediately so pause-menu silence
+                                // is instant while keeping every MixChannel cursor exact!
+                                let _ = (api.reset)(hwo);
+                                for f in &mut in_flight {
+                                    *f = false;
+                                }
+                            }
+                        }
+                    }
                     AudioCmd::UpdateOptions { music_vol, voice_vol } => {
                         mixer.music_vol = music_vol;
                         mixer.voice_vol = voice_vol;
@@ -1491,7 +1510,7 @@ mod runtime {
             VOICE_SLOT_BUSY.store(mixer.channels[CH_VOICE].is_some(), Ordering::Relaxed);
             SQUISH_SLOT_BUSY.store(mixer.channels[CH_SQUISH].is_some(), Ordering::Relaxed);
 
-            if !mixer.has_active() {
+            if !mixer.has_active() || mixer.paused {
                 (api.sleep)(15);
                 continue;
             }
@@ -1582,6 +1601,12 @@ mod runtime {
     pub fn set_speed(speed: f32) {
         if THREAD_RUNNING.load(Ordering::Acquire) {
             CMD_Q.push(AudioCmd::SetSpeed(speed));
+        }
+    }
+
+    pub fn set_paused(paused: bool) {
+        if THREAD_RUNNING.load(Ordering::Acquire) {
+            CMD_Q.push(AudioCmd::SetPaused(paused));
         }
     }
 
@@ -2519,6 +2544,7 @@ mod runtime {
     use super::*;
     pub fn push_options() {}
     pub fn set_speed(_speed: f32) {}
+    pub fn set_paused(_paused: bool) {}
     #[allow(dead_code)]
     pub fn start_clip_audio(
         _source_path: &str,

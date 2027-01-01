@@ -139,6 +139,110 @@ const ROW_CANCEL_MOVE: usize = 20;
 const ROW_RESCAN: usize = 21;
 const ROW_DIAGNOSTICS: usize = 22;
 
+/// Repeat / playlist progression mode for VaM `.var` archives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepeatMode {
+    /// Repeat the active clip seamlessly.
+    LoopClip,
+    /// Auto-advance through every clip in the current `.var` archive (`0 -> 1 -> ... -> N-1`)
+    /// preserving the exact paired partner & anchor across segments!
+    Sequential,
+    /// Play the active clip once and smoothly blend out.
+    PlayOnce,
+}
+
+impl RepeatMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LoopClip => "Loop Clip",
+            Self::Sequential => "Sequential (.var)",
+            Self::PlayOnce => "Play Once",
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LoopClip => "loop",
+            Self::Sequential => "sequential",
+            Self::PlayOnce => "once",
+        }
+    }
+
+    pub const fn is_loop_clip(self) -> bool {
+        matches!(self, Self::LoopClip)
+    }
+
+    pub const fn cycled(self) -> Self {
+        match self {
+            Self::LoopClip => Self::Sequential,
+            Self::Sequential => Self::PlayOnce,
+            Self::PlayOnce => Self::LoopClip,
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("sequential")
+            || s.eq_ignore_ascii_case("playlist")
+            || s.eq_ignore_ascii_case("next")
+        {
+            Self::Sequential
+        } else if s.eq_ignore_ascii_case("once")
+            || s.eq_ignore_ascii_case("false")
+            || s.eq_ignore_ascii_case("off")
+        {
+            Self::PlayOnce
+        } else {
+            Self::LoopClip
+        }
+    }
+}
+
+/// Returns the next clip index when `mode == RepeatMode::Sequential` and more clips remain in the
+/// active `.var` archive.
+#[inline]
+pub const fn next_sequential_clip(
+    mode: RepeatMode,
+    cur_clip_idx: usize,
+    total_clips: usize,
+) -> Option<usize> {
+    if matches!(mode, RepeatMode::Sequential) && cur_clip_idx + 1 < total_clips {
+        Some(cur_clip_idx + 1)
+    } else {
+        None
+    }
+}
+
+/// Watches GTA VI's `GET_GAME_TIMER` (which freezes whenever the Pause Menu, Map, or loading
+/// screen is open) against monotonic wall-clock `now_us` so audio & timeline pause and resume in
+/// bit-exact sync!
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GamePauseWatch {
+    last_game_ms: Option<u32>,
+    still_since_us: u64,
+}
+
+/// Pause threshold (120 ms of frozen `GET_GAME_TIMER` -> instant pause, zero false positives >= 10 FPS).
+pub const PAUSE_FREEZE_THRESHOLD_US: u64 = 120_000;
+
+impl GamePauseWatch {
+    pub const fn new() -> Self {
+        Self {
+            last_game_ms: None,
+            still_since_us: 0,
+        }
+    }
+
+    /// Feeds `(game_timer_ms, wall_now_us)` and returns `true` while GTA VI is paused.
+    pub fn update(&mut self, game_ms: u32, now_us: u64) -> bool {
+        if self.last_game_ms != Some(game_ms) {
+            self.last_game_ms = Some(game_ms);
+            self.still_since_us = now_us;
+            return false;
+        }
+        now_us.saturating_sub(self.still_since_us) >= PAUSE_FREEZE_THRESHOLD_US
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackMode {
     Solo,
@@ -868,6 +972,11 @@ struct ActivePlayback {
     locked_handles: [Option<ScriptHandle>; 2],
     #[cfg(not(test))]
     peds_unlocked: bool,
+    /// Tracks GTA VI Pause Menu (`GET_GAME_TIMER` freeze) so audio & animation stay 100% synced!
+    #[cfg(not(test))]
+    pause_watch: GamePauseWatch,
+    #[cfg(not(test))]
+    game_paused: bool,
 }
 
 struct ModState {
@@ -883,7 +992,7 @@ struct ModState {
     spacing_idx: usize,
     height_idx: usize,
     partner_erection: bool,
-    loop_anim: bool,
+    repeat_mode: RepeatMode,
     speed_idx: usize,
     root_motion: RootMotionMode,
     facial_enabled: bool,
@@ -924,7 +1033,7 @@ impl Default for ModState {
             spacing_idx: DEFAULT_SPACING_IDX,
             height_idx: DEFAULT_HEIGHT_IDX,
             partner_erection: true,
-            loop_anim: true,
+            repeat_mode: RepeatMode::LoopClip,
             speed_idx: 3, // 1.00x
             root_motion: RootMotionMode::InPlace,
             facial_enabled: true,
@@ -1223,8 +1332,10 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
     if let Some(bms) = cfg.get_i64("blend_ms") {
         st.blend_ms = bms.clamp(50, 1500) as u32;
     }
-    if let Some(b) = cfg.get_bool("default_loop") {
-        st.loop_anim = b;
+    if let Some(rm) = cfg.get("default_repeat_mode") {
+        st.repeat_mode = RepeatMode::parse(&rm);
+    } else if let Some(b) = cfg.get_bool("default_loop") {
+        st.repeat_mode = if b { RepeatMode::LoopClip } else { RepeatMode::PlayOnce };
     }
     if let Some(b) = cfg.get_bool("default_facial") {
         st.facial_enabled = b;
@@ -1314,8 +1425,8 @@ fn load_persisted_settings(g: &Game<'_>, st: &mut ModState) {
             st.height_idx = idx as usize;
         }
     }
-    if let Some(b) = store.get_bool(K_LOOP) {
-        st.loop_anim = b;
+    if let Some(s) = store.get(K_LOOP) {
+        st.repeat_mode = RepeatMode::parse(&s);
     }
     if let Some(idx) = store.get_i64(K_SPEED_IDX) {
         if idx >= 0 && (idx as usize) < SPEED_PRESETS.len() {
@@ -1542,11 +1653,38 @@ fn emit_vam_scene_inactive(g: &Game<'_>, st: &mut ModState, force: bool) {
 #[cfg(not(test))]
 fn stop_playback_now(g: &Game<'_>, st: &mut ModState) {
     unlock_playback_peds(st);
+    vam_audio::set_paused(false);
     vam_audio::stop_all();
+    rage_anim::set_paused(false, monotonic_now_us(g));
     rage_anim::set_oral_face_suppression(false);
     rage_anim::clear_pose();
     st.playback = None;
     emit_vam_scene_inactive(g, st, false);
+}
+
+/// Reads a ped's live Appearance Menu height scale (`1.0` if AM isn't installed or yields scale
+/// during intimacy) so Paired 2-person alignment stays 1:1 in world space even when Lucia is
+/// scaled shorter (e.g. `eff = 0.942`).
+#[cfg(not(test))]
+fn query_ped_am_scale(g: &Game<'_>, ped: &Ped<'_>) -> f32 {
+    let Ok(m) = ped.model() else { return 1.0 };
+    let h = m.hash();
+    let idx = if h == HASH_LEAD_MAN {
+        2
+    } else if h == HASH_LEAD_WOMAN {
+        3
+    } else {
+        return 1.0;
+    };
+    let Ok(res) = g.call_export("viper_appearance_menu", "am_get_state", &BusArgs::new()) else {
+        return 1.0;
+    };
+    if res.bool(1) == Some(true) {
+        return 1.0;
+    }
+    res.float(idx)
+        .map(|s| (s as f32).clamp(0.55, 1.80))
+        .unwrap_or(1.0)
 }
 
 #[cfg(not(test))]
@@ -1565,7 +1703,9 @@ fn player_wants_cancel(g: &Game<'_>) -> bool {
 fn begin_blend_out(g: &Game<'_>, st: &mut ModState, now_ms: u64) {
     let bms = st.blend_ms;
     unlock_playback_peds(st);
+    vam_audio::set_paused(false);
     vam_audio::stop_all();
+    rage_anim::set_paused(false, monotonic_now_us(g));
     rage_anim::set_oral_face_suppression(false);
     emit_vam_scene_inactive(g, st, false);
     if let Some(pb) = st.playback.as_mut() {
@@ -1590,7 +1730,7 @@ fn sync_live_render_options(g: &Game<'_>, st: &ModState) {
         };
         rage_anim::update_render_options(
             monotonic_now_us(g),
-            st.loop_anim,
+            st.repeat_mode.is_loop_clip(),
             st.speed(),
             eff_rm,
             st.facial_enabled,
@@ -1726,7 +1866,7 @@ fn start_clip_playback(
             vammoan_cfg,
             audio_events,
             moan_events,
-            st.loop_anim,
+            st.repeat_mode.is_loop_clip(),
             st.speed(),
             st.root_motion,
             st.facial_enabled,
@@ -1805,6 +1945,8 @@ fn start_clip_playback(
         };
         rage_anim::attach_live_body_surface(g, 0, ped_a.address(), &mut rig_a, root_a);
         rage_anim::attach_live_body_surface(g, 1, ped_b.address(), &mut rig_b, root_b);
+        rig_a.am_scale = query_ped_am_scale(g, &ped_a);
+        rig_b.am_scale = query_ped_am_scale(g, &ped_b);
 
         let partner_z_offset = compute_partner_z_offset(height_m);
         let paired_scale_z = ik_solver::compute_paired_scale_z(&rig_a, &rig_b);
@@ -1902,6 +2044,8 @@ fn start_clip_playback(
                 last_repin_log_ms: 0,
                 locked_handles: [h_a, h_b],
                 peds_unlocked: false,
+                pause_watch: GamePauseWatch::new(),
+                game_paused: false,
             });
             emit_vam_scene_state(
                 g,
@@ -1915,6 +2059,7 @@ fn start_clip_playback(
                 &stage_name,
             );
         }
+        vam_audio::set_paused(false);
         vam_audio::start_clip_audio(
             &source_path,
             &roots_clone,
@@ -1927,11 +2072,13 @@ fn start_clip_playback(
 
         ensure_tick_running(g, state);
         viper::log!(
-            "vam-anim: playing PAIRED '{clip_label}' [{actors_label}] (A={addr_a:#x}/{skel_a:#x} B={addr_b:#x}/{skel_b:#x} rel=({:.2},{:.2}) yaw={:.1}deg spacing={:+.2}m sz={paired_scale_z:.3} ank_dz={partner_z_offset:+.3}m hook={})",
+            "vam-anim: playing PAIRED '{clip_label}' [{actors_label}] (A={addr_a:#x}/{skel_a:#x} B={addr_b:#x}/{skel_b:#x} rel=({:.2},{:.2}) yaw={:.1}deg spacing={:+.2}m sz={paired_scale_z:.3} am_s={:.3}/{:.3} ank_dz={partner_z_offset:+.3}m hook={})",
             rel_pos_r[0],
             rel_pos_r[1],
             rel_yaw_rad.to_degrees(),
             spacing_m,
+            rig_a.am_scale,
+            rig_b.am_scale,
             hook_st.label()
         );
         let _ = g.notify(&format!("Paired: {clip_label} ({actors_label})"));
@@ -2020,6 +2167,8 @@ fn start_clip_playback(
             last_repin_log_ms: 0,
             locked_handles: [None, None],
             peds_unlocked: true,
+            pause_watch: GamePauseWatch::new(),
+            game_paused: false,
         });
         emit_vam_scene_state(
             g,
@@ -2033,6 +2182,7 @@ fn start_clip_playback(
             &stage_name,
         );
     }
+    vam_audio::set_paused(false);
     vam_audio::start_clip_audio(
         &source_path,
         &roots_clone,
@@ -2078,7 +2228,7 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             cancel_on_move,
             menu_open,
             speed,
-            loop_anim,
+            repeat_mode,
             blend_ms,
             elapsed_in_ms,
         ) = {
@@ -2091,11 +2241,37 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                 st.cancel_on_move,
                 st.menu_open,
                 st.speed(),
-                st.loop_anim,
+                st.repeat_mode,
                 st.blend_ms,
                 pb.elapsed_in_ms,
             )
         };
+        let loop_anim = repeat_mode.is_loop_clip();
+
+        // Pause-Menu / Map / Loading Screen exact A/V sync freeze via GTA VI `GET_GAME_TIMER`!
+        let game_ms = viper::commands::game_timer(g);
+        let (now_paused, pause_changed) = {
+            let pb = st.playback.as_mut().unwrap();
+            let p = pb.pause_watch.update(game_ms, now_us);
+            let ch = p != pb.game_paused;
+            pb.game_paused = p;
+            if p {
+                pb.last_tick_us = now_us;
+            }
+            (p, ch)
+        };
+        if pause_changed {
+            rage_anim::set_paused(now_paused, now_us);
+            vam_audio::set_paused(now_paused);
+            if now_paused {
+                viper::log!("vam-anim: game paused — audio & timeline frozen in sync");
+            } else {
+                viper::log!("vam-anim: game resumed — audio & timeline synced");
+            }
+        }
+        if now_paused {
+            return Ok(Flow::Continue);
+        }
 
         let ped0 = if paired_active {
             find_ped_by_addr(g, slot0_addr)
@@ -2267,6 +2443,7 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                                 &mut new_rig,
                                 new_root,
                             );
+                            new_rig.am_scale = query_ped_am_scale(g, ped);
                             if s == 0 {
                                 pb.slot0_skel_ptr = live_skel;
                                 pb.slot0_rig = new_rig;
@@ -2335,12 +2512,11 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             return Ok(Flow::Stop);
         }
 
-        let Some(clip_dur) = st
+        let Some((clip_dur, total_clips)) = st
             .sources
             .get(src_idx)
             .and_then(|s| s.loaded.as_ref())
-            .and_then(|a| a.clips.get(clip_idx))
-            .map(|clip| clip.duration_sec)
+            .and_then(|a| a.clips.get(clip_idx).map(|c| (c.duration_sec, a.clips.len())))
         else {
             stop_playback_now(g, &mut st);
             st.tick_task = None;
@@ -2437,8 +2613,22 @@ fn ensure_tick_running(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             vam_audio::tick_sync(clip_time, now_ms, paired_active, cm, or);
         }
 
-        // End-of-clip smooth blend-out when non-looping.
+        // End-of-clip: either auto-advance seamlessly to the next clip in this `.var` archive
+        // (`RepeatMode::Sequential`) or smoothly blend out (`RepeatMode::PlayOnce`)!
         if !loop_anim && phase == PlayPhase::Active && clip_time >= clip_dur {
+            if let Some(next_ci) = next_sequential_clip(repeat_mode, clip_idx, total_clips) {
+                viper::log!(
+                    "vam-anim: sequential .var playlist advancing clip {}/{} -> {}/{}",
+                    clip_idx + 1,
+                    total_clips,
+                    next_ci + 1,
+                    total_clips
+                );
+                // Drop RefCell borrow before starting the next clip cleanly on the same anchor/peds.
+                drop(st);
+                let _ = start_clip_playback(g, &st_rc, src_idx, next_ci);
+                return Ok(Flow::Continue);
+            }
             viper::log!("vam-anim: blending out (clip finished)");
             begin_blend_out(g, &mut st, now_ms);
         }
@@ -2538,8 +2728,9 @@ impl VamAnimMenu {
                 .description("Fine-tune Paired partner vertical height (-0.16 m to +0.16 m) for heels/seats/terrain. Updates live during playback!"),
             Row::toggle("Partner Erection", st.partner_erection)
                 .description("Paired mode: notifies Spicy Manager via VIper Bus (vam:scene_state) to enable male erection + Penis Magnet during paired scenes."),
-            Row::toggle("Loop Animation", st.loop_anim)
-                .description("Repeat the active clip seamlessly when it reaches the end."),
+            Row::action("Repeat / Playlist")
+                .detail(st.repeat_mode.label())
+                .description("Loop Clip repeats current clip; Sequential (.var) auto-advances through every clip in the archive; Play Once stops after one play."),
             Row::action("Playback Speed")
                 .detail(format!("{:.2}x", st.speed()))
                 .description("Cycle playback speed (0.25x to 2.00x)."),
@@ -2736,11 +2927,6 @@ impl MenuHandler for VamAnimMenu {
                                 emit_vam_scene_state(g, &mut st, true, a0, a1, cm, or, on, &sn);
                             }
                         }
-                        ROW_LOOP => {
-                            st.loop_anim = on;
-                            let _ = g.store().set(K_LOOP, if on { "true" } else { "false" });
-                            sync_live_render_options(g, &st);
-                        }
                         ROW_FACIAL => {
                             st.facial_enabled = on;
                             let _ = g.store().set(K_FACIAL, if on { "true" } else { "false" });
@@ -2886,6 +3072,19 @@ impl MenuHandler for VamAnimMenu {
                     };
                     let _ = g.store().set(K_HEIGHT_IDX, idx);
                     let _ = g.notify(&format!("Partner Height: {hm:+.2} m"));
+                    if let Some(p) = menu.page_mut() {
+                        p.set_rows(self.build_main_rows());
+                    }
+                }
+                ROW_LOOP => {
+                    let next = {
+                        let mut st = self.state.borrow_mut();
+                        st.repeat_mode = st.repeat_mode.cycled();
+                        sync_live_render_options(g, &st);
+                        st.repeat_mode
+                    };
+                    let _ = g.store().set(K_LOOP, next.as_str());
+                    let _ = g.notify(&format!("Repeat / Playlist: {}", next.label()));
                     if let Some(p) = menu.page_mut() {
                         p.set_rows(self.build_main_rows());
                     }
@@ -3441,5 +3640,31 @@ mod tests {
             classify_live_paired_contact(2, 1, 0, [0.0, -1.10, 0.50], Some([0.0, -0.95, 0.95]), male_hip, male_fwd),
             (1, 0)
         );
+    }
+
+    #[test]
+    fn sequential_playlist_mode_and_pause_watch_invariants() {
+        // 1. RepeatMode cycle + legacy bool parsing + sequential advance
+        assert_eq!(RepeatMode::parse("true"), RepeatMode::LoopClip);
+        assert_eq!(RepeatMode::parse("false"), RepeatMode::PlayOnce);
+        assert_eq!(RepeatMode::parse("sequential"), RepeatMode::Sequential);
+        assert_eq!(RepeatMode::LoopClip.cycled(), RepeatMode::Sequential);
+        assert_eq!(RepeatMode::Sequential.cycled(), RepeatMode::PlayOnce);
+        assert_eq!(RepeatMode::PlayOnce.cycled(), RepeatMode::LoopClip);
+
+        assert_eq!(next_sequential_clip(RepeatMode::Sequential, 0, 5), Some(1));
+        assert_eq!(next_sequential_clip(RepeatMode::Sequential, 3, 5), Some(4));
+        assert_eq!(next_sequential_clip(RepeatMode::Sequential, 4, 5), None);
+        assert_eq!(next_sequential_clip(RepeatMode::LoopClip, 0, 5), None);
+        assert_eq!(next_sequential_clip(RepeatMode::PlayOnce, 0, 5), None);
+
+        // 2. GamePauseWatch detects frozen GET_GAME_TIMER cleanly and resumes immediately!
+        let mut pw = GamePauseWatch::new();
+        assert!(!pw.update(1000, 1_000_000));
+        assert!(!pw.update(1016, 1_016_000)); // ticking normally
+        assert!(!pw.update(1016, 1_100_000)); // 84 ms still (< 120 ms)
+        assert!(pw.update(1016, 1_140_000));  // 124 ms frozen -> PAUSED!
+        assert!(pw.update(1016, 5_000_000));  // still in pause menu
+        assert!(!pw.update(1032, 5_016_000)); // game timer advanced -> RESUMED immediately!
     }
 }

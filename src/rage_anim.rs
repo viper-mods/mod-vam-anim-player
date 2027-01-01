@@ -989,6 +989,9 @@ static PLAY_HAND_MARGIN_MM: AtomicI32 = AtomicI32::new(15);
 /// Suppresses VaM jaw/lip FaceEngine writes while live Paired Oral contact is active so VaM's
 /// closed striptease face track never fights Spicy Manager's wide-open oral wraparound!
 static PLAY_SUPPRESS_ORAL_FACE: AtomicBool = AtomicBool::new(false);
+/// Freezes render-thread clip time & blend transitions cleanly while the GTA VI Pause Menu is open!
+static PLAY_PAUSED: AtomicBool = AtomicBool::new(false);
+static PAUSE_START_US: AtomicU64 = AtomicU64::new(0);
 /// Caps `cached crFrameData` log lines to 8 per session so transient RAGE 9 arena buffers never
 /// bloat `viper.log`.
 #[cfg(all(target_os = "windows", target_arch = "x86_64", not(test)))]
@@ -1264,8 +1267,13 @@ pub(crate) fn eval_live_render_pose(slot_idx: usize, now_us: u64) -> Option<(Sol
     let bout_w = f32::from_bits(BLEND_OUT_FROM_W_BITS.load(Ordering::Acquire));
     let bdur_us = BLEND_DUR_US.load(Ordering::Acquire);
 
+    let eff_now_us = if PLAY_PAUSED.load(Ordering::Acquire) {
+        epoch_us
+    } else {
+        now_us
+    };
     let (clip_time, base_weight, done) =
-        eval_render_timing(now_us, epoch_us, base_sec, speed, bin_us, bout_us, bout_w, bdur_us);
+        eval_render_timing(eff_now_us, epoch_us, base_sec, speed, bin_us, bout_us, bout_w, bdur_us);
     if slot_idx == 0 {
         LIVE_CLIP_TIME_BITS.store(clip_time.to_bits(), Ordering::Relaxed);
     }
@@ -1471,6 +1479,8 @@ fn arm_master_clock(
     PLAY_ROOT_FULL.store(root_motion == RootMotionMode::Full, Ordering::Release);
     PLAY_FACIAL.store(facial, Ordering::Release);
     PLAY_SUPPRESS_ORAL_FACE.store(false, Ordering::Release);
+    PLAY_PAUSED.store(false, Ordering::Release);
+    PAUSE_START_US.store(0, Ordering::Release);
     BLEND_IN_START_US.store(now_us, Ordering::Release);
     BLEND_OUT_START_US.store(0, Ordering::Release);
     BLEND_OUT_FROM_W_BITS.store(1.0f32.to_bits(), Ordering::Release);
@@ -1666,6 +1676,48 @@ pub fn set_oral_face_suppression(suppress: bool) {
     }
 }
 
+/// Freezes or resumes the shared render-thread animation clock in exact sync with GTA VI's
+/// `GET_GAME_TIMER` pause state (zero timeline advance and zero A/V desync across pause menus!).
+#[allow(dead_code)]
+pub fn set_paused(paused: bool, now_us: u64) {
+    let was = PLAY_PAUSED.load(Ordering::Acquire);
+    if was == paused {
+        return;
+    }
+    if paused {
+        let old_epoch = PLAY_EPOCH_US.load(Ordering::Acquire);
+        let old_base = f32::from_bits(PLAY_BASE_SEC_BITS.load(Ordering::Acquire));
+        let old_speed = f32::from_bits(PLAY_SPEED_BITS.load(Ordering::Acquire));
+        let frozen_t = (old_base + (now_us.saturating_sub(old_epoch) as f32 * 1e-6) * old_speed).max(0.0);
+        PLAY_BASE_SEC_BITS.store(frozen_t.to_bits(), Ordering::Release);
+        PLAY_EPOCH_US.store(now_us, Ordering::Release);
+        PAUSE_START_US.store(now_us, Ordering::Release);
+        PLAY_PAUSED.store(true, Ordering::Release);
+    } else {
+        let paused_at = PAUSE_START_US.swap(0, Ordering::AcqRel);
+        let paused_dur = if paused_at > 0 {
+            now_us.saturating_sub(paused_at)
+        } else {
+            0
+        };
+        if paused_dur > 0 {
+            let bin = BLEND_IN_START_US.load(Ordering::Acquire);
+            if bin != 0 {
+                BLEND_IN_START_US.store(bin.saturating_add(paused_dur), Ordering::Release);
+            }
+            let bout = BLEND_OUT_START_US.load(Ordering::Acquire);
+            if bout != 0 {
+                BLEND_OUT_START_US.store(bout.saturating_add(paused_dur), Ordering::Release);
+            }
+        }
+        PLAY_EPOCH_US.store(now_us, Ordering::Release);
+        PLAY_PAUSED.store(false, Ordering::Release);
+    }
+    for st in &SLOTS {
+        st.last_eval_us.store(0, Ordering::Release);
+    }
+}
+
 /// Updates live playback options (Loop / Speed / Root Motion / Facial) mid-clip without any
 /// time jump or stutter across all active slots!
 #[allow(dead_code)]
@@ -1679,7 +1731,11 @@ pub fn update_render_options(
     let old_epoch = PLAY_EPOCH_US.load(Ordering::Acquire);
     let old_base = f32::from_bits(PLAY_BASE_SEC_BITS.load(Ordering::Acquire));
     let old_speed = f32::from_bits(PLAY_SPEED_BITS.load(Ordering::Acquire));
-    let cur_t = old_base + (now_us.saturating_sub(old_epoch) as f32 * 1e-6) * old_speed;
+    let cur_t = if PLAY_PAUSED.load(Ordering::Acquire) {
+        old_base
+    } else {
+        old_base + (now_us.saturating_sub(old_epoch) as f32 * 1e-6) * old_speed
+    };
 
     PLAY_BASE_SEC_BITS.store(cur_t.max(0.0).to_bits(), Ordering::Release);
     PLAY_EPOCH_US.store(now_us, Ordering::Release);

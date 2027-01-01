@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.1-beta.5
+
+- **Pause-Menu Audio Pause & Exact A/V Sync**:
+  - Watches GTA VI's `GET_GAME_TIMER` (`GamePauseWatch`, 120 ms threshold) so opening the Pause Menu, Map, or loading screen immediately silences & freezes the `winmm.dll` audio mixer (`AudioCmd::SetPaused`) and render-thread animation clock (`rage_anim::set_paused`), resuming from the exact sample & frame with 0 ms A/V desync!
+- **Sequential `.var` Playlist Auto-Advance Mode**:
+  - Upgraded `Repeat / Playlist` to support **`Loop Clip`**, **`Sequential (.var)`** (automatically plays clip `1 -> 2 -> ... -> N` in multi-segment `.var` scenes like `017-Her-Sex-Playlist` and `012 Cyber Striptease`, seamlessly re-arming each segment's music/triggers on the same paired partner & anchor!), and **`Play Once`**, exposed in both the in-game menu and Launcher Settings UI.
+- **Supine Flat-Back Spine Guard & Height-Scale-Aware Paired Alignment**:
+  - Eliminated Jason's arched-back bridge when lying flat on his back by tightening `hip -> chest` lean aim, adding an anatomical thoracolumbar backward-extension clamp (`<= 18°` while preserving full `65°` forward flexion), and relaxing supine pelvis floor clearance smoothly from `10 cm` to `2 cm`.
+  - Queries live Appearance Menu per-ped height scale (`am_get_state` `eff` scale, e.g. `0.942x` on Lucia) and compensates paired vertical & horizontal travel by `1.0 / am_scale` so world-space pelvis/head contact aligns 1:1 with vanilla or scaled partners!
+- **5-Zone Self-Contact Hand Retargeting to Live Body Proportions**:
+  - Smoothly retargets VaM hand targets approaching the left/right breasts, left/right glutes/butt, or pelvic/genital zone onto THIS ped's live mesh-fitted skin surface anchors (`BodySurfaceProfile`) with velocity-capped `45 ms` temporal glide, eliminating proportion miss-aim and capsule snagging on curvier VaM/CBBE bodies!
+
 ## v0.2.1-beta.4
 
 - **VAMMoan Vocal vs Shared SFX Isolation (`hazmhox.vammoan.25.var`)**:

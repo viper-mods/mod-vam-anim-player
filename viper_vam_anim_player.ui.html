@@ -209,6 +209,14 @@
         </select>
       </div>
       <div class="field">
+        <label for="default_repeat_mode">Repeat / Playlist Mode</label>
+        <select id="default_repeat_mode">
+          <option value="loop" selected>Loop Clip</option>
+          <option value="sequential">Sequential (Next in .var)</option>
+          <option value="once">Play Once</option>
+        </select>
+      </div>
+      <div class="field">
         <label for="default_speed">Default Playback Speed</label>
         <select id="default_speed">
           <option value="0.25">0.25x (Slow)</option>
@@ -289,16 +297,6 @@
         </div>
         <label class="switch">
           <input id="default_partner_erection" type="checkbox" checked />
-          <span class="track"><span class="thumb"></span></span>
-        </label>
-      </div>
-      <div class="toggle-row">
-        <div class="toggle-copy">
-          <strong>Loop Animations</strong>
-          <span>Seamlessly repeat clips when they reach the end.</span>
-        </div>
-        <label class="switch">
-          <input id="default_loop" type="checkbox" checked />
           <span class="track"><span class="thumb"></span></span>
         </label>
       </div>
@@ -396,7 +394,7 @@ const DEFAULTS = {
   default_speed: "1.0",
   default_root_motion: "in_place",
   blend_ms: "250",
-  default_loop: true,
+  default_repeat_mode: "loop",
   default_facial: true,
   default_hand_clearance: true,
   default_partner_clearance: true,
@@ -423,7 +421,8 @@ function applyForm(mod) {
   document.getElementById("default_speed").value = String(m.default_speed ?? DEFAULTS.default_speed);
   document.getElementById("default_root_motion").value = m.default_root_motion || DEFAULTS.default_root_motion;
   document.getElementById("blend_ms").value = String(m.blend_ms ?? DEFAULTS.blend_ms);
-  document.getElementById("default_loop").checked = m.default_loop !== undefined ? Boolean(m.default_loop) : DEFAULTS.default_loop;
+  const legacyRepeat = m.default_loop === false ? "once" : DEFAULTS.default_repeat_mode;
+  document.getElementById("default_repeat_mode").value = m.default_repeat_mode || legacyRepeat;
   document.getElementById("default_facial").checked = m.default_facial !== undefined ? Boolean(m.default_facial) : DEFAULTS.default_facial;
   document.getElementById("default_hand_clearance").checked = m.default_hand_clearance !== undefined ? Boolean(m.default_hand_clearance) : DEFAULTS.default_hand_clearance;
   document.getElementById("default_partner_clearance").checked = m.default_partner_clearance !== undefined ? Boolean(m.default_partner_clearance) : DEFAULTS.default_partner_clearance;
@@ -450,7 +449,8 @@ function collectMod() {
     default_speed: parseFloat(document.getElementById("default_speed").value) || 1.0,
     default_root_motion: document.getElementById("default_root_motion").value,
     blend_ms: blend,
-    default_loop: document.getElementById("default_loop").checked,
+    default_repeat_mode: document.getElementById("default_repeat_mode").value,
+    default_loop: document.getElementById("default_repeat_mode").value === "loop",
     default_facial: document.getElementById("default_facial").checked,
     default_hand_clearance: document.getElementById("default_hand_clearance").checked,
     default_partner_clearance: document.getElementById("default_partner_clearance").checked,

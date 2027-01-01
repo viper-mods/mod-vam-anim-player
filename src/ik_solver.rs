@@ -215,6 +215,10 @@ pub struct PedBindRig {
     /// `mr_get_body_surface` VaM/CBBE mesh vertices when present, or shoulder-width scaled
     /// anatomical defaults on vanilla peds).
     pub body_surface: BodySurfaceProfile,
+    /// Live Appearance Menu height scale factor for this ped (`1.0` vanilla, e.g. `0.942` when
+    /// Lucia is scaled shorter in Appearance Menu). Used in Paired mode to divide local root
+    /// travel & height by `am_scale` so world-space contact stays 1:1 with the partner!
+    pub am_scale: f32,
 }
 
 /// Per-vertex anatomical region flags matching `viper_model_replacement::soft_surface` ABI v1.
@@ -576,6 +580,7 @@ impl PedBindRig {
                 r_thigh_r: 0.084,
                 from_live_mesh: false,
             },
+            am_scale: 1.0,
         };
         rig.bind_pos[B_ROOT] = [0.0, 0.0, 0.0];
         rig.bind_pos[B_PELVIS] = [0.0, 0.0, 0.96];
@@ -1558,6 +1563,140 @@ pub fn solve_vam_frame_full(
     )
 }
 
+/// Clamps excessive thoracolumbar backward hyperextension (`+X` pitch in RAGE 9 Z-up) between
+/// `hip_rot` and `delta_chest` while preserving full forward flexion (`<= 68 deg`), lateral bend,
+/// and axial twist — prevents supine male rigs (e.g. `TheDUDE` lying on his back) from bowing
+/// upward into a gymnast bridge!
+pub fn clamp_spine_back_extension(hip_rot: Quat, delta_chest: Quat) -> Quat {
+    let rel = hip_rot.conj().mul(delta_chest).normalized();
+    let (swing, twist) = rel.swing_twist([0.0, 0.0, 1.0]);
+    let up = swing.rotate([0.0, 0.0, 1.0]);
+    // In RAGE 9 Z-up (`+Y` Forward, `+Z` Up): `up[1] < 0` is BACKWARD spine extension (arching!).
+    // Limit backward pitch smoothly to `<= 18 deg` (`sin(18 deg) ≈ 0.309`), preserving lateral
+    // lean `up[0]` and full forward flexion (`up[1] >= 0`).
+    const MAX_BACK_SIN: f32 = 0.309;
+    if up[1] < -MAX_BACK_SIN {
+        let clamped_y = -MAX_BACK_SIN;
+        let rem_sq = (1.0 - clamped_y * clamped_y).max(1e-4);
+        let xz_sq = up[0] * up[0] + up[2] * up[2];
+        let clamped_up = if xz_sq > 1e-6 {
+            let s = sqrt_f32(rem_sq / xz_sq);
+            [up[0] * s, clamped_y, up[2] * s]
+        } else {
+            [0.0, clamped_y, sqrt_f32(rem_sq)]
+        };
+        let swing_clamped = Quat::shortest_arc([0.0, 0.0, 1.0], clamped_up);
+        hip_rot.mul(swing_clamped.mul(twist)).normalized()
+    } else {
+        delta_chest
+    }
+}
+
+/// Retargets a VaM hand target smoothly onto THIS ped's live anatomical skin surface when the VaM
+/// animation approaches any of the 5 self-contact zones (L/R breasts, L/R glutes/butt, or
+/// pelvic/genital region), eliminating miss-aim and capsule snagging caused by body-size /
+/// VaM-CBBE proportion differences!
+fn retarget_self_contact_hand(
+    hand_adj_vam: [f32; 3],
+    chest_rel_target: [f32; 3],
+    vam_hip_pos: [f32; 3],
+    hip_rot: Quat,
+    vam_chest_pos: [f32; 3],
+    delta_chest: Quat,
+    rig: &PedBindRig,
+    posed_pos: &[[f32; 3]; NUM_BODY_BONES],
+    self_caps: &SelfBodyColliders,
+    extra_margin: f32,
+) -> [f32; 3] {
+    let bp = &rig.body_surface;
+    let live_genital = v_add(
+        posed_pos[B_PELVIS],
+        hip_rot.rotate([0.0, 0.088 * (bp.pelvis_r / 0.125).clamp(0.85, 1.35), -0.112]),
+    );
+    let gen_out = v_norm(hip_rot.rotate([0.0, 0.85, -0.52])).unwrap_or([0.0, 1.0, 0.0]);
+
+    // 5 canonical VaM DAZ G2F self-contact zones paired with THIS ped's live mesh-fitted surfaces:
+    // `(vam_anchor, vam_r, live_anchor, live_r, live_out_dir)`
+    let zones: [([f32; 3], f32, [f32; 3], f32, [f32; 3]); 5] = [
+        // 0: Left Breast
+        (
+            v_add(vam_chest_pos, delta_chest.rotate([-0.082, 0.096, 0.010])),
+            0.082,
+            self_caps[2].a,
+            bp.l_breast_r,
+            self_caps[2].out_bias,
+        ),
+        // 1: Right Breast
+        (
+            v_add(vam_chest_pos, delta_chest.rotate([0.082, 0.096, 0.010])),
+            0.082,
+            self_caps[3].a,
+            bp.r_breast_r,
+            self_caps[3].out_bias,
+        ),
+        // 2: Left Glute / Butt
+        (
+            v_add(vam_hip_pos, hip_rot.rotate([-0.078, -0.085, -0.042])),
+            0.095,
+            self_caps[5].a,
+            bp.l_glute_r,
+            self_caps[5].out_bias,
+        ),
+        // 3: Right Glute / Butt
+        (
+            v_add(vam_hip_pos, hip_rot.rotate([0.078, -0.085, -0.042])),
+            0.095,
+            self_caps[6].a,
+            bp.r_glute_r,
+            self_caps[6].out_bias,
+        ),
+        // 4: Genital / Pubic Zone
+        (
+            v_add(vam_hip_pos, hip_rot.rotate([0.0, 0.080, -0.108])),
+            0.072,
+            live_genital,
+            0.075 * (bp.pelvis_r / 0.120).clamp(0.85, 1.30),
+            gen_out,
+        ),
+    ];
+
+    let mut best_w = 0.0f32;
+    let mut best_target = chest_rel_target;
+    let skin_pad = (0.024 + extra_margin * 0.65).clamp(0.014, 0.055);
+
+    for (vam_c, vam_r, live_c, live_r, out_dir) in zones {
+        let rel = v_sub(hand_adj_vam, vam_c);
+        let d = v_len(rel);
+        // Activate smoothly within 22 cm of the canonical zone center!
+        let w = smoothstep01((0.22 - d) / 0.13);
+        if w <= best_w {
+            continue;
+        }
+        // Preserve the hand's exact stroking direction around the zone while gently biasing
+        // near-center points outward so hands NEVER dive through the core of a curvy breast/glute!
+        let dir = v_norm(v_add(rel, v_scale(out_dir, 0.040))).unwrap_or(out_dir);
+        let target_r = if d <= vam_r {
+            // Inside or touching the canonical zone surface -> place right on LIVE outer skin!
+            live_r + skin_pad
+        } else {
+            // Hovering just outside -> map smoothly onto live surface + excess radial clearance
+            (live_r + skin_pad) + (d - vam_r) * (live_r / vam_r).clamp(0.85, 1.35)
+        };
+        best_w = w;
+        best_target = v_add(live_c, v_scale(dir, target_r));
+    }
+
+    if best_w > 1e-4 {
+        [
+            chest_rel_target[0] + (best_target[0] - chest_rel_target[0]) * best_w,
+            chest_rel_target[1] + (best_target[1] - chest_rel_target[1]) * best_w,
+            chest_rel_target[2] + (best_target[2] - chest_rel_target[2]) * best_w,
+        ]
+    } else {
+        chest_rel_target
+    }
+}
+
 /// Extended full-featured solver with live-mesh body-proportion-aware 10-capsule self + partner
 /// hand/palm/forearm/elbow & riding-thigh clearance (`hand_clearance`, `hand_margin_m`,
 /// `partner_colliders`), standing high-heel lift compensation, and live oral-face DOF yield!
@@ -1591,10 +1730,24 @@ pub fn solve_vam_frame_opts(
     // Un-yaw rotation aligning frame-0 VaM facing direction onto GTA VI +Y forward.
     let q_unyaw = Quat::from_rot_z(-clip.anchor_yaw_rad);
     // Scale vertically using either the shared paired vertical scale (1:1 between Actor A &
-    // Partner B!) or this ped's natural hip-above-ankle height in Solo mode.
+    // Partner B, compensated by any live Appearance Menu height scale `rig.am_scale` so world-space
+    // contact stays 1:1 even when Lucia is scaled shorter e.g. 0.942x!) or this ped's natural
+    // hip-above-ankle height in Solo mode.
     let vam_hip_above_foot = (VAM_REF_HIP_Z - 0.044).max(0.50);
+    let am_s = if paired_scale_z.is_some()
+        && rig.am_scale.is_finite()
+        && (0.55..=1.80).contains(&rig.am_scale)
+    {
+        rig.am_scale
+    } else {
+        1.0
+    };
+    let inv_am = 1.0 / am_s;
     let scale_z = paired_scale_z
-        .map(|s| if s.is_finite() { s.clamp(0.70, 1.35) } else { 1.0 })
+        .map(|s| {
+            let base = if s.is_finite() { s.clamp(0.70, 1.35) } else { 1.0 };
+            (base * inv_am).clamp(0.70, 1.50)
+        })
         .unwrap_or_else(|| (rig.hip_above_ankle / vam_hip_above_foot).clamp(0.70, 1.35));
 
     // Helper: convert a VaM controller into anchored RAGE 9 Z-up coordinates in the ped's
@@ -1623,17 +1776,23 @@ pub fn solve_vam_frame_opts(
         .or_else(|| ctrl_r(VamCtrl::Pelvis))
         .unwrap_or(([0.0, 0.0, rig.pelvis_z], Quat::IDENTITY));
 
-    // In-place strips ongoing XY travel so the ped dances on the spot; Full preserves travel.
+    // In-place strips ongoing XY travel so the ped dances on the spot; Full preserves travel
+    // (compensated by `inv_am` in Paired mode so Appearance Menu height scaling never pulls a
+    // shorter ped short of their partner's world XY contact!).
     let root_xy = match root_motion {
         RootMotionMode::InPlace => [0.0, 0.0],
-        RootMotionMode::Full => [hip_pos[0], hip_pos[1]],
+        RootMotionMode::Full => [hip_pos[0] * inv_am, hip_pos[1] * inv_am],
     };
     let shift_xy = [hip_pos[0] - root_xy[0], hip_pos[1] - root_xy[1]];
     let adj = |p: [f32; 3]| -> [f32; 3] { [p[0] - shift_xy[0], p[1] - shift_xy[1], p[2]] };
 
-    // Clamp pelvis Z relative to this ped's real ankle plane so hips never sink below pavement
-    // while preserving full squats, kneeling, and jumps!
-    let min_hip_above_ankle = if paired_scale_z.is_some() { 0.10 } else { 0.14 };
+    // Clamp pelvis Z relative to this ped's real ankle plane: smoothly relax floor clearance down
+    // to 2 cm when lying supine/prone (`|hip_up.z| < 0.45`) so a ped lying flat on his back NEVER
+    // gets jacked 10 cm up into a mid-air arched bridge!
+    let hip_up_z = abs_f32(hip_rot.rotate([0.0, 0.0, 1.0])[2]);
+    let lying_w = 1.0 - smoothstep01((hip_up_z - 0.25) / 0.45);
+    let upright_min_hip = if paired_scale_z.is_some() { 0.10 } else { 0.14 };
+    let min_hip_above_ankle = upright_min_hip * (1.0 - lying_w) + 0.02 * lying_w;
     let hip_z_clamped = hip_pos[2].clamp(rig.ankle_z + min_hip_above_ankle, rig.pelvis_z + 0.65);
     out.root_delta = [root_xy[0], root_xy[1], hip_z_clamped - rig.pelvis_z];
 
@@ -1653,15 +1812,15 @@ pub fn solve_vam_frame_opts(
     set_bone!(B_ROOT, Quat::IDENTITY);
     set_bone!(B_PELVIS, hip_rot);
 
-    // 2. Smooth 6-bone Spine (`SKEL_Spine0..SKEL_Spine5`) with positional `hip -> chest` lean aim
+    // 2. Smooth 6-bone Spine (`SKEL_Spine0..SKEL_Spine5`) with gentle `hip -> chest` lean aim
+    //    + anatomical thoracolumbar backward-extension guard (prevents supine arched back while
+    //    keeping neutral upright poses at exact 0.000 deg identity!)
     let chest_ctrl = ctrl_r(VamCtrl::Chest);
-    let delta_chest = if let Some((c_pos, c_rot)) = chest_ctrl {
-        // Blend chest orientation with positional hip->chest lean correction (0.65 weight clamped
-        // <= 31.5 deg so kneeling/leaning oral & lap poses land accurately without spine kink!).
+    let raw_delta_chest = if let Some((c_pos, c_rot)) = chest_ctrl {
         let spine_vec = v_sub(c_pos, hip_pos);
         let lean_q = if let Some(u) = v_norm(spine_vec) {
             let expected = c_rot.rotate([0.0, 0.0, 1.0]);
-            Quat::slerp(Quat::IDENTITY, Quat::shortest_arc(expected, u), 0.65).clamp_angle(0.55)
+            Quat::slerp(Quat::IDENTITY, Quat::shortest_arc(expected, u), 0.38).clamp_angle(0.32)
         } else {
             Quat::IDENTITY
         };
@@ -1669,6 +1828,7 @@ pub fn solve_vam_frame_opts(
     } else {
         hip_rot
     };
+    let delta_chest = clamp_spine_back_extension(hip_rot, raw_delta_chest);
 
     // Distribute hip -> chest delta smoothly across SKEL_Spine0..5.
     const SPINE_CUM_WEIGHTS: [f32; 6] = [0.10, 0.26, 0.46, 0.68, 0.86, 1.00];
@@ -1911,8 +2071,28 @@ pub fn solve_vam_frame_opts(
 
         if let Some((hand_pos_raw, hand_rot_raw)) = ctrl_r(c_hand) {
             let arm_scale = ((l1 + l2) / VAM_REF_ARM_LEN).clamp(0.75, 1.35);
-            let hand_rel_chest = v_sub(adj(hand_pos_raw), vam_chest_pos);
-            let raw_hand_target = v_add(chest_origin, v_scale(hand_rel_chest, arm_scale));
+            let hand_adj_vam = adj(hand_pos_raw);
+            let hand_rel_chest = v_sub(hand_adj_vam, vam_chest_pos);
+            let chest_rel_target = v_add(chest_origin, v_scale(hand_rel_chest, arm_scale));
+            // 5-Zone Self-Contact Hand Retargeting: when VaM aims a hand near the breasts,
+            // glutes/butt, or pelvic/genital zone, smoothly remap onto THIS ped's live mesh-fitted
+            // surface anchors so hands land on Lucia's true proportions without diving inside and snagging!
+            let raw_hand_target = if let Some(ref caps) = self_caps {
+                retarget_self_contact_hand(
+                    hand_adj_vam,
+                    chest_rel_target,
+                    adj(hip_pos),
+                    hip_rot,
+                    vam_chest_pos,
+                    delta_chest,
+                    rig,
+                    &posed_pos,
+                    caps,
+                    extra_margin,
+                )
+            } else {
+                chest_rel_target
+            };
             // Approach direction from the arm's shoulder side so lateral/anterior/posterior hands
             // resolve cleanly toward their natural exterior!
             let side_out = v_norm(delta_chest.rotate([side_sign, 0.0, 0.0]))
@@ -1961,20 +2141,28 @@ pub fn solve_vam_frame_opts(
                     cleared_hand = v_add(approx_shoulder, v_scale(push_dir, 0.22));
                 }
             }
-            // Smooth temporal glide filter on the net wrist push-out (`tau ≈ 35 ms` in chest-local
-            // space) so hands glide smoothly across curved breasts/glutes/partner skin with zero snag!
+            // Smooth temporal glide filter on the net wrist push-out (`tau ≈ 45 ms` in chest-local
+            // space with velocity cap `<= 1.2 m/s`) so hands glide effortlessly across curved
+            // breasts/glutes/genitals/partner skin with zero snag or snap!
             let raw_push = v_sub(cleared_hand, raw_hand_target);
             let smooth_push = if let Some(st) = temporal.as_deref_mut() {
                 let push_loc = delta_chest.conj().rotate(raw_push);
                 let bit = 1u8 << hand_slot;
                 let filt_loc = if (st.hand_push_mask & bit) != 0 {
-                    let alpha = (dt_sec / (0.035 + dt_sec)).clamp(0.15, 0.85);
+                    let alpha = (dt_sec / (0.045 + dt_sec)).clamp(0.12, 0.75);
                     let prev = st.prev_hand_push_local[hand_slot];
-                    [
-                        prev[0] + (push_loc[0] - prev[0]) * alpha,
-                        prev[1] + (push_loc[1] - prev[1]) * alpha,
-                        prev[2] + (push_loc[2] - prev[2]) * alpha,
-                    ]
+                    let mut step = [
+                        (push_loc[0] - prev[0]) * alpha,
+                        (push_loc[1] - prev[1]) * alpha,
+                        (push_loc[2] - prev[2]) * alpha,
+                    ];
+                    let max_step = (1.2 * dt_sec).max(0.015);
+                    let sl = v_len(step);
+                    if sl > max_step && sl > 1e-6 {
+                        let s = max_step / sl;
+                        step = [step[0] * s, step[1] * s, step[2] * s];
+                    }
+                    [prev[0] + step[0], prev[1] + step[1], prev[2] + step[2]]
                 } else {
                     push_loc
                 };
@@ -3296,6 +3484,163 @@ mod tests {
         assert!(
             worst_l_fwd >= -0.52,
             "Seg 3 left upper arm folded sharply behind shoulder! worst_l_fwd={worst_l_fwd:+.3} @ t={worst_l_t:.1}s"
+        );
+    }
+
+    #[test]
+    fn supine_spine_clamp_prevents_arched_back_and_am_scale_aligns_paired_world_height() {
+        // 1. Supine male lying flat on his back (`hip_rot` pitched -90 deg backward, `chest_rot`
+        //    over-extended another -45 deg backward): `clamp_spine_back_extension` MUST cap
+        //    backward thoracolumbar arch <= 19 deg while supine pelvis stays <= 3 cm off floor!
+        let mut rig_m = gta6_waist_origin_rig();
+        rig_m.pelvis_z = 0.06;
+        rig_m.ankle_z = -0.90;
+        rig_m.hip_above_ankle = 0.96;
+
+        // Unity X = -90 deg -> RAGE X = +90 deg (lying supine on back, facing +Z sky!)
+        let q_supine_u = Quat::from_axis_angle([1.0, 0.0, 0.0], -core::f32::consts::FRAC_PI_2);
+        // Chest arched 45 deg further backward (`-135 deg` Unity X)
+        let q_arch_u = Quat::from_axis_angle([1.0, 0.0, 0.0], -2.3562);
+        let clip = VamaClip {
+            name: String::from("SupineTest"),
+            segment: String::from("Seg1"),
+            actor_name: String::from("TheDUDE"),
+            duration_sec: 1.0,
+            fps: 30.0,
+            looped: true,
+            ctrl_mask: VamCtrl::Hip.bit() | VamCtrl::Chest.bit(),
+            has_fingers: false,
+            has_face: false,
+            anchor_hip_r: [0.0, 0.0, 0.08],
+            anchor_yaw_rad: 0.0,
+            min_foot_z: 0.04,
+            frames: alloc::vec![crate::vam_parser::VamaFrame {
+                ctrls: alloc::vec![
+                    crate::vam_parser::PackedCtrlPose {
+                        pos: [0.0, 0.07, 0.0], // lying 3 cm above floor
+                        rot_q16: q_supine_u.pack_i16(),
+                    },
+                    crate::vam_parser::PackedCtrlPose {
+                        pos: [0.0, 0.14, -0.32], // chest slightly higher anteriorly
+                        rot_q16: q_arch_u.pack_i16(),
+                    },
+                ],
+                fingers: [0; crate::vam_parser::NUM_FINGER_PARAMS],
+                face: [0; crate::vam_parser::NUM_FACE_CHANNELS],
+            }],
+            partner: None,
+            audio_events: alloc::vec::Vec::new(),
+            moan_events: alloc::vec::Vec::new(),
+        };
+        let sf = clip.sample(0.0, None);
+        let pose = solve_vam_frame_opts(
+            &clip, &sf, &rig_m, RootMotionMode::Full, false, None, 0.0, Some(1.0), true, 0.015, None, false,
+        );
+        // Pelvis Z must rest near floor (~3 cm above ankle_z), NOT jacked 10 cm into a bridge!
+        let pel_above_ankle = (rig_m.pelvis_z + pose.root_delta[2]) - rig_m.ankle_z;
+        assert!(
+            pel_above_ankle <= 0.045,
+            "supine pelvis was jacked up into a bridge! pel_above_ankle={pel_above_ankle:.3}m"
+        );
+        // Spine backward arch (`rel_up.y` in pelvis frame) must be clamped <= sin(19 deg) ≈ 0.326!
+        let rel = pose.world_delta[B_PELVIS].conj().mul(pose.world_delta[B_SPINE5]);
+        let rel_up = rel.rotate([0.0, 0.0, 1.0]);
+        assert!(
+            rel_up[1] >= -0.33,
+            "supine spine arched violently backward! rel_up={rel_up:?}"
+        );
+
+        // 2. Paired AM height scale compensation (`am_scale = 0.942`): world-space height above
+        //    floor (`am_scale * local_height`) and world XY (`am_scale * root_xy`) match 1.00x < 2 mm!
+        let mut rig_100 = gta6_waist_origin_rig();
+        rig_100.am_scale = 1.0;
+        let mut rig_094 = gta6_waist_origin_rig();
+        rig_094.am_scale = 0.942;
+
+        let clip_p = VamaClip {
+            name: String::from("ScaleTest"),
+            segment: String::from("Seg1"),
+            actor_name: String::from("Girl"),
+            duration_sec: 1.0,
+            fps: 30.0,
+            looped: true,
+            ctrl_mask: VamCtrl::Hip.bit() | VamCtrl::Chest.bit(),
+            has_fingers: false,
+            has_face: false,
+            anchor_hip_r: [0.0, 0.0, 0.80],
+            anchor_yaw_rad: 0.0,
+            min_foot_z: 0.04,
+            frames: alloc::vec![crate::vam_parser::VamaFrame {
+                ctrls: alloc::vec![
+                    crate::vam_parser::PackedCtrlPose {
+                        pos: [0.0, 0.64, 0.70], // 60 cm above floor, 70 cm forward travel
+                        rot_q16: Quat::IDENTITY.pack_i16(),
+                    },
+                    crate::vam_parser::PackedCtrlPose {
+                        pos: [0.0, 0.90, 0.70],
+                        rot_q16: Quat::IDENTITY.pack_i16(),
+                    },
+                ],
+                fingers: [0; crate::vam_parser::NUM_FINGER_PARAMS],
+                face: [0; crate::vam_parser::NUM_FACE_CHANNELS],
+            }],
+            partner: None,
+            audio_events: alloc::vec::Vec::new(),
+            moan_events: alloc::vec::Vec::new(),
+        };
+        let sfp = clip_p.sample(0.0, None);
+        let p100 = solve_vam_frame_opts(
+            &clip_p, &sfp, &rig_100, RootMotionMode::Full, false, None, 0.0, Some(1.0), true, 0.015, None, false,
+        );
+        let p094 = solve_vam_frame_opts(
+            &clip_p, &sfp, &rig_094, RootMotionMode::Full, false, None, 0.0, Some(1.0), true, 0.015, None, false,
+        );
+        let wz_100 = (rig_100.pelvis_z + p100.root_delta[2]) - rig_100.ankle_z;
+        let wz_094 = rig_094.am_scale * ((rig_094.pelvis_z + p094.root_delta[2]) - rig_094.ankle_z);
+        let wy_100 = p100.root_delta[1];
+        let wy_094 = rig_094.am_scale * p094.root_delta[1];
+        assert!((wz_100 - wz_094).abs() < 0.002, "world Z mismatch: 1.00={wz_100:.4} vs 0.942={wz_094:.4}");
+        assert!((wy_100 - wy_094).abs() < 0.002, "world Y mismatch: 1.00={wy_100:.4} vs 0.942={wy_094:.4}");
+    }
+
+    #[test]
+    fn self_contact_retargeting_adapts_breast_and_glute_touch_to_curvy_proportions() {
+        let mut rig_lean = gta6_waist_origin_rig();
+        rig_lean.body_surface.l_breast_r = 0.080;
+        rig_lean.body_surface.r_glute_r = 0.095;
+
+        let mut rig_curvy = gta6_waist_origin_rig();
+        rig_curvy.body_surface.l_breast_r = 0.128; // curvy VaM/CBBE breast (+4.8 cm!)
+        rig_curvy.body_surface.r_glute_r = 0.142;  // curvy VaM/CBBE glute (+4.7 cm!)
+
+        // VaM clip where left hand touches left breast (`x=-0.08, y=1.28, z=+0.15`) and right hand
+        // touches right glute (`x=+0.08, y=0.92, z=-0.16`)!
+        let json = br#"{"Animation":{"Clips":[{"AnimationName":"Touch","AnimationLength":"0.5","Loop":"0","Controllers":[
+            {"Controller":"hipControl","X":[{"t":"0","v":"0","c":"2"}],"Y":[{"t":"0","v":"0.96","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"chestControl","X":[{"t":"0","v":"0","c":"2"}],"Y":[{"t":"0","v":"1.26","c":"2"}],"Z":[{"t":"0","v":"0","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"lHandControl","X":[{"t":"0","v":"-0.08","c":"2"}],"Y":[{"t":"0","v":"1.27","c":"2"}],"Z":[{"t":"0","v":"0.14","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]},
+            {"Controller":"rHandControl","X":[{"t":"0","v":"0.08","c":"2"}],"Y":[{"t":"0","v":"0.92","c":"2"}],"Z":[{"t":"0","v":"-0.14","c":"2"}],"RotX":[{"t":"0","v":"0","c":"2"}],"RotY":[{"t":"0","v":"0","c":"2"}],"RotZ":[{"t":"0","v":"0","c":"2"}],"RotW":[{"t":"0","v":"1","c":"2"}]}
+        ]}]}}"#;
+        let arch = parse_vam_scene_json(json, "Touch", 0, 0).expect("parse");
+        let clip = &arch.clips[0];
+        let sf = clip.sample(0.0, None);
+        let p_lean = solve_vam_frame_opts(clip, &sf, &rig_lean, RootMotionMode::InPlace, false, None, 0.0, None, true, 0.015, None, false);
+        let p_curvy = solve_vam_frame_opts(clip, &sf, &rig_curvy, RootMotionMode::InPlace, false, None, 0.0, None, true, 0.015, None, false);
+
+        let fk_lean = fk_body_positions(&rig_lean, &p_lean);
+        let fk_curvy = fk_body_positions(&rig_curvy, &p_curvy);
+
+        // Curvy breast touch MUST sit further forward (+Y) on the curvy outer breast skin, and curvy
+        // glute touch MUST sit further backward (-Y) on the curvy outer glute skin!
+        assert!(
+            fk_curvy[B_L_HAND][1] > fk_lean[B_L_HAND][1] + 0.02,
+            "left hand did not retarget forward onto curvy breast surface! lean_y={:.3} curvy_y={:.3}",
+            fk_lean[B_L_HAND][1], fk_curvy[B_L_HAND][1]
+        );
+        assert!(
+            fk_curvy[B_R_HAND][1] < fk_lean[B_R_HAND][1] - 0.02,
+            "right hand did not retarget backward onto curvy glute surface! lean_y={:.3} curvy_y={:.3}",
+            fk_lean[B_R_HAND][1], fk_curvy[B_R_HAND][1]
         );
     }
 }
